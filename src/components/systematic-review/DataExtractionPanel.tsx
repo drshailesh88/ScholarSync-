@@ -109,6 +109,12 @@ function describeUnread(
   return problems.length > 0 ? `Please check: ${problems.join("; ")}.` : null;
 }
 
+/** Why a request failed. A gateway timeout answers with a page that is not JSON. */
+async function failureReason(res: Response): Promise<string> {
+  const data = await res.json().catch(() => null);
+  return data?.error || `the server answered ${res.status}`;
+}
+
 // ---------------------------------------------------------------------------
 // Confidence Badge
 // ---------------------------------------------------------------------------
@@ -619,6 +625,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           completed += results.length;
           setBatchProgress({ done: completed, total: totalEligible });
+        } else {
+          const error = await failureReason(res);
+          allResults.push(
+            ...fullTextPapers.map((p) => ({ paperId: p.paperId, title: p.title, extractions: [], error }))
+          );
         }
       }
 
@@ -655,6 +666,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           completed += results.length;
           setBatchProgress({ done: completed, total: totalEligible });
+        } else {
+          const error = await failureReason(res);
+          allResults.push(
+            ...abstractPapers.map((p) => ({ paperId: p.paperId, title: p.title, extractions: [], error }))
+          );
         }
       }
 
@@ -1305,6 +1321,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
                                     >
                                       {cell?.value || "Click to edit"}
                                     </span>
+                                    {cell?.alternatives && (
+                                      <span className="block text-[10px] text-amber-500">
+                                        Also found: {cell.alternatives.map((a) => a.value).join(", ")}
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
                                     {hasSourceLink && (
@@ -1348,11 +1369,6 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
                                   </div>
                                   {cell?.confidence != null && (
                                     <ConfidenceBadge confidence={cell.confidence} />
-                                  )}
-                                  {cell?.alternatives && (
-                                    <span className="text-[10px] text-amber-500">
-                                      Also found: {cell.alternatives.map((a) => a.value).join(", ")}
-                                    </span>
                                   )}
                                 </button>
                               )}

@@ -495,6 +495,8 @@ export function computeREML(
   const tol = 1e-12 * (variances.reduce((a, b) => a + b, 0) / k);
   let converged = false;
   let iter = 0;
+  let damping = 1;
+  let lastStep = 0;
 
   for (iter = 0; iter < maxIter; iter++) {
     const w = variances.map((v) => 1 / (tau2 + v));
@@ -515,13 +517,21 @@ export function computeREML(
 
     if (info === 0) break;
 
-    let tau2New = tau2 + score / info;
+    // A step nearly as long as the last one and in the other direction means the
+    // search is jumping back and forth over the solution: take shorter steps
+    let step = damping * (score / info);
+    if (step * lastStep < 0 && Math.abs(step) > 0.5 * Math.abs(lastStep)) {
+      damping /= 2;
+      step /= 2;
+    }
+    lastStep = step;
+    let tau2New = tau2 + step;
 
     // Step halving if tau2New is negative
     let halving = 0;
     while (tau2New < 0 && halving < 20) {
       halving++;
-      tau2New = tau2 + Math.pow(0.5, halving) * (score / info);
+      tau2New = tau2 + Math.pow(0.5, halving) * step;
     }
     if (tau2New < 0) tau2New = 0;
 
@@ -705,10 +715,18 @@ export function eggerTest(
 // Trim-and-fill for bias-adjusted pooled estimate
 // ---------------------------------------------------------------------------
 
+/** Change in effect per unit of standard error; 0 if it cannot be estimated. */
+function standardErrorSlope(studies: StudyEffect[], model: ModelType): number {
+  if (studies.length < 3 || new Set(studies.map((s) => s.se)).size < 2) return 0;
+  const standardErrors = { name: "se", values: studies.map((s) => s.se) };
+  return runMetaRegression(studies, [standardErrors], "MD", model).coefficients[0].estimate;
+}
+
 /**
  * Duval & Tweedie (2000) trim-and-fill with the L0 estimator.
  *
- * Studies are assumed missing on the side Egger's regression points to. The most
+ * Studies are assumed missing on the side that a regression of the effects on
+ * their standard errors points to, under the same model as the pooling. The most
  * extreme studies on the other side are trimmed until the count is stable, then
  * mirrored around the trimmed centre.
  */
@@ -724,7 +742,7 @@ export function trimAndFill(
     ).pooled.effect;
 
   // Flip signs if needed, so that the studies are always missing on the left
-  const flip = (eggerTest(studies)?.intercept ?? 0) < 0 ? -1 : 1;
+  const flip = standardErrorSlope(studies, model) < 0 ? -1 : 1;
   const sorted = studies
     .map((s) => ({ ...s, effect: flip * s.effect }))
     .sort((a, b) => a.effect - b.effect);

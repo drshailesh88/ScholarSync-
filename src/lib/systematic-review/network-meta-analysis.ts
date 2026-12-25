@@ -202,6 +202,8 @@ interface Trial {
   arms: number[];
   /** Arm values centred on zero; their differences are the reported effects. */
   values: number[];
+  /** Variances of the differences between arms, with tau-squared included. */
+  pairVariances: Matrix;
   /** Laplacian of the trial's weights: the inverse covariance of `values`. */
   laplacian: Matrix;
 }
@@ -303,6 +305,7 @@ function buildTrial(
   return {
     arms,
     values,
+    pairVariances: variances.map((row, i) => row.map((v, j) => (i === j ? 0 : v + tau2))),
     laplacian: tau2 > 0 ? trialLaplacian(variances, tau2)! : laplacian,
   };
 }
@@ -620,6 +623,13 @@ function assessHeterogeneity(
 }
 
 /**
+ * Indirect evidence with less than this share of the weight is not reported, as in
+ * netsplit() (its tol.direct). So little of it is an artefact of rounding: trials
+ * of the same arms would seem to contradict themselves.
+ */
+const SMALLEST_INDIRECT_SHARE = 0.0005;
+
+/**
  * Compares direct with indirect evidence for every comparison that has both.
  *
  * Direct evidence is the pooled result of the trials that compare the pair. The
@@ -641,19 +651,23 @@ export function testInconsistency(
 ): NMAResult["inconsistency"] {
   const { treatments } = nmaResult;
   const k = treatments.length;
-  const { Lplus, potentials } = fitNetwork(buildTrials(studies, treatments, tau2), k);
-  const indexOf = new Map(treatments.map((t, i) => [t, i]));
+  const trials = buildTrials(studies, treatments, tau2);
+  const { Lplus, potentials } = fitNetwork(trials, k);
 
   const pairs = new Map<string, { weight: number; weightedEffect: number }>();
-  for (const s of studies) {
-    const i = indexOf.get(s.treatment1)!;
-    const j = indexOf.get(s.treatment2)!;
-    const key = i < j ? `${i}:${j}` : `${j}:${i}`;
-    const pair = pairs.get(key) ?? { weight: 0, weightedEffect: 0 };
-    const w = 1 / (s.se * s.se + tau2);
-    pair.weight += w;
-    pair.weightedEffect += w * (i < j ? s.effect : -s.effect);
-    pairs.set(key, pair);
+  for (const { arms, values, pairVariances } of trials) {
+    for (let i = 0; i < arms.length; i++) {
+      for (let j = i + 1; j < arms.length; j++) {
+        const key = `${arms[i]}:${arms[j]}`;
+        const pair = pairs.get(key) ?? { weight: 0, weightedEffect: 0 };
+        const w = 1 / pairVariances[i][j];
+        pair.weight += w;
+        // From the values the network uses, so that the rounding of the effects
+        // of a multi-arm trial does not count as disagreement
+        pair.weightedEffect += w * (values[i] - values[j]);
+        pairs.set(key, pair);
+      }
+    }
   }
 
   const results: NMAResult["inconsistency"] = [];
@@ -664,7 +678,7 @@ export function testInconsistency(
     const networkVariance = Lplus[i][i] + Lplus[j][j] - 2 * Lplus[i][j];
 
     const indirectShare = 1 - networkVariance * weight;
-    if (indirectShare < 1e-8) continue; // direct evidence only
+    if (indirectShare < SMALLEST_INDIRECT_SHARE) continue; // direct evidence only
 
     const indirect = (network - (1 - indirectShare) * direct) / indirectShare;
     const diff = direct - indirect;

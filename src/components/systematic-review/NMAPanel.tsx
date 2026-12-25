@@ -254,6 +254,7 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to run NMA");
+        setResult(null); // the result on screen belongs to other data
         return;
       }
 

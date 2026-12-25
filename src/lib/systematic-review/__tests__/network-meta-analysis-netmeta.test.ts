@@ -140,6 +140,17 @@ describe("a single trial with several arms", () => {
   });
 });
 
+describe("trials that all compare the same arms", () => {
+  it("does not make up indirect evidence out of slightly different arm sizes", () => {
+    // netmeta 3.3-1: netsplit() gives no indirect estimate for any of the three pairs
+    const rows = [
+      ...trial("T1", { A: [0.3, 0.02], B: [0, 0.02], C: [0.1, 0.02] }),
+      ...trial("T2", { A: [-0.2, 0.0303], B: [0.2, 0.03], C: [0.1, 0.03] }),
+    ];
+    expect(computeNMA(rows, "fixed").inconsistency).toEqual([]);
+  });
+});
+
 describe("input that cannot be analysed is refused, not guessed", () => {
   const complete = trial("Big", { A: [1, 0.1], B: [0.4, 0.2], C: [0, 0.3] });
 

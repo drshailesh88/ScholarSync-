@@ -12,6 +12,7 @@ import {
   beggTest,
   computeEffectSize,
   computeFixedEffectsMeta,
+  computeREML,
   computeRandomEffectsMeta,
   eggerTest,
   runMetaRegression,
@@ -91,6 +92,28 @@ describe.each(Object.keys(reference.fits))("%s matches metafor", (name) => {
       expectSame(filled.adjustedPooled.effect, ref.trimfill[model].est);
       expectSame(filled.adjustedPooled.se, ref.trimfill[model].se);
     }
+  });
+});
+
+describe("cases where a simpler method goes wrong", () => {
+  it("random-effects trim-and-fill picks the side with random-effects weights", () => {
+    // One very precise study: Egger's fixed-effect weights point to the other side.
+    // metafor: trimfill(rma(yi = c(12, 15, -9, 20), vi = c(.01, .02, .5, 3), method = "DL"))
+    const studies = toStudies([12, 15, -9, 20], [0.01, 0.02, 0.5, 3]);
+    const filled = trimAndFill(studies, "random");
+    expect(filled.imputedCount).toBe(1);
+    expectSame(filled.adjustedPooled.effect, 6.124212176595);
+  });
+
+  it("REML does not swing back and forth between two values of tau²", () => {
+    // metafor: rma(yi, vi, method = "REML", control = list(threshold = 1e-13, maxiter = 20000))
+    const studies = toStudies(
+      [398.0466, 273.5572, 235.4293, 347.861, 343.2085, 304.4517, 321.8556, 409.3019, 371.9212, 252.7483],
+      [12256.0663, 91.667, 24029.6551, 6073.7797, 1144.1236, 1783.1167, 4204.0834, 53177.1866, 18987.9455, 4621.9017]
+    );
+    const { tau2, converged } = computeREML(studies);
+    expect(converged).toBe(true);
+    expect(tau2).toBeCloseTo(613.731164, 3);
   });
 });
 

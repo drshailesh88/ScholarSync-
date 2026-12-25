@@ -199,6 +199,14 @@ async function extractFromWindows(
   };
 }
 
+/** Ways a model says "not here" in words, although the prompt asks for null. */
+const PLACEHOLDER_VALUE =
+  /^(null|n\/?a|-+|—|not (reported|found|stated|specified|mentioned|provided|available|applicable|given|described)\b\D{0,40})?\.?$/i;
+
+function isFound(value: string | null): value is string {
+  return value !== null && !PLACEHOLDER_VALUE.test(value.trim());
+}
+
 /**
  * One result per field. A found value beats "not found"; among found values the
  * most confident wins, and any different value is kept in `alternatives`.
@@ -217,7 +225,7 @@ function mergeExtractions(
   }
 
   return [...byField.values()].map((candidates) => {
-    const found = candidates.filter((c) => c.value !== null);
+    const found = candidates.filter((c) => isFound(c.value));
     const ranked = (found.length > 0 ? found : candidates).sort(
       (a, b) => b.confidence - a.confidence
     );

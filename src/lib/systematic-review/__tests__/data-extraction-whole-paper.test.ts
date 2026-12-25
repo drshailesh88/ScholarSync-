@@ -174,6 +174,39 @@ describe("merging answers from several windows", () => {
     ]);
   });
 
+  it.each(["Not reported", "N/A", "not found in this section.", "null", " "])(
+    "does not let the words %j from one part hide a value found in another",
+    async (placeholder) => {
+      dbChunks = Array.from({ length: 40 }, (_, i) => chunk(i + 1, filler(3000)));
+      dbChunks[39].text += " Deaths=31@0.8";
+      generateObject.mockImplementation(async (args: { prompt: string }) => {
+        const { object } = await answerFromPrompt(args);
+        return {
+          object: {
+            extractions: object.extractions.map((e) => ({ ...e, value: e.value ?? placeholder })),
+          },
+        };
+      });
+      const { extractions } = await extractDataFromPaperWithChunks(SCHEMA, "T", 7);
+      const deaths = extractions.find((e) => e.field === "Deaths");
+      expect(deaths?.value).toBe("31");
+      expect(deaths?.alternatives).toBeUndefined();
+    }
+  );
+
+  it("keeps an answer that says more than 'not reported'", async () => {
+    dbChunks = Array.from({ length: 40 }, (_, i) => chunk(i + 1, filler(3000)));
+    dbChunks[39].text += " Deaths=31@0.8";
+    const partial = "Not reported by arm; 31 in total";
+    generateObject.mockImplementation(async (args: { prompt: string }) => {
+      const { object } = await answerFromPrompt(args);
+      return { object: { extractions: object.extractions.map((e) => ({ ...e, value: e.value ?? partial })) } };
+    });
+    const { extractions } = await extractDataFromPaperWithChunks(SCHEMA, "T", 7);
+    expect(extractions.find((e) => e.field === "Sample Size")?.value).toBe(partial);
+    expect(extractions.find((e) => e.field === "Deaths")?.alternatives?.[0].value).toBe("31");
+  });
+
   it("does not report a conflict when windows agree", async () => {
     dbChunks = Array.from({ length: 40 }, (_, i) => chunk(i + 1, filler(3000)));
     dbChunks[0].text += " Deaths=30";
