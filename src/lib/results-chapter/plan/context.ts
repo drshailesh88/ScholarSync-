@@ -20,6 +20,7 @@ export interface PlanColumn {
   /** Different values seen. */
   distinct?: number;
   min?: number;
+  median?: number;
   max?: number;
 }
 
@@ -43,8 +44,8 @@ function isDataset(data: Dataset | DatasetProfile): data is Dataset {
 function contextFromProfile(profile: DatasetProfile): PlanContext {
   return {
     n: profile.rows,
-    columns: profile.columns.map(({ id, label, kind, unit, levels, missing, distinct, min, max }) => ({
-      id, label, kind, unit, distinct, min, max,
+    columns: profile.columns.map(({ id, label, kind, unit, levels, missing, distinct, min, median, max }) => ({
+      id, label, kind, unit, distinct, min, median, max,
       present: profile.rows - missing,
       // A hidden count is below SMALL_CELL; the largest it can be is used, so checks do not refuse wrongly.
       levels: levels?.map((level) => ({ ...level, count: level.count ?? SMALL_CELL - 1 })),

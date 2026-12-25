@@ -27,8 +27,18 @@ export interface PlannerPrompt {
 }
 
 export function buildPlannerPrompt(input: PlannerInput): PlannerPrompt {
+  const task = input.draft
+    ? REVISE
+    : input.methods?.trim()
+      ? "Write the analysis plan as one JSON object. Follow the Methods to the letter wherever the data allow."
+      : "Write the analysis plan as one JSON object.";
+  return { system: SYSTEM, user: `${studyText(input)}\n\n${task}` };
+}
+
+/** Everything known about the study, without the task: also the start of the message about gaps. */
+export function studyText(input: PlannerInput): string {
   const methods = input.methods?.trim();
-  const parts = [
+  return [
     section("study_question", input.question.trim()),
     input.design?.trim() ? section("design_stated_by_the_resident", input.design.trim()) : "",
     methods
@@ -42,13 +52,7 @@ export function buildPlannerPrompt(input: PlannerInput): PlannerPrompt {
         )
       : "",
     section("data_profile", profileToText(input.profile)),
-    input.draft
-      ? REVISE
-      : methods
-        ? "Write the analysis plan as one JSON object. Follow the Methods to the letter wherever the data allow."
-        : "Write the analysis plan as one JSON object.",
-  ];
-  return { system: SYSTEM, user: parts.filter(Boolean).join("\n\n") };
+  ].filter(Boolean).join("\n\n");
 }
 
 const REVISE = `This is the second round. The resident has read your draft plan and answered some of its questions; a question without an answer keeps the choice it assumed. Return the whole plan as one JSON object, revised so that it obeys every answer.
@@ -197,7 +201,7 @@ Follow them to the letter, even where you would have chosen otherwise; the resid
 - Methods are written in general terms: "risk factors for the outcomes were assessed with logistic regression", "groups were compared with the t test". Read such a sentence as applying to every outcome, group and factor that the Methods, the aims and the sheet define, not only the main one. Run the same model for each of the outcomes, with the same candidates, and the same comparison for each grouping, including a grouping made by a stated or median split.
 - Keep each measurement in the unit of the sheet, unless the Methods give another.
 - "Repeated measures ANOVA" with groups is a paired analysis with the group and rm_anova, also for two time points.
-- If the Methods name something this tool cannot do (a Bayesian model, propensity matching, multiple imputation, random effects for sites, stepwise selection), plan the closest standard analysis and say so in the rationale. Where patients are clustered in sites and the site is recorded, put it among the predictors of every adjusted model, subgroup models too. If the Methods need a column that is not in the file, leave that analysis out and note it in a question whose assumption is that it is left out. If only one covariate of a model is missing from the file, still run the model with the rest and say which is absent.
+- If the Methods name something this tool cannot do (a Bayesian model, propensity matching, multiple imputation, random effects for sites, forward selection), plan the closest standard analysis and say so in the rationale. Where patients are clustered in sites and the site is recorded, put it among the predictors of every adjusted model, subgroup models too. If the Methods need a column that is not in the file, leave that analysis out and note it in a question whose assumption is that it is left out. If only one covariate of a model is missing from the file, still run the model with the rest and say which is absent.
 
 # When Methods are not given
 
@@ -205,7 +209,7 @@ Choose what a careful biostatistician would defend for that design, following th
 - Two or more groups: compare_groups for baseline characteristics, then for each outcome. With three or more groups say which differ: set "posthoc". For three or more repeated measurements, or several items rated by the same patients, add the paired comparison of each pair that the question is about.
 - Risk factors, predictors, "who does badly": besides the comparison by exposure, compare the patients with and without the clinical outcome on the characteristics, as a table of its own. The same for a complication that leads to further outcomes (stay, death): compare those outcomes between patients with and without it.
 - Two events that compete (death and loss to follow-up, death and relapse, death and discharge): one curve and one model for each event by itself. A composite of them may be added, never put in their place. In a table too, compare each event with all other patients instead of building one variable with three endings. State in the rationale that a competing event was treated as censoring.
-- Keep a measured exposure measured. Do not cut it at its median or anywhere else unless the question, the Methods or an answer asks: correlate it with measurements and compare it between categories. In a trial, compare the arms on the outcomes as randomised, and describe baseline without making much of its p-values.
+- In a trial, compare the arms on the outcomes as randomised, and describe baseline without making much of its p-values.
 - Patients whose true status is unsettled ("suspected", "probable", "high risk") are neither diseased nor healthy: leave them out of the main accuracy analysis and show them separately.
 - Repeated measurements: paired within patients. Treat every variable measured at the same time points in the same way, not only the main one. If there are also groups, give the group to the paired analysis; it compares the change between groups. Add a compare_groups at the time points that matter.
 - Yes/no outcome with an exposure or risk factors: logistic regression, univariable and multivariable. Measured outcome: linear. Counts of events: poisson. Time to an event with incomplete follow-up: survival curves by group, and cox. If follow-up is complete and short (in-hospital death), logistic regression is enough.
@@ -230,7 +234,7 @@ Whether or not Methods are given:
 - When the outcome is defined in more than one way or at more than one time (before 32 and before 34 weeks), repeat the same comparisons for each definition, with the whole list of variables each time, not a selection.
 - For repeated measurements in groups, compare the groups at the end point as well as on the change.
 - For a list of side effects or complications, add a derived "any of these".
-Put variables that share the same group, test and summary together in one analysis instead of many small ones. Most theses need 4 to 10 analyses; more only when the Methods ask. Include every baseline and outcome column that belongs in a table: a missing row in Table 1 is a gap the examiner sees. Do not test every column against every other column: each analysis must answer something the question, the Methods or an answer asks, or something a reader needs to believe that answer. When in doubt between one more table and a readable chapter, leave the table out. Do not include identifiers, dates, free text, or columns whose meaning you cannot work out.
+Put variables that share the same group, test and summary together in one analysis instead of many small ones. Most theses need 4 to 10 analyses; more only when the Methods ask. Include every baseline and outcome column that belongs in a table: a missing row in Table 1 is a gap the examiner sees. Do not test every column against every other column. Do not include identifiers, dates, free text, or columns whose meaning you cannot work out.
 
 # Models the data can carry
 

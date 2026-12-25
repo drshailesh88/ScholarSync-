@@ -45,7 +45,7 @@ const normSchema = z.strictObject({
   test: z.enum(["auto", "one_sample_t", "signed_rank", "exact_binomial", "z_proportion"]).optional(),
 });
 
-const backwardSchema = z.discriminatedUnion("by", [
+export const backwardSchema = z.discriminatedUnion("by", [
   z.strictObject({ by: z.literal("p"), removeAbove: z.number(), test: z.enum(["lr", "wald"]).optional() }),
   z.strictObject({ by: z.literal("aic") }),
 ]);
