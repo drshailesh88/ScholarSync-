@@ -254,6 +254,7 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to run NMA");
+        setResult(null); // the result on screen belongs to other data
         return;
       }
 
@@ -287,7 +288,9 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
         </h2>
         <p className="text-sm text-ink/60 mt-1">
           Compare multiple treatments simultaneously using the graph-theoretical
-          approach (Ruecker 2012). Enter pairwise study data below.
+          approach (Ruecker 2012). Enter pairwise study data below. For a trial
+          with three or more arms, enter every pair of arms under the same Study
+          ID, so that patients shared between pairs are not counted twice.
         </p>
       </GlassPanel>
 
@@ -528,7 +531,7 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
             Consistency indicators:{" "}
             {result.inconsistency.length === 0
               ? "the current network has no closed loops with both direct and indirect evidence."
-              : `${result.inconsistency.filter((row) => row.pValue < 0.05).length} of ${result.inconsistency.length} node-splitting checks cross the p < 0.05 threshold.`}
+              : `${result.inconsistency.filter((row) => row.pValue < 0.05).length} of ${result.inconsistency.length} direct-vs-indirect checks cross the p < 0.05 threshold.`}
           </div>
 
           {/* Tab Content */}
@@ -582,7 +585,7 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
             {activeResultTab === "inconsistency" && (
               <div>
                 <h4 className="text-sm font-semibold text-ink mb-3">
-                  Node-Splitting Inconsistency Test
+                  Direct vs Indirect Evidence
                 </h4>
                 {result.inconsistency.length === 0 ? (
                   <p className="text-sm text-ink/50">
@@ -652,7 +655,7 @@ export function NMAPanel({ projectId }: NMAPanelProps) {
                       </tbody>
                     </table>
                     <p className="text-[10px] text-ink/40 mt-2">
-                      Node-splitting approach (Dias et al. 2010). Comparisons
+                      Back-calculation method (K&ouml;nig et al. 2013). Comparisons
                       with p &lt; 0.05 indicate significant inconsistency
                       between direct and indirect evidence.
                     </p>

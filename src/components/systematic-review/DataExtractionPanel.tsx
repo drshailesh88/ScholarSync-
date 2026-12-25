@@ -84,6 +84,7 @@ interface ExtractedField {
   sourceQuote: string;
   confidence: number;
   sourceChunkId?: number;
+  alternatives?: Array<{ value: string | null }>;
 }
 
 interface PaperExtraction {
@@ -91,6 +92,27 @@ interface PaperExtraction {
   title: string;
   extractions: ExtractedField[];
   chunks?: ChunkInfo[];
+  coverage?: { complete: boolean; totalChars: number; readChars: number };
+  error?: string;
+}
+
+/** Message naming the papers that were not read, or not read in full. */
+function describeUnread(
+  results: Pick<PaperExtraction, "title" | "coverage" | "error">[]
+): string | null {
+  const problems = results.flatMap(({ title, coverage, error }) => {
+    if (error) return [`"${title}" was not read (${error})`];
+    if (!coverage || coverage.complete) return [];
+    const percent = Math.floor((100 * coverage.readChars) / coverage.totalChars);
+    return [`only ${percent}% of "${title}" was read, so values may be missing`];
+  });
+  return problems.length > 0 ? `Please check: ${problems.join("; ")}.` : null;
+}
+
+/** Why a request failed. A gateway timeout answers with a page that is not JSON. */
+async function failureReason(res: Response): Promise<string> {
+  const data = await res.json().catch(() => null);
+  return data?.error || `the server answered ${res.status}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +479,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           const data = await res.json();
           const extractions: ExtractedField[] = data.extractions ?? [];
+          setError(describeUnread([{ title: paper.title, coverage: data.coverage }]));
           const chunks: ChunkInfo[] = data.chunks ?? [];
 
           setLiveExtractions((prev) => {
@@ -500,6 +523,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           const data = await res.json();
           const extractions: ExtractedField[] = data.extractions ?? [];
+          setError(describeUnread([{ title: paper.title, coverage: data.coverage }]));
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -556,6 +580,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
     try {
       let completed = 0;
+      const allResults: PaperExtraction[] = [];
 
       // Full-text batch extraction
       if (fullTextPapers.length > 0) {
@@ -577,6 +602,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
         if (res.ok) {
           const data = await res.json();
           const results: PaperExtraction[] = data.papers ?? [];
+          allResults.push(...results);
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -599,6 +625,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           completed += results.length;
           setBatchProgress({ done: completed, total: totalEligible });
+        } else {
+          const error = await failureReason(res);
+          allResults.push(
+            ...fullTextPapers.map((p) => ({ paperId: p.paperId, title: p.title, extractions: [], error }))
+          );
         }
       }
 
@@ -623,6 +654,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
         if (res.ok) {
           const data = await res.json();
           const results: PaperExtraction[] = data.papers ?? [];
+          allResults.push(...results);
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -634,8 +666,15 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           completed += results.length;
           setBatchProgress({ done: completed, total: totalEligible });
+        } else {
+          const error = await failureReason(res);
+          allResults.push(
+            ...abstractPapers.map((p) => ({ paperId: p.paperId, title: p.title, extractions: [], error }))
+          );
         }
       }
+
+      setError(describeUnread(allResults));
 
       // Reload the persisted table
       await loadExtractionTable();
@@ -730,6 +769,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
       confidence?: number;
       sourceQuote?: string;
       sourceChunkId?: number;
+      alternatives?: ExtractedField["alternatives"];
     };
     type ResultRow = {
       paperId: number;
@@ -769,6 +809,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
           confidence: f.confidence,
           sourceQuote: f.sourceQuote,
           sourceChunkId: f.sourceChunkId,
+          alternatives: f.alternatives,
         });
       }
       rowMap.set(paperId, existing);
@@ -1280,6 +1321,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
                                     >
                                       {cell?.value || "Click to edit"}
                                     </span>
+                                    {cell?.alternatives && (
+                                      <span className="block text-[10px] text-amber-500">
+                                        Also found: {cell.alternatives.map((a) => a.value).join(", ")}
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
                                     {hasSourceLink && (

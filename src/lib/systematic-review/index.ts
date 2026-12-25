@@ -58,6 +58,7 @@ export {
 
 export {
   extractDataFromPaper,
+  extractDataFromPaperWithCoverage,
   extractDataFromPaperWithChunks,
   batchExtractData,
   batchExtractDataWithChunks,
@@ -65,6 +66,7 @@ export {
   getPaperChunks,
   type ExtractionField,
   type ExtractionResult,
+  type ExtractionCoverage,
   type PaperExtraction,
   type ChunkInfo,
 } from "./data-extraction";
@@ -327,8 +329,10 @@ export {
   computeLeagueTable,
   computePScores,
   testInconsistency,
+  NMAInputError,
   type NMAStudy,
   type NMAResult,
+  type NMAOptions,
 } from "./network-meta-analysis";
 
 // ---------------------------------------------------------------------------

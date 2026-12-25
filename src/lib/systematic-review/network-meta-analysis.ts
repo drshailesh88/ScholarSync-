@@ -1,36 +1,56 @@
 /**
  * Network Meta-Analysis Engine — Graph-Theoretical Approach (pure TypeScript)
  *
- * Implements the Ruecker (2012) graph-theoretical approach to NMA:
- *  1. Aggregate studies per comparison (inverse-variance pooling)
- *  2. Build adjacency matrix A from aggregated weights
- *  3. Compute graph Laplacian L = D - A
- *  4. Compute Moore-Penrose pseudoinverse L+ via SVD
- *  5. Compute node potentials: theta = L+ * b  (where b = B^T * W * y_direct)
- *  6. NMA estimates: theta_ij = theta_i - theta_j
- *  7. Variance of theta_ij = L+_ii + L+_jj - 2*L+_ij
+ * Every trial contributes a weighted graph over its own arms. For two arms the
+ * weight is 1/variance. For three or more arms the pairs share patients, so the
+ * weights come from inverting the trial's covariance matrix (Ruecker & Schwarzer
+ * 2014); this equals generalized least squares with the within-trial covariances.
+ *
+ *  1. L = sum of the trials' graph Laplacians, L+ its pseudoinverse
+ *  2. Node potentials theta = L+ * sum(L_trial * y_trial)
+ *  3. Effect of i vs j = theta_i - theta_j
+ *  4. Variance of i vs j = L+_ii + L+_jj - 2*L+_ij
  *
  * Also implements:
+ *  - One common tau-squared (generalized DerSimonian-Laird, Jackson et al. 2012)
+ *  - Cochran's Q split into heterogeneity and inconsistency (Krahn et al. 2013)
+ *  - Direct against indirect evidence by back-calculation (Koenig et al. 2013)
  *  - P-scores for treatment ranking (Ruecker & Schwarzer 2015)
- *  - Node-splitting inconsistency test (Dias et al. 2010)
- *  - Fixed-effects and random-effects models (DL-style heterogeneity)
  *  - Network geometry extraction for visualization
+ *
+ * Results agree with the R package netmeta; see
+ * __tests__/network-meta-analysis-netmeta.test.ts.
  *
  * References:
  *  - Ruecker G. (2012). Network meta-analysis, electrical networks and graph theory.
  *    Research Synthesis Methods, 3(4), 312-324.
+ *  - Ruecker G, Schwarzer G. (2014). Reduce dimension or reduce weights? Comparing
+ *    two approaches to multi-arm studies in network meta-analysis. Statistics in
+ *    Medicine, 33(25), 4353-4369.
  *  - Ruecker G, Schwarzer G. (2015). Ranking treatments in frequentist network
  *    meta-analysis works without resampling methods. BMC Medical Research Methodology.
- *  - Dias S, et al. (2010). Checking consistency in mixed treatment comparison
- *    meta-analysis. Statistics in Medicine, 29(7-8), 932-944.
+ *  - Jackson D, White IR, Riley RD. (2012). Quantifying the impact of between-study
+ *    heterogeneity in multivariate meta-analyses. Statistics in Medicine, 31, 3805-3820.
+ *  - Krahn U, Binder H, Koenig J. (2013). A graphical tool for locating inconsistency
+ *    in network meta-analyses. BMC Medical Research Methodology, 13, 35.
+ *  - Koenig J, Krahn U, Binder H. (2013). Visualizing the flow of evidence in network
+ *    meta-analysis and characterizing mixed treatment comparisons. Statistics in
+ *    Medicine, 32(30), 5414-5429.
  */
 
+import { chiSquaredPValue, normalCDF, Z_975, zToPValue } from "./distributions";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/** A single pairwise comparison from a study, on the log scale. */
+/**
+ * A single pairwise comparison from a study, on the log scale.
+ *
+ * A trial with three or more arms is entered as all of its pairs under one
+ * `studyId` (3 rows for 3 arms, 6 for 4). Its rows share patients, and the
+ * shared `studyId` is what tells the engine so.
+ */
 export interface NMAStudy {
   studyId: string;
   treatment1: string;
@@ -45,6 +65,13 @@ export interface NMAStudy {
   n2?: number;
 }
 
+/** A chi-squared test. With no degrees of freedom, `pValue` is 1. */
+export interface QTest {
+  Q: number;
+  df: number;
+  pValue: number;
+}
+
 /** Full result of a network meta-analysis. */
 export interface NMAResult {
   /** Ordered list of treatment labels. */
@@ -55,7 +82,7 @@ export interface NMAResult {
   leagueTableCI: { lower: number; upper: number }[][];
   /** P-scores for treatment ranking (higher = better). Sorted descending by score. */
   pScores: { treatment: string; score: number }[];
-  /** Node-splitting inconsistency results for closed loops. */
+  /** Direct against indirect evidence, for comparisons that have both. */
   inconsistency: {
     comparison: string;
     direct: number;
@@ -72,6 +99,20 @@ export interface NMAResult {
   tau2: number;
   /** Model type used. */
   model: "fixed" | "random";
+  /**
+   * Cochran's Q from the fixed-effect model, split into heterogeneity (between
+   * trials of the same design) and inconsistency (between designs). Missing on
+   * results saved before trials with three or more arms were handled.
+   */
+  q?: { total: QTest; heterogeneity: QTest; inconsistency: QTest };
+}
+
+/** The studies cannot be analysed as entered. The message is meant for the user. */
+export class NMAInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NMAInputError";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -80,257 +121,215 @@ export interface NMAResult {
 
 type Matrix = number[][];
 
-/**
- * Creates a zero matrix of given dimensions.
- */
 function zeros(rows: number, cols: number): Matrix {
   return Array.from({ length: rows }, () => new Array(cols).fill(0));
 }
 
-/**
- * Creates an identity matrix of size n.
- */
-function eye(n: number): Matrix {
-  const m = zeros(n, n);
-  for (let i = 0; i < n; i++) m[i][i] = 1;
-  return m;
-}
-
-/**
- * Transposes a matrix.
- */
-function transpose(A: Matrix): Matrix {
-  const rows = A.length;
-  const cols = A[0].length;
-  const T = zeros(cols, rows);
-  for (let i = 0; i < rows; i++) {
-    for (let j = 0; j < cols; j++) {
-      T[j][i] = A[i][j];
-    }
-  }
-  return T;
-}
-
-/**
- * Multiplies two matrices A (m x n) and B (n x p) => C (m x p).
- */
-function matMul(A: Matrix, B: Matrix): Matrix {
-  const m = A.length;
-  const n = A[0].length;
-  const p = B[0].length;
-  const C = zeros(m, p);
-  for (let i = 0; i < m; i++) {
-    for (let j = 0; j < p; j++) {
-      let sum = 0;
-      for (let k = 0; k < n; k++) {
-        sum += A[i][k] * B[k][j];
-      }
-      C[i][j] = sum;
-    }
-  }
-  return C;
-}
-
-/**
- * Multiplies a matrix A (m x n) by a column vector v (n x 1) => result (m x 1).
- */
 function matVecMul(A: Matrix, v: number[]): number[] {
-  const m = A.length;
-  const n = A[0].length;
-  const result = new Array(m).fill(0);
+  return A.map((row) => row.reduce((sum, a, j) => sum + a * v[j], 0));
+}
+
+/** v' A v */
+function quadraticForm(A: Matrix, v: number[]): number {
+  return matVecMul(A, v).reduce((sum, x, i) => sum + x * v[i], 0);
+}
+
+/**
+ * Inverse of a symmetric positive definite matrix by Cholesky decomposition, or
+ * null if a pivot is not above `tolerance` times the largest diagonal entry.
+ */
+function invertPositiveDefinite(A: Matrix, tolerance: number): Matrix | null {
+  const n = A.length;
+  const smallestPivot = tolerance * Math.max(...A.map((row, i) => row[i]));
+  const C = zeros(n, n);
+  for (let j = 0; j < n; j++) {
+    for (let i = j; i < n; i++) {
+      let sum = A[i][j];
+      for (let k = 0; k < j; k++) sum -= C[i][k] * C[j][k];
+      if (i > j) {
+        C[i][j] = sum / C[j][j];
+      } else if (sum > smallestPivot) {
+        C[j][j] = Math.sqrt(sum);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  const inverse = zeros(n, n);
+  for (let col = 0; col < n; col++) {
+    const x = new Array(n).fill(0);
+    for (let i = 0; i < n; i++) {
+      let sum = i === col ? 1 : 0;
+      for (let k = 0; k < i; k++) sum -= C[i][k] * x[k];
+      x[i] = sum / C[i][i];
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      let sum = x[i];
+      for (let k = i + 1; k < n; k++) sum -= C[k][i] * x[k];
+      x[i] = sum / C[i][i];
+    }
+    for (let i = 0; i < n; i++) inverse[i][col] = x[i];
+  }
+  return inverse;
+}
+
+/**
+ * Moore-Penrose pseudoinverse of a symmetric matrix whose rows sum to zero and
+ * that has no other null direction, such as the Laplacian of a connected graph.
+ * Returns null if the matrix is not of that kind.
+ *
+ * Adding c*J (J all ones) fills in the missing direction without touching the
+ * others, so the sum can be inverted and the addition taken out again.
+ */
+function pseudoinverse(A: Matrix, tolerance: number = 0): Matrix | null {
+  const n = A.length;
+  const c = A.reduce((sum, row, i) => sum + row[i], 0) / (n * n);
+  const inverse = invertPositiveDefinite(
+    A.map((row) => row.map((a) => a + c)),
+    tolerance
+  );
+  return inverse && inverse.map((row) => row.map((x) => x - 1 / (c * n * n)));
+}
+
+// ---------------------------------------------------------------------------
+// Trials
+// ---------------------------------------------------------------------------
+
+/** One trial, on the level of its arms. */
+interface Trial {
+  /** Indices into the list of treatments, ascending. */
+  arms: number[];
+  /** Arm values centred on zero; their differences are the reported effects. */
+  values: number[];
+  /** Variances of the differences between arms, with tau-squared included. */
+  pairVariances: Matrix;
+  /** Laplacian of the trial's weights: the inverse covariance of `values`. */
+  laplacian: Matrix;
+}
+
+/** Within-trial disagreement tolerated as rounding, in units of the smallest SE. */
+const EFFECT_TOLERANCE = 0.25;
+
+/**
+ * Turns pairwise rows into trials.
+ *
+ * Rows sharing a `studyId` are one trial. Repeated rows of a trial with only two
+ * arms are independent strata of it (e.g. reported by sex), so each stands alone.
+ */
+function buildTrials(studies: NMAStudy[], treatments: string[], tau2: number): Trial[] {
+  const indexOf = new Map(treatments.map((t, i) => [t, i]));
+  const rowsByStudy = new Map<string, NMAStudy[]>();
+  for (const s of studies) {
+    if (s.treatment1 === s.treatment2) {
+      throw new NMAInputError(`Study "${s.studyId}" compares a treatment to itself.`);
+    }
+    if (!Number.isFinite(s.effect) || !Number.isFinite(s.se) || s.se <= 0) {
+      throw new NMAInputError(
+        `Study "${s.studyId}" needs a finite effect and a standard error above 0.`
+      );
+    }
+    const rows = rowsByStudy.get(s.studyId);
+    if (rows) rows.push(s);
+    else rowsByStudy.set(s.studyId, [s]);
+  }
+
+  return [...rowsByStudy].flatMap(([studyId, rows]) => {
+    const names = new Set(rows.flatMap((r) => [r.treatment1, r.treatment2]));
+    const arms = [...names].map((t) => indexOf.get(t)!).sort((a, b) => a - b);
+    const groups = arms.length === 2 ? rows.map((r) => [r]) : [rows];
+    return groups.map((group) => buildTrial(studyId, arms, group, treatments, tau2));
+  });
+}
+
+function buildTrial(
+  studyId: string,
+  arms: number[],
+  rows: NMAStudy[],
+  treatments: string[],
+  tau2: number
+): Trial {
+  const m = arms.length;
+  const armOf = new Map(arms.map((t, i) => [treatments[t], i]));
+  const pairName = (i: number, j: number) => `${treatments[arms[i]]} vs ${treatments[arms[j]]}`;
+
+  const effects = zeros(m, m);
+  const variances = zeros(m, m); // 0 marks a pair not seen yet
+  for (const row of rows) {
+    const i = armOf.get(row.treatment1)!;
+    const j = armOf.get(row.treatment2)!;
+    if (variances[i][j] > 0) {
+      throw new NMAInputError(
+        `Study "${studyId}" has ${m} arms but lists ${pairName(Math.min(i, j), Math.max(i, j))} more than once.`
+      );
+    }
+    effects[i][j] = row.effect;
+    effects[j][i] = -row.effect;
+    variances[i][j] = variances[j][i] = row.se * row.se;
+  }
+
+  const missing: string[] = [];
   for (let i = 0; i < m; i++) {
-    for (let j = 0; j < n; j++) {
-      result[i] += A[i][j] * v[j];
+    for (let j = i + 1; j < m; j++) {
+      if (variances[i][j] === 0) missing.push(pairName(i, j));
     }
   }
-  return result;
-}
-
-/**
- * Computes the 2-norm of a column of a matrix.
- */
-function colNorm(A: Matrix, col: number): number {
-  let sum = 0;
-  for (let i = 0; i < A.length; i++) {
-    sum += A[i][col] * A[i][col];
-  }
-  return Math.sqrt(sum);
-}
-
-/**
- * Deep-copies a matrix.
- */
-function cloneMatrix(A: Matrix): Matrix {
-  return A.map((row) => [...row]);
-}
-
-/**
- * Computes the Singular Value Decomposition A = U * diag(S) * V^T
- * using the one-sided Jacobi iterative algorithm.
- *
- * This is a pure-TypeScript implementation suitable for small to medium
- * matrices (up to ~50x50 which is well beyond typical NMA networks).
- *
- * @param A - Input matrix (m x n), m >= n
- * @returns { U, S, V } where U is m x n, S is length-n array, V is n x n
- */
-function svd(A: Matrix): { U: Matrix; S: number[]; V: Matrix } {
-  const m = A.length;
-  const n = A[0].length;
-
-  // Work on a copy
-  const U = cloneMatrix(A);
-  const V = eye(n);
-
-  const maxIter = 200;
-  const tol = 1e-12;
-
-  // One-sided Jacobi SVD: repeatedly apply Jacobi rotations to U^T * U
-  for (let iter = 0; iter < maxIter; iter++) {
-    let converged = true;
-
-    for (let p = 0; p < n - 1; p++) {
-      for (let q = p + 1; q < n; q++) {
-        // Compute elements of 2x2 Gram matrix G = U^T * U for columns p, q
-        let alpha = 0;
-        let beta = 0;
-        let gamma = 0;
-        for (let i = 0; i < m; i++) {
-          alpha += U[i][p] * U[i][p];
-          beta += U[i][q] * U[i][q];
-          gamma += U[i][p] * U[i][q];
-        }
-
-        // Check convergence for this pair
-        if (Math.abs(gamma) < tol * Math.sqrt(alpha * beta + 1e-300)) continue;
-        converged = false;
-
-        // Compute Jacobi rotation angle
-        // When zeta = 0 (alpha == beta), the rotation should be pi/4,
-        // giving t = 1 (or -1 depending on sign of gamma).
-        const zeta = (beta - alpha) / (2 * gamma);
-        let t: number;
-        if (zeta === 0) {
-          t = 1; // pi/4 rotation
-        } else {
-          t =
-            Math.sign(zeta) / (Math.abs(zeta) + Math.sqrt(1 + zeta * zeta));
-        }
-        const c = 1 / Math.sqrt(1 + t * t);
-        const s = t * c;
-
-        // Apply rotation to columns of U
-        for (let i = 0; i < m; i++) {
-          const up = U[i][p];
-          const uq = U[i][q];
-          U[i][p] = c * up - s * uq;
-          U[i][q] = s * up + c * uq;
-        }
-
-        // Apply rotation to columns of V
-        for (let i = 0; i < n; i++) {
-          const vp = V[i][p];
-          const vq = V[i][q];
-          V[i][p] = c * vp - s * vq;
-          V[i][q] = s * vp + c * vq;
-        }
-      }
-    }
-
-    if (converged) break;
+  if (missing.length > 0) {
+    throw new NMAInputError(
+      `Study "${studyId}" has ${m} arms, so all ${(m * (m - 1)) / 2} comparisons between them ` +
+        `are needed. Missing: ${missing.join(", ")}. If these rows come from ` +
+        `different trials, give each trial its own study ID.`
+    );
   }
 
-  // Extract singular values and normalize U columns
-  const S: number[] = [];
-  for (let j = 0; j < n; j++) {
-    const norm = colNorm(U, j);
-    S.push(norm);
-    if (norm > tol) {
-      for (let i = 0; i < m; i++) {
-        U[i][j] /= norm;
+  const values = effects.map((row) => row.reduce((a, b) => a + b, 0) / m);
+  const smallestSE = Math.min(...rows.map((r) => r.se));
+  for (let i = 0; i < m; i++) {
+    for (let j = i + 1; j < m; j++) {
+      if (Math.abs(effects[i][j] - (values[i] - values[j])) > EFFECT_TOLERANCE * smallestSE) {
+        throw new NMAInputError(
+          `The effects of study "${studyId}" do not add up: in one trial, A vs B plus ` +
+            `B vs C must equal A vs C. Check the values and their direction.`
+        );
       }
     }
   }
 
-  // Sort singular values in descending order
-  const indices = Array.from({ length: n }, (_, i) => i);
-  indices.sort((a, b) => S[b] - S[a]);
-
-  const sortedS = indices.map((i) => S[i]);
-  const sortedU = zeros(m, n);
-  const sortedV = zeros(n, n);
-
-  for (let j = 0; j < n; j++) {
-    const srcIdx = indices[j];
-    for (let i = 0; i < m; i++) sortedU[i][j] = U[i][srcIdx];
-    for (let i = 0; i < n; i++) sortedV[i][j] = V[i][srcIdx];
+  const laplacian = trialLaplacian(variances, 0);
+  if (!laplacian) {
+    throw new NMAInputError(
+      `The standard errors of study "${studyId}" cannot all be right: no trial with ` +
+        `${m} arms could give this combination.`
+    );
   }
-
-  return { U: sortedU, S: sortedS, V: sortedV };
+  return {
+    arms,
+    values,
+    pairVariances: variances.map((row, i) => row.map((v, j) => (i === j ? 0 : v + tau2))),
+    laplacian: tau2 > 0 ? trialLaplacian(variances, tau2)! : laplacian,
+  };
 }
 
 /**
- * Computes the Moore-Penrose pseudoinverse of a symmetric matrix using SVD.
- *
- * For a matrix A = U * diag(S) * V^T, the pseudoinverse is:
- *   A+ = V * diag(1/S_i for S_i > tol, else 0) * U^T
- *
- * @param A - Symmetric matrix (n x n)
- * @param tol - Threshold below which singular values are treated as zero
- * @returns The pseudoinverse matrix A+ (n x n)
+ * Inverse covariance of a trial's centred arm values, from the variances of all
+ * its pairwise differences. Null if no covariance matrix has those variances.
  */
-function pseudoinverse(A: Matrix, tol: number = 1e-10): Matrix {
-  const { U, S, V } = svd(A);
-  const n = S.length;
-
-  // Build diagonal of reciprocal singular values
-  const Sinv = zeros(n, n);
-  for (let i = 0; i < n; i++) {
-    Sinv[i][i] = S[i] > tol ? 1 / S[i] : 0;
-  }
-
-  // A+ = V * Sinv * U^T
-  return matMul(matMul(V, Sinv), transpose(U));
+function trialLaplacian(pairVariances: Matrix, tau2: number): Matrix | null {
+  const m = pairVariances.length;
+  const V = pairVariances.map((row, i) => row.map((v, j) => (i === j ? 0 : v + tau2)));
+  const rowMeans = V.map((row) => row.reduce((a, b) => a + b, 0) / m);
+  const mean = rowMeans.reduce((a, b) => a + b, 0) / m;
+  const covariance = V.map((row, i) =>
+    row.map((v, j) => -0.5 * (v - rowMeans[i] - rowMeans[j] + mean))
+  );
+  return pseudoinverse(covariance, 1e-9);
 }
-
-// ---------------------------------------------------------------------------
-// Standard normal CDF (duplicated from meta-analysis.ts to avoid
-// exporting internal helpers; kept minimal)
-// ---------------------------------------------------------------------------
-
-/** Standard normal CDF (Abramowitz & Stegun approximation). */
-function normalCDF(z: number): number {
-  const a1 = 0.254829592;
-  const a2 = -0.284496736;
-  const a3 = 1.421413741;
-  const a4 = -1.453152027;
-  const a5 = 1.061405429;
-  const p = 0.3275911;
-
-  const sign = z < 0 ? -1 : 1;
-  const az = Math.abs(z) / Math.sqrt(2);
-  const t = 1.0 / (1.0 + p * az);
-  const y =
-    1.0 - ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t * Math.exp(-az * az);
-
-  return 0.5 * (1.0 + sign * y);
-}
-
-/** Two-tailed p-value from z-score. */
-function zToPValue(z: number): number {
-  return 2 * (1 - normalCDF(Math.abs(z)));
-}
-
-const Z_95 = 1.96;
 
 // ---------------------------------------------------------------------------
 // Network graph construction
 // ---------------------------------------------------------------------------
 
-/**
- * Aggregates multiple studies comparing the same pair of treatments
- * into a single weight (sum of inverse variances) and pooled effect.
- */
+/** All trials' evidence on one pair of treatments. */
 interface AggregatedEdge {
   treatment1: string;
   treatment2: string;
@@ -338,25 +337,25 @@ interface AggregatedEdge {
   loIdx: number;
   /** Index of treatment2 in the treatments array (canonical: lo < hi). */
   hiIdx: number;
-  weight: number; // sum of 1/(se^2 + tau^2) across studies
-  pooledEffect: number; // inverse-variance weighted mean (lo -> hi direction)
+  /** Sum of the trials' weights; in multi-arm trials these allow for shared patients. */
+  weight: number;
+  /** Weighted mean effect (lo vs hi). */
+  pooledEffect: number;
   studyCount: number;
+}
+
+function listTreatments(studies: NMAStudy[]): string[] {
+  return Array.from(new Set(studies.flatMap((s) => [s.treatment1, s.treatment2]))).sort();
 }
 
 /**
  * Builds the adjacency matrix, graph Laplacian, and aggregated edge data
  * from a set of NMA studies.
  *
- * Steps:
- *  1. Extract unique treatments and assign indices
- *  2. Aggregate studies per comparison (inverse-variance pooling)
- *  3. Build weighted adjacency matrix A (weights = sum of 1/variance)
- *  4. Build Laplacian L = D - A (D = diagonal matrix of row sums)
- *
  * @param studies - Array of pairwise study comparisons
  * @param tau2 - Between-study heterogeneity variance (0 for fixed-effects)
  * @returns treatments, adjacency matrix, Laplacian, aggregated edges
- * @throws Error if the network is disconnected
+ * @throws NMAInputError if the network is disconnected or a trial is unusable
  */
 export function buildNetworkGraph(
   studies: NMAStudy[],
@@ -367,101 +366,62 @@ export function buildNetworkGraph(
   laplacian: Matrix;
   edges: AggregatedEdge[];
 } {
-  // 1. Extract unique treatments
-  const treatmentSet = new Set<string>();
-  for (const s of studies) {
-    treatmentSet.add(s.treatment1);
-    treatmentSet.add(s.treatment2);
-  }
-  const treatments = Array.from(treatmentSet).sort();
-  const k = treatments.length;
-  const indexOf = new Map<string, number>();
-  treatments.forEach((t, i) => indexOf.set(t, i));
+  const treatments = listTreatments(studies);
+  const trials = buildTrials(studies, treatments, tau2);
+  validateConnectivity(trials, treatments.length);
 
-  // 2. Aggregate studies per comparison
-  const edgeMap = new Map<string, { weight: number; weightedEffect: number; count: number }>();
+  const laplacian = sumLaplacians(trials, treatments.length);
+  const adjacency = laplacian.map((row, i) => row.map((x, j) => (i === j ? 0 : -x)));
 
-  for (const s of studies) {
-    // Canonical key: always smaller index first
-    const i1 = indexOf.get(s.treatment1)!;
-    const i2 = indexOf.get(s.treatment2)!;
-    const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1];
-    const key = `${lo}:${hi}`;
-
-    // Weight for this study: 1 / (se^2 + tau^2)
-    const w = 1 / (s.se * s.se + tau2);
-    // Effect direction: canonical direction is lo -> hi
-    const eff = i1 < i2 ? s.effect : -s.effect;
-
-    const existing = edgeMap.get(key);
-    if (existing) {
-      existing.weight += w;
-      existing.weightedEffect += w * eff;
-      existing.count += 1;
-    } else {
-      edgeMap.set(key, { weight: w, weightedEffect: w * eff, count: 1 });
+  const totals = new Map<string, { weight: number; weightedEffect: number; count: number }>();
+  for (const { arms, values, laplacian: L } of trials) {
+    for (let i = 0; i < arms.length; i++) {
+      for (let j = i + 1; j < arms.length; j++) {
+        const key = `${arms[i]}:${arms[j]}`;
+        const total = totals.get(key) ?? { weight: 0, weightedEffect: 0, count: 0 };
+        total.weight -= L[i][j];
+        total.weightedEffect -= L[i][j] * (values[i] - values[j]);
+        total.count += 1;
+        totals.set(key, total);
+      }
     }
   }
 
-  // Build aggregated edges
-  const edges: AggregatedEdge[] = [];
-  for (const [key, val] of edgeMap) {
-    const [lo, hi] = key.split(":").map(Number);
-    edges.push({
-      treatment1: treatments[lo],
-      treatment2: treatments[hi],
-      loIdx: lo,
-      hiIdx: hi,
-      weight: val.weight,
-      pooledEffect: val.weightedEffect / val.weight,
-      studyCount: val.count,
-    });
-  }
+  const edges = [...totals].map(([key, { weight, weightedEffect, count }]) => {
+    const [loIdx, hiIdx] = key.split(":").map(Number);
+    return {
+      treatment1: treatments[loIdx],
+      treatment2: treatments[hiIdx],
+      loIdx,
+      hiIdx,
+      weight,
+      pooledEffect: weightedEffect / weight,
+      studyCount: count,
+    };
+  });
 
-  // 3. Build adjacency matrix
-  const A = zeros(k, k);
-  for (const edge of edges) {
-    A[edge.loIdx][edge.hiIdx] = edge.weight;
-    A[edge.hiIdx][edge.loIdx] = edge.weight;
-  }
-
-  // 4. Build Laplacian L = D - A
-  const L = zeros(k, k);
-  for (let i = 0; i < k; i++) {
-    let degree = 0;
-    for (let j = 0; j < k; j++) {
-      degree += A[i][j];
-      L[i][j] = -A[i][j];
-    }
-    L[i][i] = degree;
-  }
-
-  // 5. Check connectivity via the rank of L
-  validateConnectivity(L, k);
-
-  return { treatments, adjacency: A, laplacian: L, edges };
+  return { treatments, adjacency, laplacian, edges };
 }
 
 /**
- * Validates that the network is connected by checking that the Laplacian
- * has exactly one zero singular value (within tolerance).
+ * Checks that every treatment can be reached from every other one.
  *
- * @throws Error if the network is disconnected
+ * @throws NMAInputError if the network is disconnected
  */
-function validateConnectivity(L: Matrix, k: number): void {
-  if (k <= 1) return;
-
-  const { S } = svd(L);
-  // Count near-zero singular values
-  const tol = 1e-8;
-  let zeroCount = 0;
-  for (const s of S) {
-    if (s < tol) zeroCount++;
+function validateConnectivity(trials: Trial[], k: number): void {
+  const component = Array.from({ length: k }, (_, i) => i);
+  for (const { arms } of trials) {
+    const merged = new Set(arms.map((a) => component[a]));
+    const target = component[arms[0]];
+    component.forEach((c, i) => {
+      if (merged.has(c)) component[i] = target;
+    });
   }
 
-  if (zeroCount > 1) {
-    throw new Error(
-      `Disconnected network detected: the treatment network has ${zeroCount} ` +
+  const count = new Set(component).size;
+  if (count > 1) {
+    throw new NMAInputError(
+      `Disconnected network detected: the treatment network has ${count} ` +
         `connected components. All treatments must be connected (directly or ` +
         `indirectly) for network meta-analysis.`
     );
@@ -472,46 +432,39 @@ function validateConnectivity(L: Matrix, k: number): void {
 // Core NMA computation
 // ---------------------------------------------------------------------------
 
-/**
- * Computes the node potential vector from the Laplacian pseudoinverse
- * and the aggregated edge data (Ruecker 2012, equation 11).
- *
- * The key insight: In graph-theoretical NMA, each node (treatment) gets a
- * "potential" value, and the relative effect between treatments i and j is
- * simply theta_i - theta_j.
- *
- * The potentials are computed as:
- *   theta = L+ * b
- * where b is the "current injection" vector:
- *   b_i = sum over edges incident to i of (w_e * y_e * sign_e)
- *
- * Here w_e is the weight of edge e, y_e is the observed direct effect,
- * and sign_e is +1 if i is the "hi" node and -1 if i is the "lo" node.
- *
- * @param Lplus - Pseudoinverse of the Laplacian (k x k)
- * @param edges - Aggregated edge data
- * @param k - Number of treatments
- * @returns Node potential vector (length k)
- */
-function computeNodePotentials(
-  Lplus: Matrix,
-  edges: AggregatedEdge[],
-  k: number
-): number[] {
-  // Build the "current injection" vector b
-  // b_i = sum over edges e incident to i of: w_e * y_e * direction
-  // For edge (lo, hi) with pooled effect y (in lo->hi direction):
-  //   contribution to b[lo] = +w * y  (current flows from lo)
-  //   contribution to b[hi] = -w * y  (current flows into hi)
-  const b = new Array(k).fill(0);
-  for (const edge of edges) {
-    const flow = edge.weight * edge.pooledEffect;
-    b[edge.loIdx] += flow;
-    b[edge.hiIdx] -= flow;
+function sumLaplacians(trials: Trial[], k: number): Matrix {
+  const L = zeros(k, k);
+  for (const { arms, laplacian } of trials) {
+    arms.forEach((a, i) => arms.forEach((b, j) => (L[a][b] += laplacian[i][j])));
   }
+  return L;
+}
 
-  // theta = L+ * b
-  return matVecMul(Lplus, b);
+/**
+ * Fits the network: node potentials theta = L+ * sum(L_trial * y_trial), so that
+ * the effect of treatment i vs j is theta_i - theta_j (Ruecker 2012).
+ */
+function fitNetwork(trials: Trial[], k: number): { Lplus: Matrix; potentials: number[] } {
+  const Lplus = pseudoinverse(sumLaplacians(trials, k));
+  if (!Lplus) {
+    throw new NMAInputError(
+      "The network could not be solved: the standard errors differ too much in size."
+    );
+  }
+  const flow = new Array(k).fill(0);
+  for (const { arms, values, laplacian } of trials) {
+    matVecMul(laplacian, values).forEach((x, i) => (flow[arms[i]] += x));
+  }
+  return { Lplus, potentials: matVecMul(Lplus, flow) };
+}
+
+/** Weighted squared distance between the trials and a set of node potentials. */
+function cochranQ(trials: Trial[], potentials: number[]): number {
+  return trials.reduce(
+    (sum, { arms, values, laplacian }) =>
+      sum + quadraticForm(laplacian, values.map((v, i) => v - potentials[arms[i]])),
+    0
+  );
 }
 
 /**
@@ -527,7 +480,7 @@ function computeNodePotentials(
  *
  * @param treatments - Ordered treatment labels
  * @param Lplus - Moore-Penrose pseudoinverse of the Laplacian
- * @param potentials - Node potential vector from computeNodePotentials
+ * @param potentials - Node potentials (one value per treatment)
  * @returns leagueTable (effects) and leagueTableSE (standard errors)
  */
 export function computeLeagueTable(
@@ -612,62 +565,82 @@ export function computePScores(
 }
 
 /**
- * Estimates the common heterogeneity variance (tau-squared) for the network
- * using a DerSimonian-Laird-type Q-based estimator on the residuals of the
- * fixed-effects NMA model.
+ * Fits the fixed-effect model and derives from it Cochran's Q, its split into
+ * heterogeneity and inconsistency, and the common tau-squared.
  *
- * @param studies - Array of NMA studies
- * @returns Estimated tau-squared
+ * Heterogeneity is measured within each design (set of treatments compared),
+ * where trials can only differ from one another. What is left of Q is
+ * disagreement between designs, i.e. inconsistency.
  */
-function estimateNetworkTau2(studies: NMAStudy[]): number {
-  if (studies.length <= 2) return 0;
+function assessHeterogeneity(
+  trials: Trial[],
+  k: number
+): { q: NonNullable<NMAResult["q"]>; tau2: number } {
+  const { Lplus, potentials } = fitNetwork(trials, k);
+  const Q = cochranQ(trials, potentials);
+  const df = trials.reduce((sum, t) => sum + t.arms.length - 1, 0) - (k - 1);
 
-  // Build fixed-effects network
-  const { treatments, laplacian, edges } = buildNetworkGraph(studies, 0);
-  const Lplus = pseudoinverse(laplacian);
-  const potentials = computeNodePotentials(Lplus, edges, treatments.length);
-  const { leagueTable } = computeLeagueTable(treatments, Lplus, potentials);
-
-  const indexOf = new Map<string, number>();
-  treatments.forEach((t, i) => indexOf.set(t, i));
-
-  // Compute Q statistic from residuals
-  const weights: number[] = [];
-  const residuals: number[] = [];
-
-  for (const s of studies) {
-    const i = indexOf.get(s.treatment1)!;
-    const j = indexOf.get(s.treatment2)!;
-    const predicted = leagueTable[i][j];
-    const w = 1 / (s.se * s.se);
-    weights.push(w);
-    residuals.push(s.effect - predicted);
+  const designs = new Map<string, Trial[]>();
+  for (const trial of trials) {
+    const key = trial.arms.join(":");
+    designs.set(key, [...(designs.get(key) ?? []), trial]);
+  }
+  let Qwithin = 0;
+  let dfWithin = 0;
+  for (const design of designs.values()) {
+    if (design.length === 1) continue;
+    const m = design[0].arms.length;
+    const local = design.map((t) => ({ ...t, arms: t.arms.map((_, i) => i) }));
+    Qwithin += cochranQ(local, fitNetwork(local, m).potentials);
+    dfWithin += (design.length - 1) * (m - 1);
   }
 
-  const Q = residuals.reduce((sum, r, i) => sum + weights[i] * r * r, 0);
-  const totalW = weights.reduce((a, b) => a + b, 0);
+  // Generalized DerSimonian-Laird: E(Q) = df + tau2 * C, where
+  // C = 1/2 * [sum tr(L_trial) - tr(L+ * sum L_trial^2)]
+  let C = 0;
+  for (const { arms, laplacian } of trials) {
+    for (let i = 0; i < arms.length; i++) {
+      C += laplacian[i][i] / 2;
+      for (let j = 0; j < arms.length; j++) {
+        const squared = laplacian[i].reduce((sum, x, h) => sum + x * laplacian[h][j], 0);
+        C -= (squared * Lplus[arms[i]][arms[j]]) / 2;
+      }
+    }
+  }
 
-  // df = number of studies - (k - 1) where k = number of treatments
-  const k = treatments.length;
-  const df = studies.length - (k - 1);
-
-  if (df <= 0) return 0;
-
-  const C = totalW - weights.reduce((s, w) => s + (w * w) / totalW, 0);
-  return C > 0 ? Math.max(0, (Q - df) / C) : 0;
+  const test = (value: number, freedom: number): QTest => {
+    const stat = freedom > 0 ? Math.max(0, value) : 0;
+    return { Q: stat, df: freedom, pValue: chiSquaredPValue(stat, freedom) };
+  };
+  return {
+    q: {
+      total: test(Q, df),
+      heterogeneity: test(Qwithin, dfWithin),
+      inconsistency: test(Q - Qwithin, df - dfWithin),
+    },
+    tau2: df > 0 ? Math.max(0, (Q - df) / C) : 0,
+  };
 }
 
 /**
- * Tests for inconsistency using the node-splitting approach (Dias et al. 2010).
+ * Indirect evidence with less than this share of the weight is not reported, as in
+ * netsplit() (its tol.direct). So little of it is an artefact of rounding: trials
+ * of the same arms would seem to contradict themselves.
+ */
+const SMALLEST_INDIRECT_SHARE = 0.0005;
+
+/**
+ * Compares direct with indirect evidence for every comparison that has both.
  *
- * For each comparison that has both direct and indirect evidence (i.e., it
- * participates in at least one closed loop), this function:
- *  1. Estimates the direct effect from studies comparing i vs j directly
- *  2. Estimates the indirect effect from the network excluding direct i-j studies
- *  3. Tests the difference (direct - indirect) for significance
+ * Direct evidence is the pooled result of the trials that compare the pair. The
+ * network estimate is a weighted mean of direct and indirect evidence, where the
+ * weight of the direct part is var(network) / var(direct), so the indirect part
+ * follows by back-calculation (Koenig et al. 2013). Unlike leaving the pair's
+ * rows out and refitting, this stays right when the pair comes from trials with
+ * more than two arms. It is the default method of netsplit() in netmeta.
  *
  * @param studies - Array of NMA studies
- * @param nmaResult - Full NMA result (used to identify comparisons)
+ * @param nmaResult - Full NMA result (used for the order of treatments)
  * @param tau2 - Heterogeneity variance
  * @returns Array of inconsistency test results for each testable comparison
  */
@@ -676,97 +649,46 @@ export function testInconsistency(
   nmaResult: NMAResult,
   tau2: number = 0
 ): NMAResult["inconsistency"] {
-  const results: NMAResult["inconsistency"] = [];
-  const treatments = nmaResult.treatments;
-  const indexOf = new Map<string, number>();
-  treatments.forEach((t, i) => indexOf.set(t, i));
+  const { treatments } = nmaResult;
+  const k = treatments.length;
+  const trials = buildTrials(studies, treatments, tau2);
+  const { Lplus, potentials } = fitNetwork(trials, k);
 
-  // Identify direct comparisons (pairs with at least one study)
-  const directPairs = new Map<string, NMAStudy[]>();
-  for (const s of studies) {
-    const i = indexOf.get(s.treatment1)!;
-    const j = indexOf.get(s.treatment2)!;
-    const [lo, hi] = i < j ? [i, j] : [j, i];
-    const key = `${lo}:${hi}`;
-    if (!directPairs.has(key)) directPairs.set(key, []);
-    directPairs.get(key)!.push(s);
+  const pairs = new Map<string, { weight: number; weightedEffect: number }>();
+  for (const { arms, values, pairVariances } of trials) {
+    for (let i = 0; i < arms.length; i++) {
+      for (let j = i + 1; j < arms.length; j++) {
+        const key = `${arms[i]}:${arms[j]}`;
+        const pair = pairs.get(key) ?? { weight: 0, weightedEffect: 0 };
+        const w = 1 / pairVariances[i][j];
+        pair.weight += w;
+        // From the values the network uses, so that the rounding of the effects
+        // of a multi-arm trial does not count as disagreement
+        pair.weightedEffect += w * (values[i] - values[j]);
+        pairs.set(key, pair);
+      }
+    }
   }
 
-  // For each direct comparison, check if removing it still leaves a connected network
-  for (const [key, directStudies] of directPairs) {
-    const [lo, hi] = key.split(":").map(Number);
-    const t1 = treatments[lo];
-    const t2 = treatments[hi];
+  const results: NMAResult["inconsistency"] = [];
+  for (const [key, { weight, weightedEffect }] of pairs) {
+    const [i, j] = key.split(":").map(Number);
+    const direct = weightedEffect / weight;
+    const network = potentials[i] - potentials[j];
+    const networkVariance = Lplus[i][i] + Lplus[j][j] - 2 * Lplus[i][j];
 
-    // Direct estimate: inverse-variance pooled from direct studies (canonical lo->hi)
-    const directWeights = directStudies.map((s) => 1 / (s.se * s.se + tau2));
-    const totalDW = directWeights.reduce((a, b) => a + b, 0);
-    const directEffects = directStudies.map((s) => {
-      const i = indexOf.get(s.treatment1)!;
-      const j = indexOf.get(s.treatment2)!;
-      return i < j ? s.effect : -s.effect;
-    });
-    const directEffect =
-      directEffects.reduce((sum, e, i) => sum + directWeights[i] * e, 0) / totalDW;
-    const directSE = Math.sqrt(1 / totalDW);
+    const indirectShare = 1 - networkVariance * weight;
+    if (indirectShare < SMALLEST_INDIRECT_SHARE) continue; // direct evidence only
 
-    // Indirect estimate: NMA excluding direct studies for this comparison
-    const indirectStudies = studies.filter((s) => {
-      const i = indexOf.get(s.treatment1)!;
-      const j = indexOf.get(s.treatment2)!;
-      const [a, b] = i < j ? [i, j] : [j, i];
-      return !(a === lo && b === hi);
-    });
-
-    // Need at least some remaining studies
-    if (indirectStudies.length === 0) continue;
-
-    let indirectEffect: number;
-    let indirectSE: number;
-
-    try {
-      const indirectGraph = buildNetworkGraph(indirectStudies, tau2);
-      const indirectTreatments = indirectGraph.treatments;
-
-      // Both treatments must still be in the indirect network
-      if (
-        !indirectTreatments.includes(t1) ||
-        !indirectTreatments.includes(t2)
-      ) {
-        continue;
-      }
-
-      const indirectLplus = pseudoinverse(indirectGraph.laplacian);
-      const indirectPotentials = computeNodePotentials(
-        indirectLplus,
-        indirectGraph.edges,
-        indirectTreatments.length
-      );
-      const { leagueTable: indirectLT, leagueTableSE: indirectSEs } =
-        computeLeagueTable(indirectTreatments, indirectLplus, indirectPotentials);
-
-      const ii = indirectTreatments.indexOf(t1);
-      const jj = indirectTreatments.indexOf(t2);
-      // Use lo->hi convention to match direct effect direction
-      indirectEffect = indirectLT[ii][jj];
-      indirectSE = indirectSEs[ii][jj];
-    } catch {
-      // Network disconnected without these studies — no indirect path
-      continue;
-    }
-
-    // Test: z = (direct - indirect) / sqrt(se_direct^2 + se_indirect^2)
-    const diff = directEffect - indirectEffect;
-    const diffSE = Math.sqrt(directSE * directSE + indirectSE * indirectSE);
-    const zVal = diffSE > 0 ? diff / diffSE : 0;
-    const pVal = zToPValue(zVal);
-
+    const indirect = (network - (1 - indirectShare) * direct) / indirectShare;
+    const diff = direct - indirect;
+    const diffVariance = 1 / weight + networkVariance / indirectShare;
     results.push({
-      comparison: `${t1} vs ${t2}`,
-      direct: directEffect,
-      indirect: indirectEffect,
+      comparison: `${treatments[i]} vs ${treatments[j]}`,
+      direct,
+      indirect,
       diff,
-      pValue: pVal,
+      pValue: zToPValue(diff / Math.sqrt(diffVariance)),
     });
   }
 
@@ -778,144 +700,85 @@ export function testInconsistency(
  *
  * Nodes are sized by the number of studies involving that treatment.
  * Edges are weighted by the number of studies for that comparison.
- *
- * @param studies - Array of NMA studies
- * @param treatments - Ordered treatment labels
- * @returns Network geometry with nodes and edges
  */
 function extractNetworkGeometry(
-  studies: NMAStudy[],
+  trials: Trial[],
+  edges: AggregatedEdge[],
   treatments: string[]
 ): NMAResult["networkGeometry"] {
-  const treatmentCounts = new Map<string, number>();
-  for (const t of treatments) treatmentCounts.set(t, 0);
-  for (const s of studies) {
-    treatmentCounts.set(s.treatment1, (treatmentCounts.get(s.treatment1) || 0) + 1);
-    treatmentCounts.set(s.treatment2, (treatmentCounts.get(s.treatment2) || 0) + 1);
-  }
-
-  const indexOf = new Map<string, number>();
-  treatments.forEach((t, i) => indexOf.set(t, i));
-
-  const edgeCounts = new Map<string, number>();
-  for (const s of studies) {
-    const i = indexOf.get(s.treatment1)!;
-    const j = indexOf.get(s.treatment2)!;
-    const [lo, hi] = i < j ? [i, j] : [j, i];
-    const key = `${lo}:${hi}`;
-    edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
-  }
-
-  const nodes = treatments.map((t) => ({
-    id: t,
-    size: treatmentCounts.get(t) || 0,
-  }));
-
-  const edgesOut: NMAResult["networkGeometry"]["edges"] = [];
-  for (const [key, count] of edgeCounts) {
-    const [lo, hi] = key.split(":").map(Number);
-    edgesOut.push({
-      source: treatments[lo],
-      target: treatments[hi],
-      weight: count,
-    });
-  }
-
-  return { nodes, edges: edgesOut };
+  return {
+    nodes: treatments.map((id, i) => ({
+      id,
+      size: trials.filter((t) => t.arms.includes(i)).length,
+    })),
+    edges: edges.map((e) => ({
+      source: e.treatment1,
+      target: e.treatment2,
+      weight: e.studyCount,
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Main NMA entry point
 // ---------------------------------------------------------------------------
 
+export interface NMAOptions {
+  /** Rank lower effects as better, e.g. for deaths. Default: higher is better. */
+  lowerIsBetter?: boolean;
+}
+
 /**
  * Runs a full network meta-analysis using the graph-theoretical approach.
  *
- * This is the main entry point for NMA computation. It:
- *  1. Optionally estimates tau2 for random-effects models
- *  2. Builds the network graph with appropriate weights
- *  3. Computes the Laplacian pseudoinverse
- *  4. Computes node potentials (projected effects)
- *  5. Derives all pairwise effects and confidence intervals
- *  6. Computes P-scores for treatment ranking
- *  7. Tests for inconsistency via node-splitting
- *  8. Extracts network geometry for visualization
- *
- * @param studies - Array of pairwise study comparisons
- * @param model - "fixed" for inverse-variance weighting, "random" for DL-adjusted
+ * @param studies - Array of pairwise study comparisons. A trial with three or
+ *   more arms must list all of its pairs under one studyId.
+ * @param model - "fixed" for inverse-variance weighting, "random" for one common
+ *   between-study variance (DerSimonian-Laird)
  * @returns Complete NMA result
- * @throws Error if no studies provided or network is disconnected
+ * @throws NMAInputError if the studies cannot be analysed as entered
  */
 export function computeNMA(
   studies: NMAStudy[],
-  model: "fixed" | "random" = "fixed"
+  model: "fixed" | "random" = "fixed",
+  options: NMAOptions = {}
 ): NMAResult {
   if (studies.length === 0) {
-    throw new Error("No studies provided for network meta-analysis.");
+    throw new NMAInputError("No studies provided for network meta-analysis.");
   }
 
-  // Step 1: Estimate heterogeneity for random-effects
-  let tau2 = 0;
-  if (model === "random" && studies.length > 2) {
-    tau2 = estimateNetworkTau2(studies);
-  }
-
-  // Step 2: Build network graph (weights adjusted by tau2)
-  const { treatments, laplacian, edges } = buildNetworkGraph(studies, tau2);
+  const { treatments, edges } = buildNetworkGraph(studies);
   const k = treatments.length;
+  const fixedTrials = buildTrials(studies, treatments, 0);
 
-  // Step 3: Compute Moore-Penrose pseudoinverse of the Laplacian
-  const Lplus = pseudoinverse(laplacian);
+  const { q, tau2: estimatedTau2 } = assessHeterogeneity(fixedTrials, k);
+  const tau2 = model === "random" ? estimatedTau2 : 0;
+  const trials = tau2 > 0 ? buildTrials(studies, treatments, tau2) : fixedTrials;
 
-  // Step 4: Compute node potentials (Ruecker 2012 eq. 11)
-  const potentials = computeNodePotentials(Lplus, edges, k);
+  const { Lplus, potentials } = fitNetwork(trials, k);
+  const { leagueTable, leagueTableSE } = computeLeagueTable(treatments, Lplus, potentials);
 
-  // Step 5: Compute league table (effects and SEs)
-  const { leagueTable, leagueTableSE } = computeLeagueTable(
-    treatments,
-    Lplus,
-    potentials
+  const leagueTableCI = leagueTable.map((row, i) =>
+    row.map((effect, j) => ({
+      lower: effect - Z_975 * leagueTableSE[i][j],
+      upper: effect + Z_975 * leagueTableSE[i][j],
+    }))
   );
 
-  // Step 6: Build confidence interval matrix
-  const leagueTableCI: NMAResult["leagueTableCI"] = [];
-  for (let i = 0; i < k; i++) {
-    leagueTableCI.push([]);
-    for (let j = 0; j < k; j++) {
-      if (i === j) {
-        leagueTableCI[i].push({ lower: 0, upper: 0 });
-      } else {
-        leagueTableCI[i].push({
-          lower: leagueTable[i][j] - Z_95 * leagueTableSE[i][j],
-          upper: leagueTable[i][j] + Z_95 * leagueTableSE[i][j],
-        });
-      }
-    }
-  }
+  const rankedEffects = options.lowerIsBetter
+    ? leagueTable.map((row) => row.map((effect) => -effect))
+    : leagueTable;
 
-  // Step 7: Compute P-scores
-  const pScores = computePScores(treatments, leagueTable, leagueTableSE);
-
-  // Step 8: Extract network geometry
-  const networkGeometry = extractNetworkGeometry(studies, treatments);
-
-  // Build partial result for inconsistency testing
-  const partialResult: NMAResult = {
+  const result: NMAResult = {
     treatments,
     leagueTable,
     leagueTableCI,
-    pScores,
+    pScores: computePScores(treatments, rankedEffects, leagueTableSE),
     inconsistency: [],
-    networkGeometry,
+    networkGeometry: extractNetworkGeometry(fixedTrials, edges, treatments),
     tau2,
     model,
+    q,
   };
-
-  // Step 9: Test inconsistency
-  const inconsistency = testInconsistency(studies, partialResult, tau2);
-
-  return {
-    ...partialResult,
-    inconsistency,
-  };
+  return { ...result, inconsistency: testInconsistency(studies, result, tau2) };
 }

@@ -389,13 +389,11 @@ describe("computeRandomEffectsMeta — DerSimonian-Laird", () => {
     expect(totalPct).toBeCloseTo(100, 2);
   });
 
-  it("single study: DerSimonian-Laird is undefined (NaN) because C=0 in tau² denominator", () => {
-    // With k=1, C = totalW - sum(w²)/totalW = 0, so tau² = (Q-df)/C = 0/0 = NaN.
-    // This is a known mathematical limitation of the DL estimator for a single study;
-    // the fixed-effects model should be used instead in that case.
-    const single = [makeStudy("X", 0.7, 0.3)];
-    const { pooled } = computeRandomEffectsMeta(single);
-    expect(isNaN(pooled.effect)).toBe(true);
+  it("single study: tau² is 0 and the study is its own pooled result", () => {
+    const { pooled, heterogeneity } = computeRandomEffectsMeta([makeStudy("X", 0.7, 0.3)]);
+    expect(heterogeneity.tau2).toBe(0);
+    expect(pooled.effect).toBeCloseTo(0.7, 10);
+    expect(pooled.se).toBeCloseTo(0.3, 10);
   });
 
   it("identical effects: random-effects equals fixed-effects (tau²=0)", () => {
@@ -1185,16 +1183,15 @@ describe("REML estimator — extended benchmarks", () => {
   it("REML tau² is near zero for benchmark dataset (low heterogeneity, Q ≈ df)", () => {
     const reml = computeREML(benchmarkStudies);
     // Q ≈ 5.95 with df = 4 means only marginal heterogeneity.
-    // REML correctly shrinks tau² toward 0 (DL gives ~0.007).
-    expect(reml.tau2).toBeLessThan(0.005);
-    expect(reml.tau2).toBeGreaterThanOrEqual(0);
+    // metafor 5.2.1: rma(yi = c(.5,.3,.7,.4,.6), sei = c(.1,.15,.12,.11,.13), method = "REML")
+    expect(reml.tau2).toBeCloseTo(0.0059141, 6);
   });
 
   it("REML tau² matches metafor benchmark for heterogeneous dataset", () => {
     // Dataset with clear heterogeneity:
     // effects [0.2, 0.8, 0.1, 1.0, 0.5], SE [0.1, 0.15, 0.12, 0.11, 0.13]
     // metafor::rma(yi = c(0.2,0.8,0.1,1.0,0.5), sei = c(0.1,0.15,0.12,0.11,0.13), method="REML")
-    // tau² ≈ 0.119
+    // tau² = 0.1346739 (metafor 5.2.1)
     const hetStudies: StudyEffect[] = [
       makeStudy("M1", 0.2, 0.10),
       makeStudy("M2", 0.8, 0.15),
@@ -1204,9 +1201,7 @@ describe("REML estimator — extended benchmarks", () => {
     ];
     const reml = computeREML(hetStudies);
     expect(reml.converged).toBe(true);
-    // REML should give a tau² in the range [0.08, 0.16] for this dataset
-    expect(reml.tau2).toBeGreaterThan(0.08);
-    expect(reml.tau2).toBeLessThan(0.16);
+    expect(reml.tau2).toBeCloseTo(0.1346739, 5);
   });
 
   it("REML vs DL comparison — REML tau² differs from DL for the same dataset", () => {
@@ -1419,8 +1414,7 @@ describe("REML + HKSJ + prediction interval — combined benchmark", () => {
     expect(result.pooled.effect).toBeCloseTo(0.5, 1);
 
     // 2. REML tau² should be near zero (low heterogeneity in benchmark dataset)
-    expect(result.heterogeneity.tau2).toBeLessThan(0.005);
-    expect(result.heterogeneity.tau2).toBeGreaterThanOrEqual(0);
+    expect(result.heterogeneity.tau2).toBeCloseTo(0.0059141, 6);
 
     // 3. HKSJ CI should be wider than a Wald CI from the same REML model
     const waldResult = computeRandomEffectsMeta(

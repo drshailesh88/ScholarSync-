@@ -13,6 +13,8 @@ import { projects } from "@/lib/db/schema";
 import { eq, and } from "drizzle-orm";
 import {
   computeNMA,
+  NMAInputError,
+  type NMAResult,
   type NMAStudy,
 } from "@/lib/systematic-review/network-meta-analysis";
 
@@ -99,6 +101,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ result });
   } catch (error) {
+    if (error instanceof NMAInputError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     console.error("NMA error:", error);
     const message =
       error instanceof Error ? error.message : "Failed to run NMA";
@@ -109,6 +114,24 @@ export async function POST(req: Request) {
 // ---------------------------------------------------------------------------
 // GET — Retrieve saved NMA results
 // ---------------------------------------------------------------------------
+
+/**
+ * Results saved without `q` come from the engine that counted every pair of a
+ * multi-arm trial as its own study, which made intervals too narrow. Compute
+ * them again from the saved studies; if those are not usable, show no result
+ * rather than a wrong one (the studies stay on screen and can be run again).
+ */
+function refreshOldResult(
+  saved: NMAResult | null,
+  studies: NMAStudy[] | null
+): NMAResult | null {
+  if (!saved || saved.q || !studies) return saved;
+  try {
+    return computeNMA(studies, saved.model);
+  } catch {
+    return null;
+  }
+}
 
 export async function GET(req: Request) {
   try {
@@ -138,8 +161,11 @@ export async function GET(req: Request) {
     }
 
     const metadata = (project.metadata as Record<string, unknown>) ?? {};
-    const nmaResult = metadata.nmaResult ?? null;
     const nmaStudies = metadata.nmaStudies ?? null;
+    const nmaResult = refreshOldResult(
+      (metadata.nmaResult as NMAResult | undefined) ?? null,
+      nmaStudies as NMAStudy[] | null
+    );
     const nmaLastRun = metadata.nmaLastRun ?? null;
 
     return NextResponse.json({ result: nmaResult, studies: nmaStudies, lastRun: nmaLastRun });
