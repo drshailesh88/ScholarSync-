@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   generateFollowUpSuggestionsMock: vi.fn(),
+  getCurrentUserId: vi.fn(),
 }));
+
+vi.mock("@/lib/auth", () => ({ getCurrentUserId: mocks.getCurrentUserId }));
 
 vi.mock("@/lib/ai/prompts/follow-up-suggestions", () => ({
   generateFollowUpSuggestions: mocks.generateFollowUpSuggestionsMock,
@@ -13,6 +16,20 @@ import { getFollowUpSuggestions } from "../follow-up-suggestions";
 describe("getFollowUpSuggestions action", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.getCurrentUserId.mockResolvedValue("user_1");
+  });
+
+  it("requires a login", async () => {
+    mocks.getCurrentUserId.mockRejectedValue(new Error("Not authenticated"));
+    await expect(
+      getFollowUpSuggestions({
+        responseText: "long enough response ".repeat(8),
+        sourceTitles: [],
+        userQuery: "Q",
+        mode: "research",
+      })
+    ).rejects.toThrow("Not authenticated");
+    expect(mocks.generateFollowUpSuggestionsMock).not.toHaveBeenCalled();
   });
 
   it("returns [] and skips generation for short responses", async () => {

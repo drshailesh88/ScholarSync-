@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { hasBearerSecret } from "@/lib/bearer-secret";
 import { db } from "@/lib/db";
 import { papers } from "@/lib/db/schema";
 import { isNotNull, or } from "drizzle-orm";
@@ -14,8 +15,7 @@ import { queuePdfProcessing } from "@/lib/actions/pdf-pipeline";
 export async function POST(req: Request) {
   try {
     // Simple auth check — replace with proper admin auth
-    const authHeader = req.headers.get("authorization");
-    if (authHeader !== `Bearer ${process.env.MIGRATION_SECRET}`) {
+    if (!hasBearerSecret(req, process.env.MIGRATION_SECRET)) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 

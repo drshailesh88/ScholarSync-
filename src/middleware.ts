@@ -3,15 +3,16 @@ import type { NextRequest } from "next/server";
 import { NextFetchEvent, NextResponse } from "next/server";
 import { isHiddenInV1Path, isPrivateApp, SEARCH_LANDING_PATH } from "@/lib/config/v1-features";
 
-// Security headers
+// Security headers. Razorpay's checkout is a script that opens a frame on another
+// of its hosts, so all of razorpay.com is allowed.
 const csp = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://checkout.razorpay.com https://api.razorpay.com https://cdn.clerk.io https://*.clerk.accounts.dev",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://*.razorpay.com https://cdn.clerk.io https://*.clerk.accounts.dev",
   "style-src 'self' 'unsafe-inline' https://cdn.clerk.io https://*.clerk.accounts.dev",
-  "img-src 'self' data: blob: https://img.clerk.com https://*.clerk.accounts.dev https://*.googleusercontent.com",
+  "img-src 'self' data: blob: https://*.razorpay.com https://img.clerk.com https://*.clerk.accounts.dev https://*.googleusercontent.com",
   "font-src 'self' data: https://*.clerk.accounts.dev",
-  "connect-src 'self' https://api.clerk.io https://*.clerk.accounts.dev https://api.anthropic.com https://api.openai.com https://eutils.ncbi.nlm.nih.gov https://api.semanticscholar.org https://api.openalex.org https://api.copyleaks.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.upstash.io https://*.sentry.io https://*.ingest.sentry.io https://*.i.posthog.com https://us.i.posthog.com",
-  "frame-src https://checkout.razorpay.com https://accounts.clerk.dev https://*.clerk.accounts.dev",
+  "connect-src 'self' https://api.clerk.io https://*.clerk.accounts.dev https://api.anthropic.com https://api.openai.com https://eutils.ncbi.nlm.nih.gov https://api.semanticscholar.org https://api.openalex.org https://api.copyleaks.com https://*.razorpay.com https://*.upstash.io https://*.sentry.io https://*.ingest.sentry.io https://*.i.posthog.com https://us.i.posthog.com",
+  "frame-src https://*.razorpay.com https://accounts.clerk.dev https://*.clerk.accounts.dev",
   "worker-src 'self' blob:",
 ].join("; ");
 

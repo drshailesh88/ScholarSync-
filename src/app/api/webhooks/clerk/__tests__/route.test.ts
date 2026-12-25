@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NextRequest } from "next/server";
 import { users } from "@/lib/db/schema";
@@ -34,17 +35,30 @@ vi.mock("drizzle-orm", () => ({
 
 import { POST } from "../route";
 
-function makeRequest(payload: unknown): NextRequest {
+const KEY = Buffer.from("a-clerk-signing-key").toString("base64");
+
+function makeRequest(payload: unknown, sentBody = JSON.stringify(payload)): NextRequest {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = crypto
+    .createHmac("sha256", Buffer.from(KEY, "base64"))
+    .update(`msg_1.${timestamp}.${JSON.stringify(payload)}`)
+    .digest("base64");
   return new Request("http://localhost/api/webhooks/clerk", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    headers: {
+      "Content-Type": "application/json",
+      "svix-id": "msg_1",
+      "svix-timestamp": timestamp,
+      "svix-signature": `v1,${signature}`,
+    },
+    body: sentBody,
   }) as NextRequest;
 }
 
 describe("POST /api/webhooks/clerk", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.CLERK_WEBHOOK_SECRET = `whsec_${KEY}`;
     mockLoggerWithRequestId.mockReturnValue({ error: mockLogError });
 
     onConflictDoUpdateMock = vi.fn().mockResolvedValue(undefined);
@@ -98,17 +112,24 @@ describe("POST /api/webhooks/clerk", () => {
     await expect(res.json()).resolves.toEqual({ error: "Missing type or data" });
   });
 
-  it("returns 500 when body is invalid json", async () => {
-    const req = new Request("http://localhost/api/webhooks/clerk", {
+  it("refuses an unsigned or altered body", async () => {
+    const event = { type: "user.deleted", data: { id: "user_1" } };
+    const unsigned = new Request("http://localhost/api/webhooks/clerk", {
       method: "POST",
-      body: "not-json",
-      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(event),
     }) as NextRequest;
 
-    const res = await POST(req);
+    expect((await POST(unsigned)).status).toBe(401);
+    expect((await POST(makeRequest(event, `${JSON.stringify(event)} `))).status).toBe(401);
+    expect(mockDb.update).not.toHaveBeenCalled();
+  });
 
-    expect(res.status).toBe(500);
-    await expect(res.json()).resolves.toEqual({ error: "Webhook processing failed" });
+  it.each([undefined, ""])("refuses when the signing secret is '%s'", async (secret) => {
+    if (secret === undefined) delete process.env.CLERK_WEBHOOK_SECRET;
+    else process.env.CLERK_WEBHOOK_SECRET = secret;
+    const res = await POST(makeRequest({ type: "user.deleted", data: { id: "user_1" } }));
+    expect(res.status).toBe(503);
+    expect(mockDb.update).not.toHaveBeenCalled();
   });
 
   it("returns 500 when database operation fails", async () => {

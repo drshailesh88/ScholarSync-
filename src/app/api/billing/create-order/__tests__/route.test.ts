@@ -5,6 +5,7 @@ const mockGetCurrentUserId = vi.hoisted(() => vi.fn());
 const mockCreateRazorpayOrder = vi.hoisted(() => vi.fn());
 const mockIsConfigured = vi.hoisted(() => vi.fn());
 const mockCheckRateLimit = vi.hoisted(() => vi.fn());
+const mockSaveOrder = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/auth", () => ({
   getCurrentUserId: mockGetCurrentUserId,
@@ -14,6 +15,9 @@ vi.mock("@/lib/billing/razorpay", () => ({
   createRazorpayOrder: mockCreateRazorpayOrder,
   isConfigured: mockIsConfigured,
 }));
+
+vi.mock("@/lib/billing/orders", () => ({ saveOrder: mockSaveOrder }));
+vi.mock("@/lib/actions/user", () => ({ ensureUser: vi.fn() }));
 
 vi.mock("@/lib/rate-limit", () => ({
   checkRateLimit: mockCheckRateLimit,
@@ -41,17 +45,20 @@ describe("POST /api/billing/create-order", () => {
   });
 
   it("returns order data for valid plan", async () => {
-    mockCreateRazorpayOrder.mockResolvedValue({
-      id: "order_1",
-      amount: 100000,
-      currency: "INR",
-    });
+    mockCreateRazorpayOrder.mockResolvedValue({ id: "order_1" });
 
-    const res = await POST(makeRequest({ plan: "basic" }));
+    const res = await POST(makeRequest({ plan: "basic", amount: 1 }));
 
     expect(res.status).toBe(200);
     expect(mockGetCurrentUserId).toHaveBeenCalledOnce();
-    expect(mockCreateRazorpayOrder).toHaveBeenCalledWith("basic", "user_123");
+    expect(mockCreateRazorpayOrder).toHaveBeenCalledWith("basic", 100000, "user_123");
+    expect(mockSaveOrder).toHaveBeenCalledWith({
+      razorpayOrderId: "order_1",
+      userId: "user_123",
+      product: "basic",
+      amount: 100000,
+      currency: "INR",
+    });
     await expect(res.json()).resolves.toMatchObject({
       orderId: "order_1",
       amount: 100000,

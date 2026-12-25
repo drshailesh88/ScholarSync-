@@ -1604,7 +1604,7 @@ User preferences, account management, billing, and usage tracking.
 /settings → "Plans & Billing" tab
   → Current plan section:
       - Plan name (Free / Basic / Pro)
-      - Monthly price (₹0 / ₹1,000 / ₹2,500)
+      - Monthly price (₹0 / ₹1,000 / ₹2,000)
       - Token quota display
       - "Active" badge
       - "Manage Plan" button → /api/billing/subscription
@@ -1889,8 +1889,8 @@ Write paper in /latex/[projectId]
 | Plan | Price | Tokens | Plagiarism Checks |
 |------|-------|--------|-------------------|
 | Free | ₹0/month | 10,000 tokens | 3/month |
-| Basic | ₹1,000/month | Higher limit | 10/month |
-| Pro | ₹2,500/month | Highest limit | 50/month |
+| Basic | ₹1,000 for 30 days | Higher limit | 10/month |
+| Pro | ₹2,000 for 30 days | Highest limit | 50/month |
 
 All plans include unlimited literature searches (fair use policy applies).
 

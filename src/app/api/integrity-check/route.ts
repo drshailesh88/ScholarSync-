@@ -3,11 +3,10 @@ import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { isAIConfigured } from "@/lib/ai/models";
 import { logger } from "@/lib/logger";
 import { db } from "@/lib/db";
-import { users, integrityChecks } from "@/lib/db/schema";
-import { eq } from "drizzle-orm";
+import { getEntitlement } from "@/lib/billing/orders";
+import { integrityChecks } from "@/lib/db/schema";
 import { z } from "zod";
 import { runIntegrityCheck } from "@/lib/integrity";
-import type { IntegrityCheckInput } from "@/lib/integrity/types";
 
 const requestSchema = z.object({
   text: z
@@ -78,12 +77,7 @@ export async function POST(req: Request) {
     }
 
     // Get user plan for tier gating
-    const [user] = await db
-      .select({ plan: users.plan })
-      .from(users)
-      .where(eq(users.id, userId));
-
-    const plan = (user?.plan ?? "free") as IntegrityCheckInput["plan"];
+    const { plan } = await getEntitlement(userId);
 
     // Run the unified integrity check
     let result: Awaited<ReturnType<typeof runIntegrityCheck>>;

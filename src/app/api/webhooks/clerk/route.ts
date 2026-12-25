@@ -1,3 +1,4 @@
+import { verifyWebhook } from "@clerk/backend/webhooks";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -28,7 +29,17 @@ export async function POST(req: NextRequest) {
   const log = logger.withRequestId();
 
   try {
-    const payload = await req.json();
+    const signingSecret = process.env.CLERK_WEBHOOK_SECRET;
+    if (!signingSecret) {
+      return NextResponse.json({ error: "Webhook not configured" }, { status: 503 });
+    }
+
+    let payload: unknown;
+    try {
+      payload = await verifyWebhook(req, { signingSecret });
+    } catch {
+      return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
+    }
     if (
       !payload ||
       typeof payload !== "object" ||

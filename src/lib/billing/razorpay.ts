@@ -7,28 +7,32 @@
  *   RAZORPAY_WEBHOOK_SECRET
  */
 
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { CURRENCY, type Product } from "./plans";
+
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "";
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "";
+const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
 
-export const PLAN_PRICES = {
-  free: 0,
-  basic: 100000, // INR 1,000 in paise
-  pro: 200000, // INR 2,000 in paise
-} as const;
-
-export const PLAN_LABELS: Record<string, string> = {
-  free: "Free",
-  basic: "Basic",
-  pro: "Pro",
-};
+/** The parts of a Razorpay payment we rely on. Amounts are in paise. */
+export interface RazorpayPayment {
+  id: string;
+  order_id: string;
+  amount: number;
+  currency: string;
+  status: string;
+  amount_refunded: number;
+}
 
 function authHeader(): string {
   return "Basic " + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString("base64");
 }
 
-export async function createRazorpayOrder(plan: "basic" | "pro", userId: string) {
-  const amount = PLAN_PRICES[plan];
-
+export async function createRazorpayOrder(
+  product: Product,
+  amount: number,
+  userId: string
+): Promise<{ id: string }> {
   const res = await fetch("https://api.razorpay.com/v1/orders", {
     method: "POST",
     headers: {
@@ -37,9 +41,9 @@ export async function createRazorpayOrder(plan: "basic" | "pro", userId: string)
     },
     body: JSON.stringify({
       amount,
-      currency: "INR",
-      receipt: `scholarsync_${userId}_${Date.now()}`,
-      notes: { userId, plan },
+      currency: CURRENCY,
+      receipt: randomUUID(), // Razorpay rejects receipts over 40 characters
+      notes: { userId, product },
     }),
   });
 
@@ -51,31 +55,20 @@ export async function createRazorpayOrder(plan: "basic" | "pro", userId: string)
   return res.json();
 }
 
-export async function verifyPaymentSignature(
-  orderId: string,
-  paymentId: string,
-  signature: string
-): Promise<boolean> {
-  // Razorpay signature verification uses HMAC SHA256
-  const crypto = await import("crypto");
-  const expectedSignature = crypto
-    .createHmac("sha256", RAZORPAY_KEY_SECRET)
-    .update(`${orderId}|${paymentId}`)
-    .digest("hex");
-
-  // Use timing-safe comparison to prevent timing attacks
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature, "hex"),
-      Buffer.from(signature, "hex")
-    );
-  } catch {
-    return false;
-  }
+/** Constant-time check of a hex HMAC-SHA256. Never passes without a secret. */
+export function isValidSignature(secret: string | undefined, text: string, signature: unknown) {
+  if (!secret || typeof signature !== "string" || !/^[0-9a-f]{64}$/i.test(signature)) return false;
+  const expected = createHmac("sha256", secret).update(text).digest();
+  return timingSafeEqual(expected, Buffer.from(signature, "hex"));
 }
 
-export async function fetchPayment(paymentId: string) {
-  const res = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
+/** Did Razorpay sign this payment as belonging to this order? */
+export function verifyPaymentSignature(orderId: string, paymentId: string, signature: unknown) {
+  return isValidSignature(RAZORPAY_KEY_SECRET, `${orderId}|${paymentId}`, signature);
+}
+
+export async function fetchPayment(paymentId: string): Promise<RazorpayPayment | null> {
+  const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
     headers: { Authorization: authHeader() },
   });
 
@@ -83,6 +76,7 @@ export async function fetchPayment(paymentId: string) {
   return res.json();
 }
 
+/** Without the webhook, someone who closes the tab would pay for nothing. */
 export function isConfigured(): boolean {
-  return !!(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
+  return !!(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET && RAZORPAY_WEBHOOK_SECRET);
 }

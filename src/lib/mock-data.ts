@@ -62,13 +62,6 @@ export interface MockUsageStats {
   plagiarismChecks: { used: number; limit: number };
 }
 
-export interface MockInvoice {
-  id: string;
-  date: string;
-  description: string;
-  amount: number;
-}
-
 export interface MockSlide {
   id: string;
   title: string;
@@ -338,27 +331,6 @@ export const mockUsageStats: MockUsageStats = {
   searches: { used: 85, limit: -1 },
   plagiarismChecks: { used: 3, limit: 10 },
 };
-
-export const mockInvoices: MockInvoice[] = [
-  {
-    id: "inv_01",
-    date: "2026-02-01",
-    description: "Basic Plan — February 2026",
-    amount: 1000,
-  },
-  {
-    id: "inv_02",
-    date: "2026-01-01",
-    description: "Basic Plan — January 2026",
-    amount: 1000,
-  },
-  {
-    id: "inv_03",
-    date: "2025-12-01",
-    description: "Basic Plan — December 2025",
-    amount: 1000,
-  },
-];
 
 export const mockSlides: MockSlide[] = [
   {

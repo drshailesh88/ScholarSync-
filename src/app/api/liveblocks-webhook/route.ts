@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { Liveblocks } from "@liveblocks/node";
+import { Liveblocks, WebhookHandler } from "@liveblocks/node";
 import { z } from "zod";
 import type { SlideLayout, ContentBlock } from "@/types/presentation";
 
@@ -13,6 +13,7 @@ import type { SlideLayout, ContentBlock } from "@/types/presentation";
 // Setup: Configure this URL in the Liveblocks dashboard under Webhooks:
 //   POST https://your-domain.com/api/liveblocks-webhook
 //   Events: storageUpdated
+//   Signing secret: LIVEBLOCKS_WEBHOOK_SECRET
 // ---------------------------------------------------------------------------
 
 const liveblocksWebhookSchema = z.object({
@@ -26,15 +27,26 @@ const liveblocksWebhookSchema = z.object({
 });
 
 export async function POST(req: Request) {
-  if (!process.env.LIVEBLOCKS_SECRET_KEY) {
+  const signingSecret = process.env.LIVEBLOCKS_WEBHOOK_SECRET;
+  if (!process.env.LIVEBLOCKS_SECRET_KEY || !signingSecret) {
     return NextResponse.json(
       { error: "Liveblocks not configured" },
       { status: 503 }
     );
   }
 
+  let event: unknown;
   try {
-    const parseResult = liveblocksWebhookSchema.safeParse(await req.json());
+    event = new WebhookHandler(signingSecret).verifyRequest({
+      headers: req.headers,
+      rawBody: await req.text(),
+    });
+  } catch {
+    return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
+  }
+
+  try {
+    const parseResult = liveblocksWebhookSchema.safeParse(event);
     if (!parseResult.success) {
       return NextResponse.json(
         { error: "Invalid webhook payload", issues: parseResult.error.flatten() },

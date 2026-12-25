@@ -103,37 +103,25 @@ The left sidebar contains tab navigation and a logout button.
 - [ ] **Plan name** — displayed capitalized (Free, Basic, Pro)
 - [ ] **Pricing display**:
   - Free plan: "Free"
-  - Basic plan: "₹1,000/month"
-  - Pro plan: "₹2,500/month"
+  - Basic plan: "₹1,000 for 30 days"
+  - Pro plan: "₹2,000 for 30 days"
+  - Paid plans also show the date they end
 - [ ] **Token quota text** — "Token quota: {limit} tokens/month"
 - [ ] **Status badge** — "ACTIVE" with green background (`emerald-500`)
-- [ ] **Manage Plan button** — border style button
 
-### Payment Method Section
+### Buy Section
 
-- [ ] **Card icon** — credit card visual display
-- [ ] **Card details** — "Visa •••• •••• •••• 4242"
-- [ ] **Platform badge** — "Razorpay Secure"
-- [ ] **Update button** — small, border style
+- [ ] **Cards** — Basic, Pro, and One thesis only when `THESIS_PRICE_INR` is set, each with its price
+- [ ] **No Razorpay keys** — "Payments are not set up on this site yet", and no buy buttons
+- [ ] **Buy** — opens Razorpay; the other buttons are disabled until it closes
+- [ ] **Closed / declined / could not open** — each shows its own message and can be tried again
+- [ ] **Paid** — green message; the plan, end date and purchases update without a reload
+- [ ] **Not confirmed yet** — amber message with "Check again"; buying again is blocked
 
-### Invoice History Table
+### Purchases Section
 
-Uses the `DataTable` component with the following columns:
-
-| Column | Content | Test |
-|--------|---------|------|
-| **Date** | Formatted as "MMM DD, YYYY" (en-IN locale) | [ ] Verify date format |
-| **Description** | Invoice description text | [ ] Verify description text |
-| **Amount** | Formatted as "₹{amount}" (en-IN locale) | [ ] Verify currency format |
-| **Actions** | Download button with `DownloadSimple` icon (14px) | [ ] Click download button |
-
-#### Mock Invoice Data
-
-| ID | Date | Description | Amount |
-|----|------|-------------|--------|
-| inv_01 | 2026-02-01 | Basic Plan — February 2026 | ₹1,000 |
-| inv_02 | 2026-01-01 | Basic Plan — January 2026 | ₹1,000 |
-| inv_03 | 2025-12-01 | Basic Plan — December 2025 | ₹1,000 |
+- [ ] Lists the user's real payments (date, item, amount, Paid or Refunded), newest first
+- [ ] Empty: "You have not bought anything yet."
 
 ---
 
@@ -241,7 +229,7 @@ Uses the `ThemeToggle` component (from `src/components/ui/theme-toggle.tsx`):
 
 ### POST `/api/billing/create-order`
 
-Creates a Razorpay payment order for plan upgrade.
+Creates a Razorpay order at our own price and stores it in `payment_orders`.
 
 **Request:**
 ```json
@@ -278,8 +266,7 @@ Verifies Razorpay payment signature and activates subscription.
 {
   "orderId": "order_xxx",
   "paymentId": "pay_xxx",
-  "signature": "hmac_signature",
-  "plan": "basic" | "pro"
+  "signature": "hmac_signature"
 }
 ```
 
@@ -299,17 +286,21 @@ Verifies Razorpay payment signature and activates subscription.
 
 | Status | Message | Test |
 |--------|---------|------|
-| 400 | Missing required fields | [ ] Omit orderId/paymentId/signature/plan |
-| 400 | "Invalid plan" | [ ] With invalid plan value |
+| 400 | Missing required fields | [ ] Omit orderId/paymentId/signature |
 | 400 | Invalid payment signature | [ ] With wrong signature |
+| 400 | "Payment does not match the order" | [ ] Wrong amount, currency or order, or not captured |
+| 404 | "Order not found" | [ ] Another user's order |
+| 202 | `{ success: false, pending: true }` | [ ] Authorised but not captured yet |
+| 502 | "Could not confirm the payment yet…" | [ ] Razorpay unreachable; the webhook grants later |
+| 503 | "Payment gateway not configured" | [ ] When Razorpay keys missing |
 | 500 | "Payment verification failed" | [ ] On server error |
 
 **Process:**
-1. Validates all required fields present
-2. Calls `verifyPaymentSignature()` (HMAC SHA256)
-3. Creates/updates subscription in DB
-4. On new subscription creation, updates the user plan field
-5. Sets subscription period: now → 30 days from now
+1. Checks the signature, then that the stored order belongs to this user
+2. Asks Razorpay for the payment and compares order, amount, currency and status
+3. In one transaction, marks the order paid and updates the user's plan
+4. Each payment adds 30 days of its plan. Pro days run first; basic days wait
+5. A `plan` sent by the browser is ignored; repeating the call changes nothing
 
 ### GET `/api/billing/subscription`
 
@@ -355,9 +346,9 @@ Handles Razorpay webhook events.
 
 | Event | Action | Test |
 |-------|--------|------|
-| `payment.captured` | No action (already handled by verify-payment) | [ ] Verify 200 returned |
-| `subscription.cancelled` | Sets subscription status to "cancelled", user plan to "free" | [ ] Verify plan downgrade |
-| `subscription.halted` | Same as cancelled | [ ] Verify plan downgrade |
+| `payment.captured`, `order.paid` | Grants the plan if verify-payment has not | [ ] Verify plan with the tab closed |
+| `payment.failed` | Marks the order failed; it can still be paid | [ ] Verify plan unchanged |
+| `refund.processed` | Full refund removes the purchase; partial does not | [ ] Verify plan after each |
 
 - [ ] **Invalid signature** — returns 401
 - [ ] **Unknown event** — returns 200 (acknowledged but no action)
@@ -393,22 +384,7 @@ Handles Razorpay webhook events.
 
 **File:** `src/lib/actions/billing.ts`
 
-- [ ] Returns subscription record for current user or `null`
-
-### `createSubscription(data)`
-
-**File:** `src/lib/actions/billing.ts`
-
-- [ ] Creates or updates subscription record
-- [ ] Also updates user plan field when inserting a new subscription record
-- [ ] Sets status to "active", period start to now, period end to now + 30 days
-
-### `cancelSubscription()`
-
-**File:** `src/lib/actions/billing.ts`
-
-- [ ] Sets subscription status to "cancelled"
-- [ ] Sets user plan to "free"
+- [ ] Returns the current paid plan with its end date, or `null`
 
 ---
 
@@ -454,9 +430,8 @@ Uses the `ErrorDisplay` component:
 ### Billing Flow
 1. [ ] Click "Plans & Billing" tab
 2. [ ] Verify current plan name, price, token quota, and "ACTIVE" badge
-3. [ ] Verify payment method section shows card details
-4. [ ] Verify invoice history table with 3 mock invoices
-5. [ ] Click download button on an invoice row
+3. [ ] Buy a plan with a Razorpay test key, and verify the plan, end date and purchase appear
+4. [ ] Close Razorpay without paying, and verify the message
 
 ### Usage Tracking Flow
 1. [ ] Click "Usage Tracking" tab
@@ -500,7 +475,6 @@ Uses the `ErrorDisplay` component:
 
 ### Billing Tab
 - [ ] Current plan heading is derived from the user plan and rendered as `{Plan} Plan` (for example, `Free Plan`)
-- [ ] Invoice history uses a blank actions-column header and renders a text `Download` button in every invoice row
 
 ### Usage Tab
 - [ ] Usage summary section includes the heading "This Month at a Glance"
@@ -631,18 +605,10 @@ Uses the `ErrorDisplay` component:
 - [ ] Billing tab main heading reads `Plans & Billing`
 - [ ] Current plan heading is rendered as `{Capitalized plan} Plan`
 - [ ] Free plan pricing renders as the standalone text `Free`
-- [ ] Basic plan pricing renders `₹1,000` with `/month` in muted text
-- [ ] Pro plan pricing renders `₹2,500` with `/month` in muted text
+- [ ] Basic plan pricing renders `₹1,000` with `for 30 days` in muted text
+- [ ] Pro plan pricing renders `₹2,000` with `for 30 days` in muted text
 - [ ] Token quota text uses `toLocaleString("en-IN")` formatting for the numeric limit
 - [ ] `ACTIVE` badge is always shown in the current plan card
-- [ ] `Manage Plan` button has no disabled or loading state in the current page component
-- [ ] Payment Method section always shows the hard-coded card text `Visa •••• •••• •••• 4242`
-- [ ] `Razorpay Secure` helper text is rendered under the card details
-- [ ] `Update` button has no disabled or loading state in the current page component
-- [ ] Invoice History heading renders directly above the `DataTable`
-- [ ] Invoice table actions header cell is intentionally blank
-- [ ] Every invoice row renders a `Download` button with a `DownloadSimple` icon and text label
-- [ ] Invoice table container uses horizontal overflow handling and a rounded bordered wrapper
 
 #### Usage Tracking Details
 - [ ] Usage tab main heading reads `Usage Tracking`
@@ -736,7 +702,7 @@ Uses the `ErrorDisplay` component:
 | Basic | 100,000 | "₹1,000/month" |
 | Pro | 200,000 | "₹2,000/month" |
 
-> **Note**: Settings page displays Pro as "₹2,500/month" while Razorpay config has 200,000 paise (₹2,000). This discrepancy should be verified.
+> **Note**: Settings and checkout both read prices from `src/lib/billing/plans.ts`.
 
 ---
 
@@ -834,15 +800,10 @@ Uses the `ErrorDisplay` component:
 - [ ] Content button skeleton is `h-10 w-32 rounded-xl`
 - [ ] Content heading skeleton is `h-7 w-40`
 
-### Billing Server Actions (billing.ts:36–49, 75–81)
-
-- [ ] `createSubscription` only updates the `users.plan` field when creating a NEW subscription record — updating an existing subscription does NOT sync `users.plan`
-- [ ] `cancelSubscription` only targets subscriptions with `status: "active"` — non-active subscriptions are unaffected and the function returns null
-
 ### API Route: verify-payment (verify-payment/route.ts:13–14)
 
 - [ ] `verify-payment` route applies rate limiting using `RATE_LIMITS.analysis` (same limiter as `create-order`)
-- [ ] `verify-payment` exact error for missing fields is `"Missing required fields: orderId, paymentId, signature, plan"`
+- [ ] `verify-payment` exact error for missing fields is `"Missing required fields: orderId, paymentId, signature"`
 
 ### API Route: webhook (webhook/route.ts:10–11, 17, 39, 74, 77)
 
@@ -867,7 +828,6 @@ Uses the `ErrorDisplay` component:
 | 3 | §8 line 362 | "Invalid signature — returns 400" | Webhook returns **401** for both missing and invalid signatures (webhook/route.ts:17, 39) |
 | 4 | §11 line 483 | "Click 'Log Out' button — verify sign out behavior" | Log Out button has **no onClick handler** — clicking does nothing (page.tsx:270–273) |
 | 5 | §7 line 271 | "Auth required — returns 401 if not authenticated" | Auth errors are caught by generic catch → returns **500** with "Failed to create payment order" (create-order/route.ts:37–43) |
-| 6 | §9 line 403 | `createSubscription` "Also updates user plan field" | Only updates `users.plan` when **creating** a new record, not when updating existing (billing.ts:36–49 vs 52–71) |
 
 ### Components Referenced But Not Rendered
 

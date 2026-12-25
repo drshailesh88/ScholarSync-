@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "next/navigation";
 import { SignOutButton } from "@clerk/nextjs";
 import {
   UserCircle,
@@ -8,18 +9,16 @@ import {
   ChartBar,
   Gear,
   SignOut,
-  DownloadSimple,
   ShieldCheck,
   Plus,
   X,
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
+import { BillingTab } from "@/components/billing/billing-tab";
 import { GlassPanel } from "@/components/ui/glass-panel";
-import { DataTable, type DataTableColumn } from "@/components/ui/data-table";
 import { ProgressBar } from "@/components/ui/progress-bar";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { getUser, updateUserProfile, getUserUsageStats } from "@/lib/actions/user";
-import { mockInvoices, type MockInvoice } from "@/lib/mock-data";
 import { DOMAIN_OPTIONS } from "@/data/domain-options";
 
 const settingsTabs = [
@@ -29,35 +28,12 @@ const settingsTabs = [
   { key: "preferences", label: "Preferences", icon: Gear },
 ];
 
-const invoiceColumns: DataTableColumn<MockInvoice>[] = [
-  {
-    key: "date",
-    label: "Date",
-    render: (inv) => new Date(inv.date).toLocaleDateString("en-IN", { year: "numeric", month: "short", day: "numeric" }),
-  },
-  { key: "description", label: "Description" },
-  {
-    key: "amount",
-    label: "Amount",
-    render: (inv) => `₹${inv.amount.toLocaleString("en-IN")}`,
-  },
-  {
-    key: "actions",
-    label: "",
-    render: () => (
-      <button className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover transition-colors">
-        <DownloadSimple size={14} />
-        Download
-      </button>
-    ),
-  },
-];
-
 interface UserData {
   id: string;
   email: string;
   full_name: string | null;
   plan: string | null;
+  plan_ends_at: Date | null;
   specialty: string | null;
   domain: string | null;
   country: string | null;
@@ -78,7 +54,10 @@ interface UsageData {
 }
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState("account");
+  const requestedTab = useSearchParams().get("tab");
+  const [activeTab, setActiveTab] = useState(
+    settingsTabs.find((tab) => tab.key === requestedTab)?.key ?? "account"
+  );
   const [fontSize, setFontSize] = useState("16");
 
   // --------------- Profile fields ---------------
@@ -146,6 +125,13 @@ export default function SettingsPage() {
       }
     }
     fetchData();
+  }, []);
+
+  /** After a purchase. Leaves unsaved profile edits alone. */
+  const refreshPlan = useCallback(async () => {
+    const [userData, usageData] = await Promise.all([getUser(), getUserUsageStats()]);
+    if (userData) setUser(userData as UserData);
+    if (usageData) setUsageStats(usageData as UsageData);
   }, []);
 
   // --------------- Save profile (Account tab) ---------------
@@ -276,11 +262,11 @@ export default function SettingsPage() {
   const plagiarismLimit = displayPlan === "basic" ? 10 : displayPlan === "pro" ? 50 : 3;
 
   return (
-    <div className="flex gap-6 h-[calc(100vh-7rem)]">
+    <div className="flex flex-col gap-6 md:h-[calc(100vh-7rem)] md:flex-row">
       {/* Settings Nav Sidebar */}
-      <aside className="w-64 shrink-0 glass-panel rounded-2xl p-4 flex flex-col">
+      <aside className="w-full shrink-0 md:w-64 glass-panel rounded-2xl p-4 flex flex-col">
         <h2 className="font-semibold text-ink text-sm px-3 mb-4">Settings</h2>
-        <nav className="flex-1 space-y-1">
+        <nav className="grid flex-1 grid-cols-2 content-start gap-1 md:grid-cols-1">
           {settingsTabs.map((tab) => {
             const Icon = tab.icon;
             return (
@@ -309,7 +295,7 @@ export default function SettingsPage() {
       </aside>
 
       {/* Settings Content */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="min-w-0 flex-1 md:overflow-y-auto">
         {/* My Account */}
         {activeTab === "account" && (
           <div className="space-y-6 max-w-2xl">
@@ -498,61 +484,13 @@ export default function SettingsPage() {
 
         {/* Plans & Billing */}
         {activeTab === "billing" && (
-          <div className="space-y-6 max-w-2xl">
-            <h1 className="text-lg font-semibold text-ink">Plans & Billing</h1>
-
-            {/* Current Plan */}
-            <GlassPanel className="p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div>
-                  <h3 className="text-ink font-semibold">{displayPlan.charAt(0).toUpperCase() + displayPlan.slice(1)} Plan</h3>
-                  <p className="text-2xl font-bold text-ink mt-1">
-                    {displayPlan === "free" ? (
-                      <>Free</>
-                    ) : displayPlan === "basic" ? (
-                      <>₹1,000<span className="text-sm font-normal text-ink-muted">/month</span></>
-                    ) : (
-                      <>₹2,500<span className="text-sm font-normal text-ink-muted">/month</span></>
-                    )}
-                  </p>
-                </div>
-                <span className="px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-500 text-xs font-medium">
-                  ACTIVE
-                </span>
-              </div>
-              <p className="text-sm text-ink-muted mb-4">
-                Token quota: {tokensLimit.toLocaleString("en-IN")} tokens/month
-              </p>
-              <button className="px-4 py-2 rounded-xl border border-border text-sm font-medium text-ink hover:bg-surface-raised transition-colors">
-                Manage Plan
-              </button>
-            </GlassPanel>
-
-            {/* Payment Method */}
-            <GlassPanel className="p-6">
-              <h3 className="text-sm font-semibold text-ink mb-3">Payment Method</h3>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-7 rounded bg-surface-raised border border-border flex items-center justify-center">
-                    <CreditCard size={18} className="text-ink-muted" />
-                  </div>
-                  <div>
-                    <p className="text-sm text-ink">Visa {"\u2022\u2022\u2022\u2022"} {"\u2022\u2022\u2022\u2022"} {"\u2022\u2022\u2022\u2022"} 4242</p>
-                    <span className="text-[10px] text-ink-muted">Razorpay Secure</span>
-                  </div>
-                </div>
-                <button className="px-3 py-1.5 rounded-lg border border-border text-xs font-medium text-ink hover:bg-surface-raised transition-colors">
-                  Update
-                </button>
-              </div>
-            </GlassPanel>
-
-            {/* Invoice History */}
-            <div>
-              <h3 className="text-sm font-semibold text-ink mb-3">Invoice History</h3>
-              <DataTable columns={invoiceColumns} data={mockInvoices} />
-            </div>
-          </div>
+          <BillingTab
+            plan={displayPlan}
+            planEndsAt={user?.plan_ends_at ?? null}
+            tokensLimit={tokensLimit}
+            customer={{ name: user?.full_name ?? undefined, email: user?.email }}
+            onPaid={refreshPlan}
+          />
         )}
 
         {/* Usage Tracking */}

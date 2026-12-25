@@ -105,15 +105,15 @@ test.describe('Deep Journey: Settings & User Configuration', () => {
     }
 
     // Look for plan information
-    const planElements = ['Free', 'Basic', 'Pro', 'Active', 'Manage Plan', 'Razorpay'];
+    const planElements = ['Free', 'Basic', 'Pro', 'Active', 'Razorpay'];
     for (const el of planElements) {
       const planEl = page.getByText(el, { exact: false }).first();
       await planEl.isVisible().catch(() => false);
     }
 
-    // Look for invoice table
-    const invoiceHeaders = ['Date', 'Description', 'Amount', 'Download'];
-    for (const header of invoiceHeaders) {
+    // Look for purchases, or the empty state
+    const purchaseTexts = ['Purchases', 'Date', 'Item', 'Amount', 'Status'];
+    for (const header of purchaseTexts) {
       const headerEl = page.getByText(header, { exact: false }).first();
       await headerEl.isVisible().catch(() => false);
     }

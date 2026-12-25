@@ -9,12 +9,14 @@ describe("billing/razorpay", () => {
     vi.clearAllMocks();
     process.env.RAZORPAY_KEY_ID = "rzp_key";
     process.env.RAZORPAY_KEY_SECRET = "rzp_secret";
+    process.env.RAZORPAY_WEBHOOK_SECRET = "hook_secret";
   });
 
   it("creates an order with selected plan pricing", async () => {
     fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ id: "order_1" }) });
     const mod = await import("../razorpay");
-    const result = await mod.createRazorpayOrder("pro", "user-1");
+    const userId = "user_" + "x".repeat(27); // the length of a real Clerk id
+    const result = await mod.createRazorpayOrder("pro", 200000, userId);
     expect(result).toEqual({ id: "order_1" });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://api.razorpay.com/v1/orders",
@@ -22,21 +24,32 @@ describe("billing/razorpay", () => {
     );
     const call = fetchMock.mock.calls[0][1];
     expect(call.headers.Authorization).toContain("Basic ");
-    expect(JSON.parse(call.body).amount).toBe(mod.PLAN_PRICES.pro);
+    const body = JSON.parse(call.body);
+    expect(body).toMatchObject({ amount: 200000, currency: "INR" });
+    expect(body.receipt.length).toBeLessThanOrEqual(40);
   });
 
   it("throws when order creation fails", async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, text: async () => "bad request" });
     const mod = await import("../razorpay");
-    await expect(mod.createRazorpayOrder("basic", "u")).rejects.toThrow("Razorpay order creation failed: bad request");
+    await expect(mod.createRazorpayOrder("basic", 100000, "u")).rejects.toThrow("Razorpay order creation failed: bad request");
   });
 
   it("verifies valid and invalid payment signatures", async () => {
     const mod = await import("../razorpay");
     const crypto = await import("crypto");
     const valid = crypto.createHmac("sha256", "rzp_secret").update("order|pay").digest("hex");
-    await expect(mod.verifyPaymentSignature("order", "pay", valid)).resolves.toBe(true);
-    await expect(mod.verifyPaymentSignature("order", "pay", "abcd")).resolves.toBe(false);
+    expect(mod.verifyPaymentSignature("order", "pay", valid)).toBe(true);
+    expect(mod.verifyPaymentSignature("order", "pay", "abcd")).toBe(false);
+    expect(mod.verifyPaymentSignature("order", "other", valid)).toBe(false);
+  });
+
+  it("accepts no signature when the secret is missing", async () => {
+    const mod = await import("../razorpay");
+    const crypto = await import("crypto");
+    const forged = crypto.createHmac("sha256", "").update("text").digest("hex");
+    expect(mod.isValidSignature("", "text", forged)).toBe(false);
+    expect(mod.isValidSignature(undefined, "text", forged)).toBe(false);
   });
 
   it("returns null for non-ok payment fetch", async () => {
@@ -45,13 +58,13 @@ describe("billing/razorpay", () => {
     await expect(mod.fetchPayment("pay_1")).resolves.toBeNull();
   });
 
-  it("isConfigured reflects env presence", async () => {
-    const mod = await import("../razorpay");
-    expect(mod.isConfigured()).toBe(true);
-    vi.resetModules();
-    delete process.env.RAZORPAY_KEY_ID;
-    delete process.env.RAZORPAY_KEY_SECRET;
-    const mod2 = await import("../razorpay");
-    expect(mod2.isConfigured()).toBe(false);
+  it("is configured only with all three keys", async () => {
+    expect((await import("../razorpay")).isConfigured()).toBe(true);
+    for (const name of ["RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"]) {
+      vi.resetModules();
+      vi.stubEnv(name, "");
+      expect((await import("../razorpay")).isConfigured()).toBe(false);
+      vi.unstubAllEnvs();
+    }
   });
 });

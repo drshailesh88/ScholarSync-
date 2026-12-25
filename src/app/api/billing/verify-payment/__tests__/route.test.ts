@@ -1,118 +1,115 @@
+// Checks on the request itself. What a payment grants is covered against a real
+// database in src/lib/billing/__tests__/checkout.db.test.ts.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NextRequest } from "next/server";
 
-const mockGetCurrentUserId = vi.hoisted(() => vi.fn());
-const mockVerifyPaymentSignature = vi.hoisted(() => vi.fn());
-const mockCreateSubscription = vi.hoisted(() => vi.fn());
-const mockCheckRateLimit = vi.hoisted(() => vi.fn());
-
-vi.mock("@/lib/auth", () => ({
-  getCurrentUserId: mockGetCurrentUserId,
+const mocks = vi.hoisted(() => ({
+  getCurrentUserId: vi.fn(),
+  isConfigured: vi.fn(),
+  verifyPaymentSignature: vi.fn(),
+  fetchPayment: vi.fn(),
+  findOrder: vi.fn(),
+  recordPayment: vi.fn(),
+  getEntitlement: vi.fn(),
 }));
 
+vi.mock("@/lib/auth", () => ({ getCurrentUserId: mocks.getCurrentUserId }));
 vi.mock("@/lib/billing/razorpay", () => ({
-  verifyPaymentSignature: mockVerifyPaymentSignature,
-  PLAN_PRICES: { free: 0, basic: 100000, pro: 200000 },
+  isConfigured: mocks.isConfigured,
+  verifyPaymentSignature: mocks.verifyPaymentSignature,
+  fetchPayment: mocks.fetchPayment,
 }));
-
-vi.mock("@/lib/actions/billing", () => ({
-  createSubscription: mockCreateSubscription,
+vi.mock("@/lib/billing/orders", () => ({
+  findOrder: mocks.findOrder,
+  recordPayment: mocks.recordPayment,
+  getEntitlement: mocks.getEntitlement,
 }));
-
-vi.mock("@/lib/rate-limit", () => ({
-  checkRateLimit: mockCheckRateLimit,
-  RATE_LIMITS: {
-    analysis: { limit: 20, windowSeconds: 3600 },
-  },
-}));
+vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, RATE_LIMITS: {} }));
 
 import { POST } from "../route";
+
+const claim = { orderId: "order_1", paymentId: "pay_1", signature: "sig_1" };
+const payment = { id: "pay_1", order_id: "order_1", amount: 200000, currency: "INR", status: "captured" };
 
 function makeRequest(body: unknown): NextRequest {
   return new Request("http://localhost/api/billing/verify-payment", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   }) as NextRequest;
 }
 
 describe("POST /api/billing/verify-payment", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-    mockGetCurrentUserId.mockResolvedValue("user_123");
-    mockCheckRateLimit.mockResolvedValue(null);
-    mockVerifyPaymentSignature.mockResolvedValue(true);
-    mockCreateSubscription.mockResolvedValue({
+    vi.resetAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.getCurrentUserId.mockResolvedValue("user_123");
+    mocks.isConfigured.mockReturnValue(true);
+    mocks.verifyPaymentSignature.mockReturnValue(true);
+    mocks.findOrder.mockResolvedValue({ product: "pro" });
+    mocks.fetchPayment.mockResolvedValue(payment);
+    mocks.recordPayment.mockResolvedValue(true);
+    mocks.getEntitlement.mockResolvedValue({
       plan: "pro",
-      status: "active",
-      currentPeriodEnd: new Date("2026-01-01T00:00:00.000Z"),
+      endsAt: new Date("2026-01-01T00:00:00.000Z"),
     });
   });
 
-  it("returns success payload for valid payment details", async () => {
-    const res = await POST(
-      makeRequest({
-        orderId: "order_1",
-        paymentId: "pay_1",
-        signature: "sig_1",
-        plan: "pro",
-      })
-    );
+  it("records the payment and returns the plan", async () => {
+    const res = await POST(makeRequest(claim));
 
     expect(res.status).toBe(200);
-    expect(mockGetCurrentUserId).toHaveBeenCalledOnce();
-    expect(mockVerifyPaymentSignature).toHaveBeenCalledWith("order_1", "pay_1", "sig_1");
-    expect(mockCreateSubscription).toHaveBeenCalledWith({
-      plan: "pro",
-      razorpaySubscriptionId: "pay_1",
-      razorpayCustomerId: "order_1",
+    await expect(res.json()).resolves.toEqual({
+      success: true,
+      product: "pro",
+      subscription: { plan: "pro", status: "active", currentPeriodEnd: "2026-01-01T00:00:00.000Z" },
     });
+    expect(mocks.findOrder).toHaveBeenCalledWith("order_1", "user_123");
+    expect(mocks.recordPayment).toHaveBeenCalledWith(payment);
   });
 
-  it("enforces auth by calling getCurrentUserId and fails when unauthenticated", async () => {
-    mockGetCurrentUserId.mockRejectedValue(new Error("Not authenticated"));
-
-    const res = await POST(
-      makeRequest({
-        orderId: "order_1",
-        paymentId: "pay_1",
-        signature: "sig_1",
-        plan: "pro",
-      })
-    );
-
-    expect(mockGetCurrentUserId).toHaveBeenCalledOnce();
+  it("fails when unauthenticated", async () => {
+    mocks.getCurrentUserId.mockRejectedValue(new Error("Not authenticated"));
+    const res = await POST(makeRequest(claim));
     expect(res.status).toBe(500);
     await expect(res.json()).resolves.toEqual({ error: "Payment verification failed" });
   });
 
   it("returns 400 for missing required fields", async () => {
-    const res = await POST(
-      makeRequest({
-        orderId: "order_1",
-        paymentId: "pay_1",
-        signature: "sig_1",
-      })
-    );
-
+    const res = await POST(makeRequest({ ...claim, signature: undefined }));
     expect(res.status).toBe(400);
     await expect(res.json()).resolves.toEqual({
-      error: "Missing required fields: orderId, paymentId, signature, plan",
+      error: "Missing required fields: orderId, paymentId, signature",
     });
   });
 
-  it("returns 500 when subscription creation throws", async () => {
-    mockCreateSubscription.mockRejectedValue(new Error("db failed"));
+  it("refuses to run without payment keys", async () => {
+    mocks.isConfigured.mockReturnValue(false);
+    expect((await POST(makeRequest(claim))).status).toBe(503);
+  });
 
-    const res = await POST(
-      makeRequest({
-        orderId: "order_1",
-        paymentId: "pay_1",
-        signature: "sig_1",
-        plan: "basic",
-      })
-    );
+  it.each([
+    ["a bad signature", () => mocks.verifyPaymentSignature.mockReturnValue(false), 400],
+    ["an order that is not this user's", () => mocks.findOrder.mockResolvedValue(null), 404],
+    ["a payment Razorpay cannot confirm", () => mocks.fetchPayment.mockResolvedValue(null), 502],
+    [
+      "a payment not yet captured",
+      () => mocks.fetchPayment.mockResolvedValue({ ...payment, status: "authorized" }),
+      202,
+    ],
+    [
+      "a payment for another order",
+      () => mocks.fetchPayment.mockResolvedValue({ ...payment, order_id: "order_2" }),
+      400,
+    ],
+  ])("records nothing for %s", async (_what, arrange, status) => {
+    arrange();
+    expect((await POST(makeRequest(claim))).status).toBe(status);
+    expect(mocks.recordPayment).not.toHaveBeenCalled();
+  });
 
+  it("returns 500 when recording throws", async () => {
+    mocks.recordPayment.mockRejectedValue(new Error("db failed"));
+    const res = await POST(makeRequest(claim));
     expect(res.status).toBe(500);
     await expect(res.json()).resolves.toEqual({ error: "Payment verification failed" });
   });

@@ -173,15 +173,12 @@ lives **beside** the web app — it reuses the exact same server-side search log
   - `fetch_paper` — fetch one paper by DOI, PMID, or internal id
   - `get_search_capabilities` — describe supported sources, filters, and limits
 
-### Auth (opt-in)
+### Auth
 
-This is an internal tool, so the endpoint is **open by default** — agents connect
-with no credentials. The tools only expose public literature search (no user
-data, no DB, no saved searches).
-
-To turn auth back on (e.g. before exposing it publicly), set `MANAN_MCP_API_KEY`.
-When set, every request must send `Authorization: Bearer <token>`; missing/invalid
-→ `401`. No code change needed — auth follows the env var.
+Searches spend paid API credit, so production needs `MANAN_MCP_API_KEY`. Every
+request must send `Authorization: Bearer <token>`; missing/invalid → `401`.
+Without the key, production answers `503` to everyone and only local development
+is open.
 
 The search backend also benefits from (all optional) `PUBMED_API_KEY` /
 `PUBMED_API_KEYS` and `SEMANTIC_SCHOLAR_API_KEY` for higher rate limits.
@@ -195,7 +192,7 @@ npm run build && npm start            # serves on :3000
 # Health check
 curl http://localhost:3000/api/mcp/health
 
-# List tools (open mode — no auth header needed)
+# List tools (with a key set, add: -H "Authorization: Bearer <token>")
 curl -i -X POST http://localhost:3000/api/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
@@ -215,19 +212,20 @@ npx vitest run src/lib/mcp src/app/api/mcp
 2. The route runs on the Node.js runtime (`export const runtime = "nodejs"`).
    No Redis is required (single-shot streamable HTTP).
 3. Verify: `curl https://manan-os-eta.vercel.app/api/mcp/health`.
-4. (Optional) Lock it down later: `vercel env add MANAN_MCP_API_KEY production`,
-   redeploy, then have clients send `Authorization: Bearer <token>`.
+4. Required for clients to connect: `vercel env add MANAN_MCP_API_KEY production`,
+   then redeploy.
 
 ### MCP client config example
 
-Claude Code / Cursor / Windsurf (`mcp.json`) — open mode, no auth:
+Claude Code / Cursor / Windsurf (`mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "manan-os": {
       "type": "http",
-      "url": "https://manan-os-eta.vercel.app/api/mcp"
+      "url": "https://manan-os-eta.vercel.app/api/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
@@ -236,17 +234,21 @@ Claude Code / Cursor / Windsurf (`mcp.json`) — open mode, no auth:
 Claude Code CLI:
 
 ```bash
-claude mcp add --transport http manan-os https://manan-os-eta.vercel.app/api/mcp
+claude mcp add --transport http manan-os https://manan-os-eta.vercel.app/api/mcp \
+  --header "Authorization: Bearer <token>"
 ```
-
-If you later enable `MANAN_MCP_API_KEY`, add the header:
-`--header "Authorization: Bearer <token>"`.
 
 ## Pricing
 
 - **Free** — Basic features
-- **Basic** — INR 1,000/month
-- **Pro** — INR 2,000/month
+- **Basic** — INR 1,000 for 30 days
+- **Pro** — INR 2,000 for 30 days
+- **One thesis** — one-off, not on sale until `THESIS_PRICE_INR` is set
+
+Prices live in `src/lib/billing/plans.ts`. Each payment is a single charge; nothing
+renews by itself. In Razorpay, turn on automatic capture and point a webhook at
+`/api/billing/webhook` with the events `payment.captured`, `order.paid`,
+`payment.failed` and `refund.processed`.
 
 ## License
 
