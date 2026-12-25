@@ -302,7 +302,13 @@ export function icc(
     p: f.p ?? undefined,
   });
   const warnings = missingWarning(missing);
-  if (head.F === null) warnings.push("The raters agree without error, so no interval or p-value can be given.");
+  if (head.F === null) {
+    // A constant gap between raters also leaves no residual, and that is not agreement.
+    const gap = !isNegligible(Math.sqrt(ssJ), scale);
+    warnings.push(gap
+      ? "The raters differ from each other by the same amount in every case, so no interval or p-value can be given. That constant difference is a disagreement; look at the mean difference between the raters."
+      : "The raters gave identical values in every case, so no interval or p-value can be given.");
+  }
   if (head.value < 0) warnings.push("A negative ICC means the raters differ more within a case than between cases; read it as no agreement.");
   return finish({
     method,

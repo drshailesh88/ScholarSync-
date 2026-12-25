@@ -64,7 +64,9 @@ export interface Refusal {
 
 /** Everything the program declined to calculate, and why. */
 export function refusals(outputs: readonly AnalysisOutput[]): Refusal[] {
-  return outputs.flatMap((o) =>
+  const all = outputs.flatMap((o) =>
     o.results.flatMap(({ result }) => (result.status === "refused" ? [{ analysis: o.spec.title, what: result.label, why: result.refusal ?? "It could not be calculated from this data." }] : [])),
   );
+  // One model refused before and after adjustment for the same reason is one thing to read.
+  return all.filter((r, i) => all.findIndex((x) => x.analysis === r.analysis && x.why === r.why && x.what === r.what) === i);
 }
