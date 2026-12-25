@@ -115,6 +115,8 @@ describe("ResultsChapter", { timeout: 60_000 }, () => {
     await step("clean");
     expect(container.textContent).toContain("Removed to protect your patients");
     await press("Choose the tests");
+    await step("confirm");
+    await press("Use these");
     await step("plan");
     expect(callPlanner).toHaveBeenCalledTimes(1);
     const sent = JSON.stringify(callPlanner.mock.calls[0][0]);
@@ -125,6 +127,46 @@ describe("ResultsChapter", { timeout: 60_000 }, () => {
     expect(container.textContent).toContain("Your patients’ rows never leave this computer");
     await press(/^Run the tests/);
     await step("chapter");
+  });
+
+  it("asks what codes mean, marks the results until a person says so, and then uses the names", async () => {
+    const coded = ["Age (yrs),Arm,Wound infection,Hb (g/dl)", ...Array.from({ length: 60 }, (_, i) => `${20 + ((i * 7) % 40)},${1 + (i % 2)},${i % 3 ? 0 : 1},${(9 + ((i * 13) % 50) / 10).toFixed(1)}`)].join("\n");
+    show({}, false);
+    await upload(sheetFile(coded, "chart.csv"));
+    ask("Does wound infection differ by arm?");
+    await press("Clean the sheet");
+    await press("Choose the tests");
+    await step("confirm");
+    expect(container.textContent).toContain("What do these codes mean?");
+    expect(container.textContent).toContain("30 patients");
+
+    // Going on without an answer is allowed, but the chapter says so.
+    await press("Use these");
+    await step("plan");
+    await press(/^Run the tests/);
+    await step("chapter");
+    const paper = () => container.querySelector(".rc-paper")!.textContent!;
+    expect(paper()).toContain("Provisional: please confirm the codes");
+
+    await press("Confirm the codes");
+    await step("confirm");
+    const name = (label: string, value: string) => {
+      const box = container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box, value);
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    name("What 1 means in Arm", "Mesh");
+    name("What 2 means in Arm", "Suture");
+    await press("This is right for Arm");
+    await press("This is right for Wound infection");
+    await until(() => !container.querySelector(".rc-code-card"));
+    await press("Use these");
+    await step("chapter");
+    expect(paper()).not.toContain("Provisional");
+    expect(paper()).toContain("Mesh");
+    expect(paper().toLowerCase()).toContain("between mesh and suture");
   });
 
   it("asks for the question before going on, and refuses a file it cannot read", async () => {

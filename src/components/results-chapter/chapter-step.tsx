@@ -5,7 +5,8 @@ import type { AnalysisOutput, ResultFigure, ResultTable, ResultsChapter, TableCe
 import { layOutChapter, refusals, type Section } from "./chapter-layout";
 import { SidePanel, type Panel } from "./side-panel";
 import { traceCell, traceIndex, traceProse, type Entry, type LabelOfColumn, type Trace } from "./trace";
-import { Button, Notice, showPlace, StepHeading } from "./ui";
+import { PROVISIONAL } from "./codes";
+import { Button, Notice, plural, showPlace, StepHeading } from "./ui";
 
 export interface ChapterStepProps {
   chapter: ResultsChapter;
@@ -14,6 +15,9 @@ export interface ChapterStepProps {
   labelOf: LabelOfColumn;
   /** The sheet or plan has changed since the chapter was written. */
   stale: boolean;
+  /** Names of coded columns whose meaning nobody has confirmed. */
+  unconfirmed: string[];
+  onConfirmCodes: () => void;
   busy: string | null;
   problem: string | null;
   onRewrite: () => void;
@@ -47,6 +51,15 @@ export function ChapterStep(props: ChapterStepProps) {
       {problem && <Notice tone="bad" title="That did not work">{problem}</Notice>}
       {stale && (
         <Notice tone="caution" title="The sheet or the plan has changed since this was written" actions={<Button tone="main" busy={busy !== null} onClick={props.onRewrite}>{busy ?? "Write it again"}</Button>} />
+      )}
+      {props.unconfirmed.length > 0 && (
+        <Notice
+          tone="caution"
+          title={PROVISIONAL}
+          actions={<Button onClick={props.onConfirmCodes}>Confirm the codes</Button>}
+        >
+          <p>Say what the numbers in {props.unconfirmed.length > 3 ? plural(props.unconfirmed.length, "column") : props.unconfirmed.join(", ")} mean. A code read the wrong way round reverses the result. The Word file says “Provisional” until then.</p>
+        </Notice>
       )}
       {refused.length > 0 && (
         <Notice tone="caution" title="Left out on purpose">

@@ -99,34 +99,46 @@ export function Select({ label, value, options, onChange, hideLabel, placeholder
   );
 }
 
-/** An assumption may be one of the options followed by a remark, or only a remark. */
-function readAssumption(options: string[], assumed: string): { option: string | null; remark: string } {
-  const option = options.filter((o) => assumed.startsWith(o)).sort((a, b) => b.length - a.length)[0] ?? null;
+/** An assumption may be one or more of the options followed by a remark, or only a remark. */
+function readAssumption(options: string[], assumed: string, multiple: boolean): { chosen: string[]; remark: string } {
+  if (multiple) {
+    const parts = splitAnswer(assumed);
+    return { chosen: options.filter((o) => parts.includes(o)), remark: parts.filter((p) => !options.includes(p)).join("; ") };
+  }
+  const option = options.filter((o) => assumed.startsWith(o)).sort((a, b) => b.length - a.length)[0];
   const rest = assumed.slice(option?.length ?? 0).replace(/^[.,\s]+/, "");
-  return { option, remark: rest && rest.charAt(0).toUpperCase() + rest.slice(1) };
+  return { chosen: option === undefined ? [] : [option], remark: rest && rest.charAt(0).toUpperCase() + rest.slice(1) };
 }
 
+/** Several chosen options are kept as one text, joined by "; ". */
+const splitAnswer = (answer: string) => answer.split(";").map((part) => part.trim()).filter(Boolean);
+
 /** One question with its answers; the assumed answer is already chosen. */
-export function Question({ question, options, value, assumed, onChange, note }: {
+export function Question({ question, options, value, assumed, onChange, note, multiple = false }: {
   question: string;
   options: string[];
   value: string;
   assumed: string;
   onChange: (value: string) => void;
   note?: ReactNode;
+  /** More than one option may be chosen. */
+  multiple?: boolean;
 }) {
   const name = useId();
-  const { option: chosen, remark } = readAssumption(options, assumed);
+  const { chosen, remark } = readAssumption(options, assumed, multiple);
+  const ticked = value === assumed ? chosen : multiple ? splitAnswer(value) : [value];
+  const pick = (option: string, on: boolean) => onChange(multiple ? options.filter((o) => (o === option ? on : ticked.includes(o))).join("; ") : option);
   return (
     <fieldset className="rc-question">
       <legend>{question}</legend>
+      {multiple && <p className="rc-small">Choose all that apply.</p>}
       <div className="rc-options">
         {options.map((option) => (
           <label key={option} className="rc-option">
-            <input type="radio" name={name} checked={(value === assumed ? chosen : value) === option} onChange={() => onChange(option)} />
+            <input type={multiple ? "checkbox" : "radio"} name={name} checked={ticked.includes(option)} onChange={(e) => pick(option, e.target.checked)} />
             <span>
               {option}
-              {option === chosen && <small>assumed</small>}
+              {chosen.includes(option) && <small>assumed</small>}
             </span>
           </label>
         ))}

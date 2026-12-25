@@ -57,7 +57,7 @@ export function ResultsScreen({ projectId }: { projectId: number | null }) {
   const adapters = useMemo<ResultsChapterAdapters>(
     () => ({
       callPlanner: (input, signal) => post<PlanResult>("plan", input, signal),
-      polish: async (paragraphs, outputs, signal) => (await post<{ paragraphs: PolishedParagraph[] }>("polish", { paragraphs, outputs }, signal)).paragraphs,
+      polish: async (paragraphs, outputs, cleaning, signal) => (await post<{ paragraphs: PolishedParagraph[] }>("polish", { paragraphs, outputs, cleaning }, signal)).paragraphs,
       rasterize: rasterizeSvgInBrowser,
       save: download,
       sendToStudio: async (document) => {
@@ -75,5 +75,10 @@ export function ResultsScreen({ projectId }: { projectId: number | null }) {
     [router],
   );
 
-  return <ResultsChapter adapters={adapters} />;
+  // Room at the end, so the assistant's floating button covers nothing.
+  return (
+    <div className="pb-20">
+      <ResultsChapter adapters={adapters} />
+    </div>
+  );
 }

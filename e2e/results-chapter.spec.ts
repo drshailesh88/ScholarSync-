@@ -38,6 +38,8 @@ test.describe("Results chapter", () => {
     await expect(page.getByText("Removed to protect your patients")).toBeVisible();
 
     await page.getByRole("button", { name: "Choose the tests" }).click();
+    await expect(page.getByRole("heading", { name: "Before the tests are run" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Use these" }).click();
     await expect(page.getByText("A basic plan, made from the column names")).toBeVisible({ timeout: 30_000 });
 
     await page.getByRole("button", { name: /^Run the tests/ }).click();
@@ -64,6 +66,7 @@ test.describe("Results chapter", () => {
     await page.getByRole("button", { name: "Try it with a sample sheet" }).click();
     await page.getByRole("button", { name: "Go step by step" }).click();
     await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("button", { name: "Use these" }).click();
     await expect(page.getByRole("heading", { name: /^6 analyses/ })).toBeVisible();
     await page.getByRole("button", { name: /^Remove "Serum ferritin as a marker/ }).click();
     await expect(page.getByRole("heading", { name: /^5 analyses/ })).toBeVisible();

@@ -2,12 +2,17 @@ import { z } from "zod";
 import type { AnalysisPlan, AnalysisSpec, Column, Derivation, Filter } from "../types";
 import { enteredAsNumber, isCategorical, isNumeric, toContext, type PlanColumn, type PlanContext, type PlanData } from "./context";
 import { SMALL_REFERENCE } from "./references";
+import { splitChoices } from "./questions";
 import { columnsUsed, parseExpression, type Expr } from "../run/expression";
 
 // ── Shape ──────────────────────────────────────────────────────────────────
 const cellValue = z.union([z.string(), z.number()]);
 const columnKind = z.enum(["continuous", "ordinal", "binary", "nominal", "date", "id", "text"]);
 const summaryStyle = z.enum(["mean_sd", "median_iqr", "mean_se", "auto"]);
+const groupTest = z.enum([
+  "auto", "student_t", "welch_t", "mann_whitney", "anova", "welch_anova", "kruskal",
+  "chi_square", "chi_square_yates", "fisher",
+]);
 const ids = z.array(z.string());
 
 const filterSchema = z.strictObject({
@@ -46,12 +51,8 @@ export const analysisSchema = z.discriminatedUnion("type", [
     group: z.string(),
     variables: ids,
     summary: summaryStyle.optional(),
-    test: z
-      .enum([
-        "auto", "student_t", "welch_t", "mann_whitney", "anova", "welch_anova", "kruskal",
-        "chi_square", "chi_square_yates", "fisher",
-      ])
-      .optional(),
+    test: groupTest.optional(),
+    tests: z.record(z.string(), groupTest).optional(),
     posthoc: z.enum(["none", "tukey", "bonferroni", "dunn", "holm", "games_howell"]).optional(),
   }),
   z.strictObject({
@@ -72,6 +73,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     variables: ids,
     with: ids.optional(),
     method: z.enum(["auto", "pearson", "spearman", "kendall"]).optional(),
+    by: z.string().optional(),
   }),
   z.strictObject({
     ...base,
@@ -83,6 +85,9 @@ export const analysisSchema = z.discriminatedUnion("type", [
     reference: z.record(z.string(), cellValue).optional(),
     univariable: z.boolean().optional(),
     multivariable: z.boolean().optional(),
+    keep: ids.optional(),
+    select: z.strictObject({ below: z.number() }).optional(),
+    firth: z.boolean().optional(),
   }),
   z.strictObject({
     ...base,
@@ -92,6 +97,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     group: z.string().optional(),
     timeUnit: z.string().optional(),
     at: z.array(z.number()).optional(),
+    ratePer: z.number().optional(),
   }),
   z.strictObject({
     ...base,
@@ -100,6 +106,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     markers: ids,
     compare: z.boolean().optional(),
     cutoff: z.union([z.literal("youden"), z.number()]).optional(),
+    models: z.array(z.strictObject({ label: z.string(), predictors: ids })).optional(),
   }),
   z.strictObject({
     ...base,
@@ -134,6 +141,7 @@ export const analysisPlanSchema = z.strictObject({
       question: z.string(),
       options: z.array(z.string()),
       assumed: z.string(),
+      multiple: z.boolean().optional(),
     }),
   ),
 });
@@ -241,12 +249,25 @@ class Reviewer {
       this.analysis(spec);
     }
     this.where = undefined;
-    for (const question of this.plan.questions) {
-      if (question.assumed.trim() === "") {
-        this.error(`Question "${question.id}" needs "assumed": the choice the plan uses until it is answered.`);
-      }
-    }
+    this.questions();
     return this.issues;
+  }
+
+  private questions(): void {
+    const ids = new Set<string>();
+    for (const { id, options, assumed, multiple } of this.plan.questions) {
+      const name = `Question "${id}"`;
+      if (ids.has(id)) this.error(`${name}: two questions share this id. Give each its own.`);
+      ids.add(id);
+      if (!multiple) {
+        // Several may be left open ("none"), a single choice may not.
+        if (assumed.trim() === "") this.error(`${name} needs "assumed": the choice the plan uses until it is answered.`);
+        continue;
+      }
+      if (options.some((option) => option.includes(";"))) this.error(`${name}: an option contains ";", which separates the choices of a "multiple" question. Reword it.`);
+      const stray = splitChoices(assumed).filter((choice) => !options.includes(choice));
+      if (stray.length > 0) this.error(`${name}: "assumed" names ${stray.map(quote).join(", ")}, which is not among its options. Write the chosen options exactly, joined by "; ".`);
+    }
   }
 
   private error(message: string): void {
@@ -421,6 +442,10 @@ class Reviewer {
       return;
     }
     const values = Array.isArray(filter.value) ? filter.value : [filter.value];
+    if (values.some((value) => /^(na|n\/a|nan|null|missing)?$/i.test(String(value).trim()) && !column.levels?.some((level) => level.value === value))) {
+      this.error(`${tag(spec)}: the filter on "${column.id}" compares with a blank, and a blank is never equal to anything. To keep the patients with a value use op "notMissing"; to keep those without one, derive a yes/no column with is_missing(${column.id}) and filter on that.`);
+      return;
+    }
     if (["==", "!=", "in"].includes(filter.op)) values.forEach((value) => this.knownLevel(`${tag(spec)} filter`, column, value));
     else if (!isNumeric(column) && column.kind !== "date") this.error(`${tag(spec)}: filter "${filter.op}" on "${column.id}" needs an ordered column. Use == or in.`);
   }
@@ -447,7 +472,11 @@ class Reviewer {
         for (const column of [...variables, ...others]) {
           if (column.kind === "nominal") this.error(`${tag(spec)}: "${column.id}" is a set of unordered categories, so a correlation is meaningless. Use compare_groups.`);
           else if (column.kind === "binary") this.warn(`${tag(spec)}: "${column.id}" has two values; compare_groups usually reads better than a correlation.`);
-          else if (column.kind === "ordinal" && spec.method === "pearson") this.warn(`${tag(spec)}: "${column.id}" is ordinal; Spearman is safer than Pearson.`);
+          if (column.kind === "ordinal" && spec.method === "pearson") this.warn(`${tag(spec)}: "${column.id}" is ordinal; Spearman is safer than Pearson.`);
+        }
+        if (spec.by !== undefined) {
+          this.group(spec, spec.by);
+          if ([...spec.variables, ...(spec.with ?? [])].includes(spec.by)) this.error(`${tag(spec)}: "${spec.by}" is both a correlated variable and the grouping "by". Remove it from one.`);
         }
         return;
       }
@@ -460,6 +489,7 @@ class Reviewer {
           if (spec.group === spec.event || spec.group === spec.time) this.error(`${tag(spec)}: the group cannot also be the time or the event.`);
         }
         if (spec.at?.some((time) => time < 0)) this.error(`${tag(spec)}: "at" times must not be negative.`);
+        if (spec.ratePer !== undefined && spec.ratePer <= 0) this.error(`${tag(spec)}: ratePer must be above 0, for example 1000.`);
         return;
       }
       case "roc": {
@@ -471,6 +501,7 @@ class Reviewer {
           if (marker.kind === "nominal") this.error(`${tag(spec)}: marker "${marker.id}" is a set of unordered categories. A ROC curve needs a measurement or an ordered score.`);
           if (marker.kind === "binary") this.warn(`${tag(spec)}: marker "${marker.id}" has two values; use a "diagnostic" analysis for sensitivity and specificity.`);
         }
+        this.rocModels(spec);
         return;
       }
       case "diagnostic": {
@@ -484,6 +515,19 @@ class Reviewer {
       }
       case "agreement":
         return this.agreement(spec);
+    }
+  }
+
+  private rocModels(spec: Extract<AnalysisSpec, { type: "roc" }>): void {
+    const labels = new Set<string>();
+    for (const model of spec.models ?? []) {
+      const name = `model "${model.label}"`;
+      if (model.label.trim() === "" || labels.has(model.label)) this.error(`${tag(spec)}: every model needs a label of its own.`);
+      labels.add(model.label);
+      const predictors = this.useAll(spec, model.predictors, `predictor of ${name}`, 1);
+      if (model.predictors.includes(spec.outcome)) this.error(`${tag(spec)}: the outcome is a predictor of ${name}. Remove it.`);
+      for (const predictor of predictors) this.madeFromOutcome(spec, predictor, spec.outcome);
+      this.sampleSize({ id: spec.id, title: spec.title, type: "regression", family: "logistic", outcome: spec.outcome, predictors: model.predictors, filter: spec.filter }, predictors, `${tag(spec)}, ${name}`);
     }
   }
 
@@ -509,6 +553,16 @@ class Reviewer {
     }
     if (spec.summary && spec.summary !== "auto" && !variables.some(isNumeric)) {
       this.error(`${tag(spec)}: summary "${spec.summary}" asks for averages, but every variable is a category. Leave summary out.`);
+    }
+    for (const [id, own] of Object.entries(spec.tests ?? {})) {
+      const column = variables.find((v) => v.id === id);
+      if (!spec.variables.includes(id)) this.error(`${tag(spec)}: "tests" names "${id}", which is not among its variables.`);
+      if (!column || own === "auto") continue;
+      if (NUMERIC_TESTS.includes(own) ? !isNumeric(column) : !isCategorical(column)) {
+        this.error(`${tag(spec)}: ${own} does not fit "${id}", which is ${column.kind}. Use ${isCategorical(column) ? "chi_square, fisher" : "a t test, a rank test"} or auto.`);
+      } else if (levels !== undefined && levels > 2 && TWO_GROUP_TESTS.includes(own)) {
+        this.error(`${tag(spec)}: ${own} compares two groups but "${spec.group}" has ${levels}. Use ${own === "mann_whitney" ? "kruskal" : "anova"} for "${id}".`);
+      }
     }
   }
 
@@ -601,6 +655,10 @@ class Reviewer {
       }
     }
     if (spec.univariable === false && spec.multivariable === false) this.error(`${tag(spec)}: both univariable and multivariable are false, so nothing would run.`);
+    for (const id of spec.keep ?? []) if (!spec.predictors.includes(id)) this.error(`${tag(spec)}: "keep" names "${id}", which is not a predictor. Add it to predictors.`);
+    if (spec.select && !(spec.select.below > 0 && spec.select.below <= 1)) this.error(`${tag(spec)}: select.below is a P value, for example 0.1 or 0.05.`);
+    if (spec.select && spec.multivariable === false) this.error(`${tag(spec)}: "select" chooses predictors for the multivariable model, so multivariable cannot be false.`);
+    if (spec.firth && family !== "logistic") this.error(`${tag(spec)}: firth is for logistic regression only.`);
     this.sampleSize(spec, predictors);
     if (spec.multivariable !== false) {
       for (const predictor of predictors) {
@@ -611,7 +669,10 @@ class Reviewer {
     }
   }
 
-  private sampleSize(spec: Extract<AnalysisSpec, { type: "regression" }>, predictors: PlanColumn[]): void {
+  private sampleSize(spec: Extract<AnalysisSpec, { type: "regression" }>, all: PlanColumn[], name = tag(spec)): void {
+    // With `select` only the kept predictors are sure to enter; the program checks the rest once P values are known.
+    const predictors = spec.select ? all.filter((p) => spec.keep?.includes(p.id)) : all;
+    const fewest = spec.firth ? MIN_EVENTS_FIRTH : MIN_EVENTS;
     const cost = (column: PlanColumn): number =>
       isCategorical(column) && !enteredAsNumber(column) ? Math.max(1, (this.levels(spec, column)?.length ?? column.distinct ?? 2) - 1) : 1;
     const terms = predictors.map(cost);
@@ -619,7 +680,7 @@ class Reviewer {
     if (parameters === 0) return;
     const rows = Math.min(this.n, ...[...predictors.map((p) => p.id), spec.outcome].map((id) => this.columns.get(id)?.present ?? this.n));
     if (rows <= parameters + 2 || rows < MIN_PATIENTS * parameters) {
-      this.error(`${tag(spec)}: ${parameters} coefficients cannot be estimated from ${rows} patients with data. Use at most ${Math.max(1, Math.floor(rows / 10))} coefficient(s), or only univariable models.`);
+      this.error(`${name}: ${parameters} coefficients cannot be estimated from ${rows} patients with data. Use at most ${coefficients(Math.max(1, Math.floor(rows / 10)))}, or only univariable models.`);
       return;
     }
     const outcome = this.columns.get(spec.outcome);
@@ -628,16 +689,16 @@ class Reviewer {
     const [no, yes] = counts;
     if (no === undefined || yes === undefined) return;
     const events = spec.family === "cox" ? yes : Math.min(no, yes);
-    if (events === 0) this.error(`${tag(spec)}: "${spec.outcome}" never happens (or always happens), so it cannot be modelled.`);
-    else if (events < MIN_EVENTS * parameters) {
-      const text = `${tag(spec)}: ${parameters} coefficients from only ${events} events (the program refuses fewer than ${MIN_EVENTS} events per coefficient)`;
-      const most = Math.floor(events / MIN_EVENTS);
+    if (events === 0) this.error(`${name}: "${spec.outcome}" never happens (or always happens), so it cannot be modelled.`);
+    else if (events < fewest * parameters) {
+      const text = `${name}: ${parameters} coefficients from only ${events} events (the program refuses fewer than ${fewest} events per coefficient)`;
+      const most = Math.floor(events / fewest);
       // One predictor at a time, only the predictors with too many categories are lost.
       if (most === 0) this.error(`${text}. That is too few for any model: compare the groups instead.`);
       else if (spec.multivariable === false) this.warn(`${text}. Some of these models will be left out.`);
-      else this.error(`${text}. Keep the exposure and the most important covariates, at most ${most} coefficient(s), or give only univariable models.`);
+      else this.error(`${text}. Keep the exposure and the most important covariates, at most ${coefficients(most)}, or give only univariable models.`);
     }
-    else if (events < 10 * parameters) this.warn(`${tag(spec)}: ${(events / parameters).toFixed(1)} events per coefficient (fewer than 10), so estimates may be unstable.`);
+    else if (events < 10 * parameters) this.warn(`${name}: ${(events / parameters).toFixed(1)} events per coefficient (fewer than 10), so estimates may be unstable.`);
   }
 
   private twoValued(spec: AnalysisSpec, id: string, role: string): PlanColumn | undefined {
@@ -694,6 +755,10 @@ function walk(tree: Expr, visit: (node: Expr) => void): void {
   if (tree.kind === "call") tree.args.forEach((arg) => walk(arg, visit));
 }
 
+function coefficients(n: number): string {
+  return n === 1 ? "1 coefficient" : `${n} coefficients`;
+}
+
 function skipsMissing(tree: Expr): boolean {
   let found = false;
   walk(tree, (node) => {
@@ -718,6 +783,7 @@ function literalResults(tree: Expr): (string | number)[] | null {
 
 /** The runner refuses models below these; the limits are its own. */
 const MIN_EVENTS = 5;
+const MIN_EVENTS_FIRTH = 2;
 const MIN_PATIENTS = 3;
 
 function tag(spec: AnalysisSpec): string {
@@ -728,4 +794,20 @@ function quote(value: string): string {
 }
 function listLevels(column: PlanColumn): string {
   return (column.levels ?? []).slice(0, 12).map((level) => (typeof level.value === "string" ? quote(level.value) : String(level.value))).join(", ");
+}
+
+/** A t test named for a whole table is meant for its measurements: categories in the same table keep the automatic choice, and the reverse. */
+export function nameTestsByKind(plan: AnalysisPlan, context: PlanContext): AnalysisPlan {
+  const kinds = new Map([...context.columns, ...plan.derivations].map((column) => [column.id, column.kind]));
+  return {
+    ...plan,
+    analyses: plan.analyses.map((spec) => {
+      const named = spec.type === "compare_groups" ? spec.test : undefined;
+      if (spec.type !== "compare_groups" || !named || named === "auto") return spec;
+      // A rank test and a test of means both suit an ordered scale; only named and yes/no categories do not.
+      const fits = (id: string): boolean => (NUMERIC_TESTS.includes(named) ? !["binary", "nominal"].includes(kinds.get(id) ?? "") : kinds.get(id) !== "continuous");
+      if (spec.variables.every(fits) || !spec.variables.some(fits)) return spec;
+      return { ...spec, test: "auto", tests: { ...Object.fromEntries(spec.variables.filter(fits).map((id) => [id, named])), ...spec.tests } };
+    }),
+  };
 }

@@ -18,6 +18,11 @@ export interface Study {
   planWarnings: string[];
   /** Answers to the plan's questions, by question id. */
   answers: Record<string, string>;
+  /** The sheet the plan was made from, and the names its categories had then (see namesUsed). */
+  planFrom: Overrides;
+  planNames: string;
+  /** Coded columns the person has worked on: true once the meaning of every code is confirmed. */
+  codes: Record<string, boolean>;
   /** Printed as "CHAPTER 5", "Table 5.1". */
   chapterNumber: number;
   includeMethods: boolean;
@@ -36,6 +41,9 @@ export const NEW_STUDY: Study = {
   planSource: null,
   planWarnings: [],
   answers: {},
+  planFrom: {},
+  planNames: "[]",
+  codes: {},
   chapterNumber: 5,
   includeMethods: false,
   wording: null,

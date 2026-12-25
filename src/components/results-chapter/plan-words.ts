@@ -130,6 +130,7 @@ export const ANALYSES: Record<AnalysisType, KindOfAnalysis> = {
     roles: [
       { key: "variables", label: "Measurements", many: true, accepts: isNumber },
       { key: "with", label: "Against", many: true, optional: true, accepts: isNumber },
+      { key: "by", label: "Also within each group of", many: false, optional: true, accepts: isCategory },
     ],
     choices: [
       {
@@ -243,6 +244,11 @@ export function withField(spec: AnalysisSpec, key: string, value: string | strin
   const role = ANALYSES[spec.type].roles.find((r) => r.key === key);
   if (value === undefined || value === "" || (Array.isArray(value) && value.length === 0 && role?.optional)) delete next[key];
   else next[key] = value;
+  // Settings for single columns go with those columns, and one test chosen for all replaces them.
+  const { variables, predictors, tests, keep } = next as { variables?: string[]; predictors?: string[]; tests?: Record<string, string>; keep?: string[] };
+  if (key === "test") delete next.tests;
+  if (key === "variables" && tests) next.tests = Object.fromEntries(Object.entries(tests).filter(([id]) => variables?.includes(id)));
+  if (key === "predictors" && keep) next.keep = keep.filter((id) => predictors?.includes(id));
   return next as unknown as AnalysisSpec;
 }
 
@@ -296,6 +302,8 @@ export function plainMessage(message: string, columns: PlanColumns): string {
 export const expressionInWords = (expression: string, columns: PlanColumns): string =>
   expression.replace(/[A-Za-z_]\w*/g, (word) => columns.find((c) => c.id === word)?.label ?? word);
 
+const optionLabel = (type: AnalysisType, key: string, value: string): string => ANALYSES[type].choices.find((c) => c.key === key)?.options.find((o) => o.value === value)?.label ?? value;
+
 /** The test that will be used, or how it will be chosen. */
 export function testInWords(spec: AnalysisSpec, columns: PlanColumns): string {
   const kindsOf = (ids: string[]) => columns.filter((c) => ids.includes(c.id));
@@ -304,9 +312,12 @@ export function testInWords(spec: AnalysisSpec, columns: PlanColumns): string {
     case "describe":
       return "No test: mean ± SD or median (IQR), and n (%)";
     case "compare_groups":
-      return spec.test && spec.test !== "auto"
-        ? `${named("test")}`
-        : comparisonTests(kindsOf(spec.variables), columns.find((c) => c.id === spec.group)?.levels?.length ?? 2);
+      return [
+        spec.test && spec.test !== "auto"
+          ? `${named("test")}`
+          : comparisonTests(kindsOf(spec.variables.filter((id) => !spec.tests?.[id])), columns.find((c) => c.id === spec.group)?.levels?.length ?? 2),
+        ...Object.entries(spec.tests ?? {}).map(([id, test]) => `${optionLabel(spec.type, "test", test)} for ${labelOf(columns, id)}`),
+      ].join("; ");
     case "paired":
       return spec.test && spec.test !== "auto"
         ? `${named("test")}`
@@ -314,11 +325,15 @@ export function testInWords(spec: AnalysisSpec, columns: PlanColumns): string {
     case "correlation":
       return spec.method && spec.method !== "auto" ? `${named("method")} correlation` : "Pearson when both are bell-shaped, Spearman when not";
     case "regression":
-      return { logistic: "Logistic regression, odds ratios", linear: "Linear regression, coefficients", poisson: "Poisson regression, rate ratios", cox: "Cox regression, hazard ratios" }[spec.family];
+      return [
+        { logistic: "Logistic regression, odds ratios", linear: "Linear regression, coefficients", poisson: "Poisson regression, rate ratios", cox: "Cox regression, hazard ratios" }[spec.family],
+        ...(spec.firth ? ["Firth's method, made for few events"] : []),
+        ...(spec.select ? [`only factors with P below ${spec.select.below} on their own go into the adjusted model${spec.keep?.length ? `, and ${quote(columns, spec.keep)} always` : ""}`] : []),
+      ].join("; ");
     case "survival":
-      return spec.group ? "Kaplan-Meier curves with the log-rank test" : "Kaplan-Meier curve";
+      return `${spec.group ? "Kaplan-Meier curves with the log-rank test" : "Kaplan-Meier curve"}${spec.ratePer ? `; events per ${spec.ratePer.toLocaleString("en-IN")} units of follow-up` : ""}`;
     case "roc":
-      return typeof spec.cutoff === "number" ? `ROC curve, cut-off fixed at ${spec.cutoff}` : "ROC curve, cut-off by Youden's index";
+      return `${spec.models?.length ? `Logistic model${spec.models.length > 1 ? "s" : ""} combining ${spec.models.map((m) => quote(columns, m.predictors)).join("; and ")}. ` : ""}` + (typeof spec.cutoff === "number" ? `ROC curve, cut-off fixed at ${spec.cutoff}` : "ROC curve, cut-off by Youden's index");
     case "diagnostic":
       return "Sensitivity, specificity, predictive values and accuracy with 95% CI";
     case "agreement":

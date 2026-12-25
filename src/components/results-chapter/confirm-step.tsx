@@ -1,0 +1,253 @@
+/** The last things only the resident knows: what the codes mean, and the plan's own questions. */
+import { useId, useState } from "react";
+import { ArrowRight, ArrowsDownUp, CheckCircle } from "@phosphor-icons/react";
+import type { AnalysisPlan, Level } from "@/lib/results-chapter/types";
+import { inOrder, inWords, isAboutCodes, isOpen, isUnnamed, type CodedColumn } from "./codes";
+import { Button, Fold, Notice, plural, Question, StepHeading } from "./ui";
+
+/** Column id → the names given to its codes. */
+export type CodeNames = Record<string, Level[]>;
+
+export interface ConfirmStepProps {
+  coded: CodedColumn[];
+  /** The plan's questions, less those the codes answer. */
+  questions: AnalysisPlan["questions"];
+  answers: Record<string, string>;
+  busy: string | null;
+  problem: string | null;
+  onConfirm: (names: CodeNames, label: string) => void;
+  onAnswer: (questionId: string, answer: string) => void;
+  /** Goes on with everything as it stands; `names` are codes the person named without pressing "This is right". */
+  onUse: (names: CodeNames) => void;
+}
+
+const signature = (c: CodedColumn) => JSON.stringify([c.levels, c.doubt]);
+const named = (levels: Level[]) => levels.every((l) => l.label.trim() !== "");
+
+export function ConfirmStep({ coded, questions, answers, busy, problem, onConfirm, onAnswer, onUse }: ConfirmStepProps) {
+  const [drafts, setDrafts] = useState<CodeNames>({});
+  const [apart, setApart] = useState<string[]>([]);
+  const [changing, setChanging] = useState<string[]>([]);
+
+  // Columns with the same codes and names are confirmed together, unless one decides a direction.
+  const cards: CodedColumn[][] = [];
+  for (const column of coded) {
+    if (column.confirmed && !changing.includes(column.id)) continue;
+    const alone = column.directs || apart.includes(column.id) || changing.includes(column.id);
+    const mates = alone ? undefined : cards.find(([first]) => !first.directs && !apart.includes(first.id) && !changing.includes(first.id) && signature(first) === signature(column));
+    if (mates) mates.push(column);
+    else cards.push([column]);
+  }
+  const done = coded.filter((c) => c.confirmed && !changing.includes(c.id));
+  const grades = cards.filter(([first]) => first.isGrade && !first.directs);
+  const pressing = cards.filter((c) => !grades.includes(c));
+  const card = (columns: CodedColumn[]) => (
+    <CodeCard
+      key={columns[0].id}
+      columns={columns}
+      draft={drafts[columns[0].id]}
+      onDraft={(levels) => setDrafts((all) => ({ ...all, [columns[0].id]: levels }))}
+      onApart={(id) => setApart((ids) => [...ids, id])}
+      onConfirm={(levels) => confirm(columns, levels)}
+    />
+  );
+  const aboutCodes = questions.filter(isAboutCodes);
+  const aboutStudy = questions.filter((q) => !isAboutCodes(q));
+
+  const confirm = (columns: CodedColumn[], levels: Level[]) => {
+    const names = Object.fromEntries(columns.map((c) => [c.id, levels.map((l) => ({ ...l, label: l.label.trim() }))]));
+    setChanging((ids) => ids.filter((id) => !(id in names)));
+    setDrafts((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !(id in names))));
+    onConfirm(names, columns.length === 1 ? `Confirmed the codes of ${columns[0].label}` : `Confirmed the codes of ${columns.length} columns`);
+  };
+  const use = () => {
+    const typed = cards.flatMap((columns) => {
+      const levels = drafts[columns[0].id];
+      return levels && named(levels) ? columns.map((c) => [c.id, levels] as const) : [];
+    });
+    onUse(Object.fromEntries(typed));
+  };
+  const waiting = cards.flatMap((columns) => {
+    const levels = drafts[columns[0].id];
+    return levels && named(levels) ? [] : columns.filter(isOpen);
+  });
+
+  return (
+    <section>
+      <StepHeading note="Only you and your guide know these. A wrong answer here can turn a result round.">Before the tests are run</StepHeading>
+      {problem && <Notice tone="bad" title="That did not work">{problem}</Notice>}
+
+      {coded.length + aboutCodes.length > 0 && (
+        <div className="rc-block">
+          <h3>What do these codes mean?</h3>
+          {pressing.length > 0 && <p className="rc-small">Your sheet has numbers here and nothing in it says what they stand for. Check each one against your proforma.</p>}
+          {pressing.map(card)}
+          {aboutCodes.map((q) => (
+            <CodeQuestion key={q.id} question={q} answer={answers[q.id]} onAnswer={(answer) => onAnswer(q.id, answer)} />
+          ))}
+          {grades.length > 0 && (
+            <Fold title="Grades and scores, kept as numbers" count={grades.flat().length}>
+              {grades.map(card)}
+            </Fold>
+          )}
+          {done.length > 0 && (
+            <ul className="rc-code-done">
+              {done.map((c) => (
+                <li key={c.id}>
+                  <CheckCircle size={18} weight="fill" aria-label="Confirmed" />
+                  <span>
+                    <strong>{c.label}</strong> {inWords(c.levels)}
+                  </span>
+                  <Button tone="quiet" small onClick={() => setChanging((ids) => [...ids, c.id])} aria-label={`Change the codes of ${c.label}`}>
+                    Change
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {aboutStudy.length > 0 && (
+        <div className="rc-block">
+          <h3>{aboutStudy.length === 1 ? "One question about the study" : `${aboutStudy.length} questions about the study`}</h3>
+          <p className="rc-small">The usual answer is already chosen. Change what is wrong, or ask your guide and come back.</p>
+          {aboutStudy.map((q) => (
+            <Question key={q.id} question={q.question} options={q.options} multiple={q.multiple} assumed={q.assumed} value={answers[q.id] ?? q.assumed} onChange={(answer) => onAnswer(q.id, answer)} note={/I will say which/.test(answers[q.id] ?? "") ? "Choose the test for each column in the next step: chi-square for separate kinds." : undefined} />
+          ))}
+        </div>
+      )}
+
+      {coded.length + questions.length === 0 && <Notice tone="plain">There is nothing to confirm for this plan.</Notice>}
+
+      <div className="rc-next">
+        <Button tone="main" busy={busy !== null} onClick={use}>
+          {busy ?? "Use these"}
+          {!busy && <ArrowRight size={16} aria-hidden />}
+        </Button>
+        {waiting.length > 0 && (
+          <p className="rc-small">
+            The codes of {plural(waiting.length, "column")} are not confirmed yet. You can go on, but the results will be marked “Provisional” until they are.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** A question about codes for which there is no card. Nothing is chosen beforehand: an answer here must be a person's own. */
+function CodeQuestion({ question: q, answer, onAnswer }: { question: AnalysisPlan["questions"][number]; answer: string | undefined; onAnswer: (answer: string) => void }) {
+  const id = useId();
+  const listed = q.options.filter((o) => !/something else|will name/i.test(o));
+  return (
+    <div className="rc-code-card">
+      <Question question={q.question} options={listed} assumed="" value={answer ?? ""} onChange={onAnswer} />
+      <div className="rc-field">
+        <label htmlFor={id}>Or type what each code means</label>
+        <input id={id} key={answer} defaultValue={answer && !q.options.includes(answer) ? answer : ""} placeholder="1 = …, 2 = …" onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== answer && onAnswer(e.target.value.trim())} />
+      </div>
+    </div>
+  );
+}
+
+const PAIRS = [["No", "Yes"], ["Yes", "No"]];
+const SEXES = [["Male", "Female"], ["Female", "Male"]];
+
+function CodeCard({ columns, draft, onDraft, onApart, onConfirm }: {
+  columns: CodedColumn[];
+  draft: Level[] | undefined;
+  onDraft: (levels: Level[]) => void;
+  onApart: (id: string) => void;
+  onConfirm: (levels: Level[]) => void;
+}) {
+  const titleId = useId();
+  const [short, setShort] = useState(false);
+  const [first] = columns;
+  const many = columns.length > 1;
+  const name = many ? `${columns.length} columns` : first.label;
+  const levels = draft ?? first.levels.map((l) => (isUnnamed(l) ? { ...l, label: "" } : l));
+  const byCode = [...levels].sort((a, b) => Number(a.value) - Number(b.value));
+  const countOf = (column: CodedColumn, value: Level["value"]) => column.counts[column.levels.findIndex((l) => l.value === value)] ?? 0;
+  const unnamed = first.levels.every(isUnnamed);
+  const two = levels.length === 2;
+  const isSex = /\b(sex|gender)\b/i.test(first.label);
+  const fills = unnamed && two && !draft ? (isSex ? SEXES : PAIRS) : [];
+  const give = (names: string[]) => {
+    setShort(false);
+    onDraft(inOrder(byCode.map((l, i) => ({ ...l, label: names[i] }))));
+  };
+
+  return (
+    <div className="rc-code-card" role="group" aria-labelledby={titleId}>
+      <h4 id={titleId}>{many ? `${columns.length} columns use the same codes` : first.label}</h4>
+      {first.directs && <p className="rc-small">The plan compares by this column. Read the wrong way round, it reverses the results.</p>}
+      {first.doubt && !first.confirmed && <p>{first.doubt}</p>}
+      {!unnamed && !first.confirmed && !draft && <p className="rc-small">“{byCode.map((l) => l.label).join("” and “")}” are the usual meaning, not something your sheet says.</p>}
+      <ul className="rc-code-names">
+        {byCode.map((level) => (
+          <li key={String(level.value)}>
+            <span className="rc-code-value">{String(level.value)}</span>
+            <span aria-hidden>=</span>
+            <input
+              aria-label={`What ${level.value} means in ${name}`}
+              aria-invalid={(short && level.label.trim() === "") || undefined}
+              value={level.label}
+              placeholder="Type what it means"
+              onChange={(e) => onDraft(levels.map((l) => (l.value === level.value ? { ...l, label: e.target.value } : l)))}
+              onBlur={() => draft && onDraft(inOrder(draft))}
+            />
+            {!many && <span className="rc-code-count">{plural(countOf(first, level.value), "patient")}</span>}
+          </li>
+        ))}
+      </ul>
+      {many && (
+        <ul className="rc-code-columns">
+          {columns.map((c) => (
+            <li key={c.id}>
+              <span>
+                <strong>{c.label}</strong> {byCode.map((l) => `${l.value}: ${countOf(c, l.value)}`).join(", ")}
+              </span>
+              <Button tone="quiet" small onClick={() => onApart(c.id)} aria-label={`${c.label} uses other codes`}>
+                Different
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!many && first.missing > 0 && <p className="rc-small">{plural(first.missing, "patient")} without a value.</p>}
+      {fills.length > 0 && (
+        <div className="rc-row">
+          {fills.map((names) => (
+            <Button key={names[0]} small onClick={() => give(names)}>
+              {byCode.map((l, i) => `${l.value} = ${names[i]}`).join(", ")}
+            </Button>
+          ))}
+        </div>
+      )}
+      {first.isEvent && named(levels) && (
+        <p className="rc-small">
+          The plan counts patients with “{levels[1].label}”.{" "}
+          <button type="button" className="rc-link" onClick={() => onDraft([levels[1], levels[0]])}>
+            Count “{levels[0].label}” instead
+          </button>
+        </p>
+      )}
+      {short && !named(levels) && <p className="rc-field-error">Say what every code means first{unnamed ? ", or keep the numbers" : ""}.</p>}
+      <div className="rc-row">
+        <Button icon={<CheckCircle size={18} aria-hidden />} onClick={() => (named(levels) ? onConfirm(levels) : setShort(true))} aria-label={`This is right for ${name}`}>
+          {many ? columns.length === 2 ? "This is right for both" : `This is right for all ${columns.length}` : "This is right"}
+        </Button>
+        {two && named(levels) && (
+          <Button tone="quiet" icon={<ArrowsDownUp size={16} aria-hidden />} onClick={() => give([byCode[1].label, byCode[0].label])} aria-label={`Swap the names of ${name}`}>
+            Swap them
+          </Button>
+        )}
+        {unnamed && !named(levels) && !isSex && (
+          <Button tone="quiet" onClick={() => onConfirm(first.levels.map((l) => ({ ...l, label: String(l.value) })))} aria-label={`Keep the numbers of ${name}`}>
+            Keep the numbers (a grade or score)
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,10 +1,10 @@
-/** The five steps, with what each one has produced so far. */
+/** The steps, with what each one has produced so far. */
 import { Check } from "@phosphor-icons/react";
 
-export const STEPS = ["upload", "clean", "plan", "chapter", "export"] as const;
+export const STEPS = ["upload", "clean", "confirm", "plan", "chapter", "export"] as const;
 export type StepId = (typeof STEPS)[number];
 
-const NAMES: Record<StepId, string> = { upload: "Upload", clean: "Clean", plan: "Plan", chapter: "Chapter", export: "Export" };
+const NAMES: Record<StepId, string> = { upload: "Upload", clean: "Clean", confirm: "Confirm", plan: "Plan", chapter: "Chapter", export: "Export" };
 
 export interface TrailStep {
   id: StepId;

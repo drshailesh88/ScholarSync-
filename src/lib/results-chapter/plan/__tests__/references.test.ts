@@ -76,7 +76,7 @@ describe("groups coded with bare numbers", () => {
     const id = head.toLowerCase();
     expect(made.analyses).toContainEqual(expect.objectContaining({ type: "compare_groups", group: id, variables: [data.columns[4].id] }));
     const question = made.questions.find((q) => q.id === `codes_${id}`);
-    expect(question?.question).toBe(`What do the codes ${codes.join(", ")} in "${head}" stand for?`);
+    expect(question?.question).toBe(`What do the codes ${codes.slice(0, -1).join(", ")} and ${codes[codes.length - 1]} in "${head}" stand for?`);
     expect(question?.assumed).toContain(`"${head} = ${codes[0]}"`);
 
     const outputs = runPlan(data, made);
@@ -92,6 +92,6 @@ describe("groups coded with bare numbers", () => {
     const run = (questions: typeof compare.questions) => makePlan({ question: "Does feeding shorten stay?", profile: profileDataset(data) }, () => Promise.resolve(JSON.stringify({ ...compare, questions })));
     expect((await run([])).plan.questions.map((q) => q.id)).toEqual(["codes_group"]);
     const own = { id: "arms", question: 'Which arm does code 1 in "Group" mean?', options: ["Early", "Late"], assumed: "Early" };
-    expect((await run([own])).plan.questions).toEqual([own]);
+    expect((await run([own])).plan.questions[0]).toEqual({ ...own, id: "codes_group", options: ["Early", "Late", "I am not sure"] });
   });
 });

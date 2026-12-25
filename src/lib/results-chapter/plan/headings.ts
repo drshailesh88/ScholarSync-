@@ -31,10 +31,12 @@ export function headingFor(spec: AnalysisSpec, names: HeadingNames): string {
       return `Comparison of ${list(spec.variables, "patient characteristics")} ${groupsOf(spec.group, names)}`;
     case "paired":
       return `Change in ${commonLabel(spec.measures.map(names.label))} over time${by(spec.group)}`;
-    case "correlation":
+    case "correlation": {
+      const within = spec.by === undefined ? "" : `, overall and by ${names.label(spec.by)}`;
       return spec.with
-        ? `Correlation of ${list(spec.variables, "the study variables")} with ${list(spec.with, "the other measurements")}`
-        : `Correlation between ${list(spec.variables, "the study variables")}`;
+        ? `Correlation of ${list(spec.variables, "the study variables")} with ${list(spec.with, "the other measurements")}${within}`
+        : `Correlation between ${list(spec.variables, "the study variables")}${within}`;
+    }
     case "regression":
       return spec.predictors.length === 1
         ? `Association of ${names.label(spec.predictors[0])} with ${names.label(spec.outcome)}`
@@ -42,7 +44,7 @@ export function headingFor(spec: AnalysisSpec, names: HeadingNames): string {
     case "survival":
       return `Time to ${names.label(spec.event)}${by(spec.group)}`;
     case "roc":
-      return `Discrimination of ${names.label(spec.outcome)} by ${list(spec.markers, "the study markers")}`;
+      return `Discrimination of ${names.label(spec.outcome)} by ${list(spec.markers, "the study markers")}${spec.models?.length ? ", singly and combined" : ""}`;
     case "diagnostic":
       return `Diagnostic accuracy of ${list(spec.tests, "the study tests")} against ${names.label(spec.reference)}`;
     case "agreement":

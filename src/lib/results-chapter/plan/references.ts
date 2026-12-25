@@ -1,7 +1,4 @@
-/**
- * Two safeguards applied to every plan, with or without AI: a ratio is never
- * taken against a nearly empty category, and unexplained codes are asked about.
- */
+/** A safeguard applied to every plan, with or without AI: a ratio is never taken against a nearly empty category. */
 import { applyFilters, prepare } from "../run/prepare";
 import type { AnalysisPlan, AnalysisSpec, Cell, Dataset } from "../types";
 import { enteredAsNumber, isCategorical, toContext, type PlanColumn, type PlanData, type PlanLevel } from "./context";
@@ -91,31 +88,6 @@ function isNamed(text: string, column: PlanColumn, level: PlanLevel): boolean {
     .toLowerCase()
     .split(/[.;\n]+/)
     .some((sentence) => /\breferen(ce|t)\b|\bbaseline category\b|compared (with|to)|\bversus\b|\bvs\b/.test(sentence) && (mentions(sentence, level.label) || (/referen/.test(sentence) && mentions(sentence, column.label))));
-}
-
-/** Asks what the codes of a grouping mean when the sheet gives only numbers. The groups are compared all the same. */
-export function withCodeQuestions(plan: AnalysisPlan, data: PlanData): AnalysisPlan {
-  const columns = new Map(toContext(data).columns.map((c) => [c.id, c]));
-  const groups = new Set(plan.analyses.flatMap((spec) => ("group" in spec && spec.group !== undefined ? [spec.group] : [])));
-  const questions = [...plan.questions];
-  for (const id of groups) {
-    const column = columns.get(id);
-    const levels = column?.levels ?? [];
-    if (!column || levels.length < 2 || !levels.every((level) => /^(code\s*)?\d+$/i.test(level.label.trim()))) continue;
-    const asked = questions.some((q) => /code|mean|stand/i.test(q.question) && (q.question.includes(column.label) || q.question.includes(column.id)));
-    if (asked) continue;
-    const [a, b] = levels;
-    const names = levels.map((level) => `"${column.label} = ${String(level.value)}"`);
-    questions.push({
-      id: `codes_${id}`,
-      question: `What do the codes ${levels.map((level) => String(level.value)).join(", ")} in "${column.label}" stand for?`,
-      options: levels.length === 2
-        ? [`${String(a.value)} = comparison group, ${String(b.value)} = group of interest`, `${String(a.value)} = group of interest, ${String(b.value)} = comparison group`, "They mean something else"]
-        : ["I will name each group"],
-      assumed: `The groups are compared as ${names.join(", ")} until they are named.`,
-    });
-  }
-  return { ...plan, questions };
 }
 
 function hasRows(data: PlanData): data is Dataset {

@@ -263,6 +263,85 @@
   color: var(--rc-soft);
 }
 
+/* ── What the codes mean ─────────────────────────────────────────────── */
+.rc-code-card {
+  display: grid;
+  gap: 0.85rem;
+  min-inline-size: 0;
+  max-inline-size: 44rem;
+  padding-inline-start: 1.1rem;
+  border-inline-start: 3px solid var(--rc-caution);
+}
+.rc-code-card + .rc-code-card {
+  margin-block-start: 1.5rem;
+}
+.rc-code-card h4 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.rc-code-names {
+  display: grid;
+  gap: 0.5rem;
+}
+.rc-code-names li {
+  display: grid;
+  grid-template-columns: minmax(1.5rem, auto) auto minmax(0, 18rem) minmax(0, auto);
+  justify-content: start;
+  align-items: center;
+  gap: 0.6rem;
+}
+.rc-code-value {
+  font-family: var(--rc-mono);
+  font-weight: 600;
+  text-align: end;
+}
+.rc-code-count {
+  font-size: 0.875rem;
+  color: var(--rc-soft);
+  font-variant-numeric: tabular-nums;
+}
+.rc-code-columns,
+.rc-code-done {
+  display: grid;
+  font-size: 0.9375rem;
+}
+.rc-code-columns {
+  max-block-size: 16rem;
+  overflow: auto;
+}
+.rc-code-columns li,
+.rc-code-done li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding-block: 0.3rem;
+  border-block-end: 1px solid var(--rc-line);
+}
+.rc-code-columns span,
+.rc-code-done span {
+  flex: 1;
+  min-inline-size: 0;
+}
+.rc-code-done svg {
+  color: var(--rc-good);
+  flex: none;
+}
+
+.rc-answers {
+  display: grid;
+  gap: 0.75rem;
+  max-inline-size: 62ch;
+}
+.rc-answers dt {
+  font-size: 0.9375rem;
+  color: var(--rc-soft);
+}
+.rc-answers dd {
+  font-weight: 550;
+}
+
 /* ── Frame: trail and undo ───────────────────────────────────────────── */
 .rc-top {
   display: flex;
@@ -276,7 +355,7 @@
 }
 .rc-trail ol {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.5rem;
 }
 .rc-trail button {
@@ -336,12 +415,21 @@
   display: none;
 }
 .rc[data-size="narrow"] .rc-trail-name {
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
+}
+.rc[data-size="narrow"] .rc-trail ol {
+  grid-template-columns: repeat(6, auto);
+  gap: 0.35rem;
 }
 .rc[data-size="narrow"] .rc-trail button {
   min-block-size: 2.75rem;
 }
+.rc[data-size="narrow"] .rc-trail {
+  min-inline-size: min-content;
+}
 .rc[data-size="narrow"] .rc-top {
+  flex-wrap: wrap;
+  justify-content: end;
   gap: 0.25rem;
 }
 .rc-main {

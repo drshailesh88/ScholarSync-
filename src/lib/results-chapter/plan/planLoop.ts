@@ -3,8 +3,9 @@ import { autoPlan } from "./autoplan";
 import { toContext } from "./context";
 import { withHeadings } from "./headings";
 import { buildPlannerPrompt, buildRepairPrompt, type PlannerInput } from "./prompt";
-import { settleReferences, withCodeQuestions } from "./references";
-import { parsePlan, reviewPlan, type PlanIssue } from "./schema";
+import { joinChoices, provisionalResults, splitChoices, tidyQuestions, withQuestions, type GivenAnswer, type PlanQuestion, type Provisional } from "./questions";
+import { settleReferences } from "./references";
+import { nameTestsByKind, parsePlan, reviewPlan, type PlanIssue } from "./schema";
 
 /** Sends one request to any model and returns its text. */
 export type CallModel = (system: string, user: string) => Promise<string>;
@@ -14,6 +15,8 @@ export interface PlanResult {
   /** "model": written by the model. "trimmed": the model's, less analyses that could not run. "auto": no AI. */
   source: "model" | "trimmed" | "auto";
   warnings: string[];
+  /** Analyses resting on code meanings that nobody has confirmed; their results must be marked so. */
+  provisional: Provisional[];
   /** Requests made to the model. */
   calls: number;
 }
@@ -23,7 +26,18 @@ const REPAIRS = 2;
 export async function makePlan(input: PlannerInput, callModel: CallModel): Promise<PlanResult> {
   const context = toContext(input.profile);
   const named = [input.question, input.methods ?? "", ...(input.answers ?? []).map((a) => `${a.question} ${a.answer}`)].join("\n");
-  const finished = (plan: AnalysisPlan): AnalysisPlan => withHeadings(withCodeQuestions(settleReferences(plan, context, named), context), context);
+  const asked = answered(input.draft?.questions ?? [], input.answers ?? []);
+  const study = { text: `${input.question}\n${input.methods ?? ""}`, answers: input.answers, covariates: !input.methods?.trim() };
+  const tidy = (plan: AnalysisPlan): AnalysisPlan => {
+    const fresh = plan.questions.filter((q) => !asked.some((old) => old.id === q.id || old.question === q.question));
+    return { ...nameTestsByKind(plan, context), questions: tidyQuestions([...asked, ...fresh]) };
+  };
+  const finished = (plan: AnalysisPlan): AnalysisPlan => withHeadings(withQuestions(settleReferences(plan, context, named), context, study), context);
+  // Questions answered this time are confirmed, whatever id the page knows them by.
+  const confirmed = Object.fromEntries(asked.flatMap((q) => { const given = answerTo(q, input.answers ?? []); return given === undefined ? [] : [[q.id, given]]; }));
+  const result = (plan: AnalysisPlan, source: PlanResult["source"], warnings: string[]): PlanResult => ({
+    plan, source, calls, warnings: [...warnings, ...messages(reviewPlan(plan, context), "warning")], provisional: provisionalResults(plan, context, confirmed),
+  });
   const first = buildPlannerPrompt(input);
   let prompt = first;
   let calls = 0;
@@ -39,7 +53,8 @@ export async function makePlan(input: PlannerInput, callModel: CallModel): Promi
       failure = `The planning model could not be reached (${error instanceof Error ? error.message : String(error)}).`;
       break;
     }
-    const parsed = parsePlan(reply);
+    const read = parsePlan(reply);
+    const parsed = read.ok ? { ok: true as const, plan: tidy(read.plan) } : read;
     if (!parsed.ok) {
       failure = "The planning model did not return a readable plan.";
       prompt = buildRepairPrompt(first, reply, parsed.errors);
@@ -47,38 +62,32 @@ export async function makePlan(input: PlannerInput, callModel: CallModel): Promi
     }
     const issues = reviewPlan(parsed.plan, context);
     const errors = messages(issues, "error");
-    if (errors.length === 0) {
-      const plan = finished(parsed.plan);
-      return { plan, source: "model", warnings: messages(reviewPlan(plan, context), "warning"), calls };
-    }
+    if (errors.length === 0) return result(finished(parsed.plan), "model", []);
     failure = "The planning model's plan did not fit the data.";
     if (!best || errors.length <= messages(best.issues, "error").length) best = { plan: parsed.plan, issues };
     prompt = buildRepairPrompt(first, reply, [...errors, ...messages(issues, "warning")]);
   }
 
   const salvaged = best && withoutBroken(best.plan, best.issues, context);
-  if (salvaged) {
-    const plan = finished(salvaged.plan);
-    return {
-      plan,
-      source: "trimmed",
-      warnings: [
-        ...salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`),
-        ...messages(reviewPlan(plan, context), "warning"),
-      ],
-      calls,
-    };
-  }
-  const plan = autoPlan(context, input.question, input.design);
-  return {
-    plan,
-    source: "auto",
-    warnings: [
-      `${failure} A basic plan was made from the column names instead${input.methods?.trim() ? ", and it does not follow your Methods" : ""}. Check the group, the outcome and every analysis before you use it.`,
-      ...messages(reviewPlan(plan, context), "warning"),
-    ],
-    calls,
-  };
+  if (salvaged) return result(finished(salvaged.plan), "trimmed", salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`));
+  return result(autoPlan(context, input.question, input.design), "auto", [
+    `${failure} A basic plan was made from the column names instead${input.methods?.trim() ? ", and it does not follow your Methods" : ""}. Check the group, the outcome and every analysis before you use it.`,
+  ]);
+}
+
+function answerTo(question: PlanQuestion, answers: readonly GivenAnswer[]): string | undefined {
+  return answers.find((a) => a.question.trim() === question.question.trim())?.answer;
+}
+
+/** The draft's questions stay on the page after the answers are in, now standing on them, so that a mind can be changed. */
+function answered(questions: readonly PlanQuestion[], answers: readonly GivenAnswer[]): PlanQuestion[] {
+  return questions.map((question) => {
+    const answer = answerTo(question, answers)?.trim();
+    if (answer === undefined || (answer === "" && !question.multiple)) return question;
+    const none = question.multiple && /^none( of these)?\.?$/i.test(answer) && !question.options.includes(answer);
+    const chosen = none ? [] : question.multiple ? splitChoices(answer) : [answer];
+    return { ...question, options: [...question.options, ...chosen.filter((choice) => !question.options.includes(choice))], assumed: question.multiple ? joinChoices(chosen) : answer };
+  });
 }
 
 function messages(issues: PlanIssue[], severity: PlanIssue["severity"]): string[] {

@@ -6,7 +6,8 @@
 import type { AnalysisPlan, AnalysisSpec, Derivation } from "../types";
 import { isCategorical, isNumeric, toContext, type PlanColumn, type PlanContext, type PlanData } from "./context";
 import { headingFor, headingNames } from "./headings";
-import { settleReferences, withCodeQuestions } from "./references";
+import { withQuestions } from "./questions";
+import { settleReferences } from "./references";
 import { reviewPlan } from "./schema";
 
 type Design = AnalysisPlan["design"];
@@ -34,11 +35,11 @@ const STOP_WORDS = new Set(["the", "and", "for", "with", "that", "this", "from",
 export function autoPlan(data: PlanData, question: string, design?: string): AnalysisPlan {
   const profile = toContext(data);
   const guide = new Guesser(profile, question, design);
-  const plan = withCodeQuestions(settleReferences(guide.plan(), data, question), data);
+  const plan = settleReferences(guide.plan(), data, question);
   const broken = new Set(
     reviewPlan(plan, profile).flatMap((issue) => (issue.severity === "error" && issue.where?.analysis ? [issue.where.analysis] : [])),
   );
-  return { ...plan, analyses: plan.analyses.filter((spec) => !broken.has(spec.id)) };
+  return withQuestions({ ...plan, analyses: plan.analyses.filter((spec) => !broken.has(spec.id)) }, data, { text: question, covariates: true });
 }
 
 class Guesser {
@@ -117,6 +118,19 @@ class Guesser {
         test: "auto",
         rationale: "This is the direct answer to the study question.",
       });
+      // Who had the outcome is the other half of the story, for any yes/no outcome with enough patients on each side.
+      const others = rest.filter((c) => !inSeries.has(c.id)).map((c) => c.id);
+      if (outcome.kind === "binary" && others.length > 0 && (outcome.levels ?? []).every((level) => (level.count ?? 0) >= 10)) {
+        analyses.push({
+          id: "patients_by_outcome",
+          type: "compare_groups",
+          group: outcome.id,
+          variables: others,
+          summary: "auto",
+          test: "auto",
+          rationale: "Shows how patients with the outcome differed from those without it.",
+        });
+      }
     }
     if (diagnostic) analyses.push(...this.accuracy(diagnostic));
     for (const [i, measures] of series.slice(0, 6).entries()) {
@@ -188,8 +202,8 @@ class Guesser {
   private explainedOutcome(): PlanColumn | undefined {
     if (!EXPLAINS.test(this.question)) return undefined;
     const binary = this.usable.filter((c) => c.kind === "binary" && !has(c, CONFOUNDER_WORDS));
-    const asked = this.best(binary.filter((c) => !has(c, GROUP_WORDS)), (c) => 2 * this.mentioned(c) + (has(c, OUTCOME_WORDS) ? 0.8 : 0), 0.7);
-    return asked ?? binary.find(isPlainGroup);
+    // A column headed "Group" is what patients are compared by, never an outcome to be explained.
+    return this.best(binary.filter((c) => !has(c, GROUP_WORDS)), (c) => 2 * this.mentioned(c) + (has(c, OUTCOME_WORDS) ? 0.8 : 0), 0.7);
   }
 
   private group(exclude: Set<string | undefined>): PlanColumn | undefined {
@@ -262,6 +276,7 @@ class Guesser {
       specs.push({
         id: "roc", type: "roc",
         outcome: reference.id, markers, compare: markers.length > 1, cutoff: "youden",
+        ...(markers.length > 1 && Math.min(...(reference.levels ?? []).map((l) => l.count ?? 0)) >= 10 * markers.length ? { models: [{ label: "All markers together", predictors: markers }] } : {}),
         rationale: "A measurement has no single positive result, so every cut-off is examined with a ROC curve.",
       });
     }

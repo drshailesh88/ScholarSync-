@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AnalysisOutput } from "../../types";
-import { analysisOutputSchema, maskNumbers, outputsForPolish, polishParagraphs } from "../polish";
+import { analysisOutputSchema, cleaningForPolish, maskNumbers, outputsForPolish, polishParagraphs } from "../polish";
 
 const outputs: AnalysisOutput[] = [
   {
@@ -52,6 +52,15 @@ describe("polish", () => {
     expect(untraceable).toMatchObject({ text: "There were 77 deaths.", changed: false });
     const [unreadable] = await polishParagraphs([original], outputs, () => Promise.resolve("no"));
     expect(unreadable.text).toBe(original);
+  });
+  it("lets the counts of removed records through once the cleaning is known", async () => {
+    const text = "Records removed: 3.";
+    const rewrite = reply("In cleaning, {{1}} records were removed.");
+    const removed = [5, 9, 12].map((row) => ({ row, columnId: null, before: "x", after: null, rule: "user_row_removed", reason: "You removed it.", needsReview: false }));
+    const cleaning = cleaningForPolish({ changes: removed });
+    expect(JSON.stringify(cleaning)).not.toContain("x");
+    expect((await polishParagraphs([text], outputs, rewrite))[0].changed).toBe(false);
+    expect((await polishParagraphs([text], outputs, rewrite, cleaning))[0]).toEqual({ text: "In cleaning, 3 records were removed.", changed: true });
   });
   it("sends no patient lists, drawings or code", () => {
     const [slim] = outputsForPolish(outputs);

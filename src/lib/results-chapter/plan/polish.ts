@@ -5,7 +5,7 @@
  * order, no new digit appears, and the filled-in text passes checkProse.
  */
 import { z } from "zod";
-import type { AnalysisOutput } from "../types";
+import type { AnalysisOutput, CleaningChange, CleanResult } from "../types";
 import { checkProse, fillPlaceholders } from "../write/prose";
 import type { CallModel } from "./planLoop";
 import { analysisSchema } from "./schema";
@@ -120,6 +120,14 @@ export function outputsForPolish(outputs: readonly AnalysisOutput[]): AnalysisOu
   }));
 }
 
+/** What checkProse needs to trace "3 records were removed": which rule touched which row, never the values. */
+export const cleaningSchema = z.array(z.object({ rule: z.string().max(60), row: z.number().nullable(), needsReview: z.boolean() })).max(50_000);
+export type CleaningTrace = z.infer<typeof cleaningSchema>;
+
+export function cleaningForPolish(clean: Pick<CleanResult, "changes">): CleaningTrace {
+  return clean.changes.map(({ rule, row, needsReview }) => ({ rule, row, needsReview }));
+}
+
 const LONGEST_LIST = 40;
 
 function withoutLongLists(details: Record<string, unknown>): Record<string, unknown> {
@@ -141,18 +149,20 @@ export async function polishParagraphs(
   paragraphs: string[],
   outputs: readonly AnalysisOutput[],
   callModel: CallModel,
+  cleaning?: CleaningTrace,
 ): Promise<PolishedParagraph[]> {
   const masks = paragraphs.map(maskNumbers);
   const { system, user } = buildPolishPrompt(masks.map((mask) => mask.masked));
   const reply = await callModel(system, user);
   const rewritten = readReply(reply);
+  const clean = cleaning && { changes: cleaning.map((change): CleaningChange => ({ ...change, columnId: null, before: null, after: null, reason: "" })) };
   return paragraphs.map((original, i) => {
     const text = rewritten.get(i + 1)?.trim();
     if (!text) return { text: original, changed: false, reason: "No rewrite was returned." };
     const reason = whyRejected(masks[i], text);
     if (reason) return { text: original, changed: false, reason };
     const filled = text.replace(PLACEHOLDER, (token) => masks[i].numbers[Number(token.slice(2, -2)) - 1]);
-    const check = checkProse(fillPlaceholders(filled, outputs).text, outputs);
+    const check = checkProse(fillPlaceholders(filled, outputs).text, outputs, clean);
     if (!check.ok) return { text: original, changed: false, reason: check.problems[0]?.message ?? "It failed the number check." };
     return { text: filled, changed: filled !== original };
   });

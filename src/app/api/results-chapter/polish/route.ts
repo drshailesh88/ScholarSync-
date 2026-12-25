@@ -4,7 +4,7 @@ import { getCurrentUserId } from "@/lib/auth";
 import { logger } from "@/lib/logger";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { isResultsChapterModelConfigured, resultsChapterModel } from "@/lib/results-chapter/plan/model";
-import { analysisOutputSchema, polishParagraphs } from "@/lib/results-chapter/plan/polish";
+import { analysisOutputSchema, cleaningSchema, polishParagraphs } from "@/lib/results-chapter/plan/polish";
 
 export const maxDuration = 300;
 const MODEL_TIME_MS = 270_000;
@@ -13,6 +13,8 @@ const requestSchema = z.strictObject({
   paragraphs: z.array(z.string().min(1).max(5_000)).min(1).max(120),
   /** From outputsForPolish(): results without patient-by-patient lists. */
   outputs: z.array(analysisOutputSchema).min(1).max(60),
+  /** From cleaningForPolish(): lets the counts of removed records through the number check. */
+  cleaning: cleaningSchema.optional(),
 });
 
 export async function POST(req: Request) {
@@ -35,7 +37,7 @@ export async function POST(req: Request) {
     }
 
     const callModel = resultsChapterModel({ userId, feature: "results-chapter-polish", effort: "medium", signal: AbortSignal.timeout(MODEL_TIME_MS) });
-    const paragraphs = await polishParagraphs(parsed.data.paragraphs, parsed.data.outputs, callModel);
+    const paragraphs = await polishParagraphs(parsed.data.paragraphs, parsed.data.outputs, callModel, parsed.data.cleaning);
     const kept = paragraphs.filter((p) => p.reason !== undefined).length;
     log.info("Results chapter polished", { userId, paragraphs: paragraphs.length, kept });
     return NextResponse.json({ paragraphs });

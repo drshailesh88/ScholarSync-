@@ -8,9 +8,9 @@ import type { SavedFile } from "./adapters";
 export const CSV_NAME = "clean_data.csv";
 const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-export async function wordFile(chapter: ResultsChapter, options: { chapterNumber: number; includeMethods: boolean }, rasterizeSvg: SvgRasterizer): Promise<SavedFile> {
+export async function wordFile(chapter: ResultsChapter, { provisional, ...options }: { chapterNumber: number; includeMethods: boolean; provisional: boolean }, rasterizeSvg: SvgRasterizer): Promise<SavedFile> {
   const bytes = await chapterToDocx(chapter, { ...options, rasterizeSvg });
-  return { filename: "results-chapter.docx", data: new Blob([bytes as BlobPart], { type: WORD }), mimeType: WORD };
+  return { filename: provisional ? "results-chapter-provisional.docx" : "results-chapter.docx", data: new Blob([bytes as BlobPart], { type: WORD }), mimeType: WORD };
 }
 
 export function rFile(chapter: ResultsChapter, name = "results-chapter.R"): SavedFile {

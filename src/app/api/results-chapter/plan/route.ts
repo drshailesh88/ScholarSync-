@@ -6,6 +6,7 @@ import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { isResultsChapterModelConfigured, resultsChapterModel } from "@/lib/results-chapter/plan/model";
 import { makePlan } from "@/lib/results-chapter/plan/planLoop";
 import { plannerProfileSchema } from "@/lib/results-chapter/plan/profileText";
+import { analysisPlanSchema } from "@/lib/results-chapter/plan/schema";
 
 export const maxDuration = 300;
 /** Leaves time to answer with the basic plan before the platform cuts the request. */
@@ -17,6 +18,8 @@ const requestSchema = z.strictObject({
   design: z.string().max(500).optional(),
   methods: z.string().max(30_000).optional(),
   answers: z.array(z.strictObject({ question: z.string().max(1_000), answer: z.string().max(1_000) })).max(20).optional(),
+  /** The plan whose questions were answered: sent back to be revised. */
+  draft: analysisPlanSchema.optional(),
   profile: plannerProfileSchema,
 });
 
@@ -48,6 +51,9 @@ export async function POST(req: Request) {
       userId,
       source: result.source,
       calls: result.calls,
+      revised: parsed.data.draft !== undefined,
+      questions: result.plan.questions.length,
+      provisional: result.provisional.length,
       design: result.plan.design,
       analyses: result.plan.analyses.length,
       columns: parsed.data.profile.columns.length,

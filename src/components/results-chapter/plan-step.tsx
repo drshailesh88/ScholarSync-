@@ -5,10 +5,11 @@ import type { PlanContext } from "@/lib/results-chapter/plan/context";
 import { profileToText } from "@/lib/results-chapter/plan/profileText";
 import type { PlanIssue } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, AnalysisSpec, AnalysisType } from "@/lib/results-chapter/types";
+import { PROVISIONAL, type OpenCodes } from "./codes";
 import { ANALYSES, expressionInWords, filterInWords, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
 import { PlanEditor } from "./plan-editor";
 import type { Study } from "./study";
-import { Button, Dialog, IconButton, Notice, plural, Question, StepHeading } from "./ui";
+import { Button, Dialog, IconButton, Notice, plural, StepHeading } from "./ui";
 
 export interface PlanStepProps {
   study: Study;
@@ -21,8 +22,14 @@ export interface PlanStepProps {
   busy: string | null;
   problem: string | null;
   onPlan: (plan: AnalysisPlan, label: string) => void;
-  onAnswer: (questionId: string, answer: string) => void;
-  /** Asks the planner again with the answers given so far. */
+  /** Questions about the study, less those about codes. */
+  questions: AnalysisPlan["questions"];
+  /** Coded columns whose meaning nobody has confirmed. */
+  openCodes: OpenCodes[];
+  /** Names or answers changed after the plan was made. */
+  outOfStep: boolean;
+  /** Goes back to the codes and questions. */
+  onConfirm: () => void;
   onReplan: () => void;
   onNext: () => void;
 }
@@ -34,7 +41,6 @@ export function PlanStep(props: PlanStepProps) {
   const errorsOf = (id: string) => issues.filter((i) => i.where?.analysis === id);
   const broken = plan.analyses.filter((a) => errorsOf(a.id).some((i) => i.severity === "error"));
   const general = issues.filter((i) => !i.where?.analysis && !i.where?.derivation);
-  const changedAnswers = plan.questions.filter((q) => study.answers[q.id] !== undefined && study.answers[q.id] !== q.assumed);
 
   const add = (type: AnalysisType) => {
     const spec = newAnalysis(type, plan, columns);
@@ -56,19 +62,26 @@ export function PlanStep(props: PlanStepProps) {
       )}
       {general.length > 0 && <Notice tone="caution"><Lines items={[...new Set(general.map((i) => plainMessage(i.message, columns)))].filter((m) => !study.planWarnings.includes(m))} /></Notice>}
 
-      {plan.questions.length > 0 && (
+      {props.openCodes.length > 0 && (
+        <Notice tone="caution" title={PROVISIONAL} actions={<Button onClick={props.onConfirm}>Confirm the codes</Button>}>
+          <p>{props.openCodes.map((c) => c.label).join(", ")}: nobody has said what the numbers mean. You can run the tests now, but the results will be marked until these are confirmed.</p>
+        </Notice>
+      )}
+      {props.outOfStep && (
+        <Notice tone="caution" title="Your answers have changed since this plan was made" actions={<Button onClick={props.onReplan} busy={busy !== null}>Change the plan to match</Button>} />
+      )}
+      {props.questions.length > 0 && (
         <div className="rc-block">
-          <h3>Settle these with your guide</h3>
-          <p className="rc-small">The plan already assumes an answer to each, so you can carry on.</p>
-          {plan.questions.map((q) => (
-            <Question key={q.id} question={q.question} options={q.options} assumed={q.assumed} value={study.answers[q.id] ?? q.assumed} onChange={(answer) => props.onAnswer(q.id, answer)} />
-          ))}
-          {changedAnswers.length > 0 && study.planSource !== "auto" && props.canAskPlanner && (
-            <Button onClick={props.onReplan} busy={busy !== null}>
-              Change the plan to match
-            </Button>
-          )}
-          {changedAnswers.length > 0 && study.planSource !== "auto" && !props.canAskPlanner && <p className="rc-field-caution">Check the analyses below against this answer, and change any that no longer fit.</p>}
+          <h3>What the plan takes as true</h3>
+          <dl className="rc-answers">
+            {props.questions.map((q) => (
+              <div key={q.id}>
+                <dt>{q.question}</dt>
+                <dd>{(study.answers[q.id] ?? q.assumed) || "None of these"}</dd>
+              </div>
+            ))}
+          </dl>
+          <Button onClick={props.onConfirm}>Change an answer</Button>
         </div>
       )}
 

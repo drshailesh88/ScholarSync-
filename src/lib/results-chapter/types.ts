@@ -245,7 +245,15 @@ export interface AnalysisPlan {
   derivations: Derivation[];
   analyses: AnalysisSpec[];
   /** Things only the resident or guide can decide; asked before running. */
-  questions: { id: string; question: string; options: string[]; assumed: string }[];
+  questions: {
+    id: string;
+    question: string;
+    options: string[];
+    /** With `multiple`, the chosen options joined by "; ". */
+    assumed: string;
+    /** Several options may be chosen; no option may then contain ";". */
+    multiple?: boolean;
+  }[];
 }
 
 // ── Results ────────────────────────────────────────────────────────────────

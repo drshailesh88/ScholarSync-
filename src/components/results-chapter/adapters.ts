@@ -6,7 +6,7 @@
 import type { SvgRasterizer } from "@/components/export/docx-images";
 import type { PlannerInput } from "@/lib/results-chapter/plan/prompt";
 import type { PlanResult } from "@/lib/results-chapter/plan/planLoop";
-import type { PolishedParagraph } from "@/lib/results-chapter/plan/polish";
+import type { CleaningTrace, PolishedParagraph } from "@/lib/results-chapter/plan/polish";
 import type { DatasetProfile, Overrides } from "@/lib/results-chapter/ingest";
 import type { AnalysisOutput, AnalysisPlan, RawWorkbook, ResultsChapter } from "@/lib/results-chapter/types";
 
@@ -54,8 +54,8 @@ export interface SampleStudy {
 export interface ResultsChapterAdapters {
   /** Asks for a plan. Gets the column summary only. Null when no planner can be reached. */
   callPlanner: ((input: PlannerInput, signal: AbortSignal) => Promise<PlanResult>) | null;
-  /** Smooths the sentences. Gets sentences and results, never patient rows. */
-  polish?: ((paragraphs: string[], outputs: AnalysisOutput[], signal: AbortSignal) => Promise<PolishedParagraph[]>) | null;
+  /** Smooths the sentences. Gets sentences, results and which rule touched which row, never a patient's values. */
+  polish?: ((paragraphs: string[], outputs: AnalysisOutput[], cleaning: CleaningTrace, signal: AbortSignal) => Promise<PolishedParagraph[]>) | null;
   /** Draws a figure as a picture, for the Word file. */
   rasterize: SvgRasterizer;
   /** Hands a file to the person. Null hides every download. */

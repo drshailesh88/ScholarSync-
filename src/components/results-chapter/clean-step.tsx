@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { ArrowCounterClockwise, ArrowRight, ShieldCheck } from "@phosphor-icons/react";
 import type { Correction, IngestResult } from "@/lib/results-chapter/ingest";
+import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import type { CleaningChange, CleaningQuestion, Column, ColumnKind, Level } from "@/lib/results-chapter/types";
-import { canUndo, groupChanges, KIND_NAMES } from "./cleaning-words";
+import { canUndo, groupChanges, KIND_NAMES, repeatsIn } from "./cleaning-words";
 import type { Study } from "./study";
 import { Button, Fold, IconButton, Notice, plural, Question, Select, StepHeading } from "./ui";
 
@@ -26,7 +27,9 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
   const fixed = groupChanges(others.filter((c) => !c.needsReview));
   const answers = study.overrides.answers ?? {};
   // An answered question is no longer asked; keep it in sight so the answer can be changed.
-  const asked = [...study.asked.filter((q) => answers[q.id] !== undefined), ...questions.filter((q) => answers[q.id] === undefined)];
+  // What 0 and 1 mean is asked later, for the columns the plan uses.
+  const later = (q: CleaningQuestion) => q.id === QUESTION.zeroOne || q.id === QUESTION.oneTwo || q.id.startsWith(QUESTION.sex) || q.id.startsWith(QUESTION.opposite);
+  const asked = [...study.asked.filter((q) => answers[q.id] !== undefined), ...questions.filter((q) => answers[q.id] === undefined && !later(q))];
   const undo = (change: CleaningChange) =>
     change.rule === "user_row_removed" && change.row !== null
       ? onCorrect({ type: "keep_row", row: change.row }, `Put row ${change.row} back`)
@@ -41,7 +44,7 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
             : `${plural(others.length, "thing")} tidied. Every one is listed here and can be undone. Your file itself is never changed.`
         }
       >
-        {plural(dataset.rows.length, "patient")}, {plural(dataset.columns.length, "column")}
+        {plural(dataset.rows.length, repeatsIn(cleaned, study.overrides).samePatient ? "row" : "patient")}, {plural(dataset.columns.length, "column")}
       </StepHeading>
 
       {problem && <Notice tone="bad" title="The sheet could not be cleaned">{problem}</Notice>}
@@ -68,12 +71,14 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
       {asked.length > 0 && (
         <div className="rc-block">
           <h3>Is this right?</h3>
-          <p className="rc-small">An answer is already chosen for each. Change it only if it is wrong.</p>
+          <p className="rc-small">Where an answer is already chosen, change it only if it is wrong.</p>
           {asked.map((q) => (
             <Question key={q.id} question={q.question} options={q.options} assumed={q.assumed} value={answers[q.id] ?? q.assumed} onChange={(answer) => onAnswer(q, answer)} />
           ))}
         </div>
       )}
+
+      <Repeats cleaned={cleaned} overrides={study.overrides} onCorrect={onCorrect} />
 
       {check.length > 0 && (
         <div className="rc-block">
@@ -129,6 +134,50 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
   );
 }
 
+/** Rows of the same patient, or copies of a row. They stay in until the resident says otherwise. */
+function Repeats({ cleaned, overrides, onCorrect }: { cleaned: IngestResult; overrides: Study["overrides"]; onCorrect: CleanStepProps["onCorrect"] }) {
+  const { keepOne } = overrides;
+  if (keepOne) {
+    const n = cleaned.changes.filter((c) => c.rule === "copy_removed").length;
+    return (
+      <div className="rc-block">
+        <h3>{keepOne.by === "identical" ? "Copied rows are left out" : `Only the ${keepOne.keep} row of each patient is used`}</h3>
+        <p className="rc-small">{plural(n, "row")} left out. Each is listed below under “Your own corrections”, and can be put back there.</p>
+        <div className="rc-row">
+          <Button small onClick={() => onCorrect({ type: "keep_all" }, "Put the repeated rows back")}>
+            Use every row again
+          </Button>
+        </div>
+      </div>
+    );
+  }
+  const { samePatient, copies } = repeatsIn(cleaned, overrides);
+  if (!samePatient && !copies) return null;
+  return (
+    <div className="rc-block">
+      <h3>{samePatient ? "Some patients have more than one row" : "Some rows are copies of another row"}</h3>
+      <p className="rc-small">Every row is counted as a separate patient, which makes the sample look larger than it is. Leave the extra rows out unless they are different patients.</p>
+      <div className="rc-row">
+        {samePatient && (
+          <>
+            <Button small onClick={() => onCorrect({ type: "keep_one", by: "id", keep: "first" }, "Kept the first row of each patient")}>
+              Keep each patient’s first row
+            </Button>
+            <Button small onClick={() => onCorrect({ type: "keep_one", by: "id", keep: "last" }, "Kept the last row of each patient")}>
+              Keep each patient’s last row
+            </Button>
+          </>
+        )}
+        {copies && (
+          <Button small onClick={() => onCorrect({ type: "keep_one", by: "identical", keep: "first" }, "Left out the copied rows")}>
+            Leave out the copies
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const changeKey = (c: CleaningChange) => JSON.stringify([c.rule, c.columnId, c.row, c.before]);
 const cell = (v: CleaningChange["before"]) => (v === null || v === "" ? "blank" : String(v));
 
@@ -164,7 +213,7 @@ function ChangeList({ changes, columns, onUndo, onCorrect, editable }: {
                   </p>
                 )}
               </div>
-              {editable && (change.rule === "duplicate_row" || change.rule === "duplicate_id") && change.row !== null && (
+              {editable && ["duplicate_row", "duplicate_id", "similar_row"].includes(change.rule) && change.row !== null && (
                   <div className="rc-row">
                     <Button small onClick={() => change.row !== null && onCorrect({ type: "drop_row", row: change.row }, `Left out row ${change.row}`)}>
                       Leave out row {change.row}
