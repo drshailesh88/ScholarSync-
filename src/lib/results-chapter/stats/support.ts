@@ -103,9 +103,11 @@ export function trustedDecimals(values: readonly number[]): number {
   let most = 0;
   for (const v of sizes) {
     let k = 0;
-    // Noise in a stored value is about 1e-16 of its size, so finer than 1e-13 proves nothing.
-    while (Math.abs(v - Number(v.toFixed(k))) > 1e-15 * v) {
+    // Close enough: the noise of a stored value, or of a difference between much
+    // larger ones, provided it is minute next to both the last place and the value.
+    while (Math.abs(v - Number(v.toFixed(k))) > Math.max(1e-15 * v, Math.min(1e-8 * 10 ** -k, 1e-9 * v))) {
       k++;
+      // Finer than 1e-13 of the value proves nothing.
       if (k > 100 || 10 ** -k < 1e-13 * v) return Math.min(100, Math.max(0, 11 - Math.ceil(Math.log10(median(sizes)))));
     }
     most = Math.max(most, k);
@@ -118,6 +120,7 @@ export function trustedDecimals(values: readonly number[]): number {
  * 5.1 - 5.0 and 0.4 - 0.3 both become 0.1. Same as R's round(x, k).
  */
 export function settle(x: readonly number[], decimals = trustedDecimals(x)): number[] {
+  if (decimals >= 100) return [...x]; // toFixed stops there; such values are left alone
   return x.map((v) => Number(v.toFixed(decimals)) + 0); // + 0 turns -0 into 0
 }
 

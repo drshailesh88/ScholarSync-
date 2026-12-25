@@ -329,12 +329,18 @@ add("tied changes", "pairwisePaired", list(g(as.data.frame(M)), list(test = "wil
 
 # ── Fisher on tables of the size a patient sheet gives ─────────────────────
 set.seed(20260303)
-for (i in 1:36) {
-  dims <- list(c(2, 5), c(3, 3), c(3, 4), c(4, 4), c(2, 8), c(5, 4))[[1 + i %% 6]]; n <- c(60, 200, 400, 1000)[1 + i %% 4]
-  p <- outer(exp(runif(dims[1], 0, 4)), exp(runif(dims[2], 0, 3))); if (i %% 3 == 0) p <- p * exp(matrix(rnorm(prod(dims), 0, .5), dims[1]))
-  t <- matrix(rmultinom(1, n, p), dims[1]); t <- t[rowSums(t) > 0, colSums(t) > 0]
-  setTimeLimit(elapsed = 8, transient = TRUE); q <- tryCatch(fisher.test(t, workspace = 2e8)$p.value, error = function(e) NA); setTimeLimit()
-  if (all(dim(t) > 1) && !all(dim(t) == 2) && !is.na(q)) add(paste("sheet", i), "fisherExact", list(m(t)), list(p = q)) }
+# Sizes kept to what R's own network algorithm finishes in a second or so.
+sheets <- list(list(c(2, 5), c(100, 400, 1000)), list(c(3, 3), c(100, 300, 600)), list(c(3, 4), c(60, 150, 250)), list(c(2, 8), c(60, 120, 200)), list(c(4, 4), c(40, 60, 90)), list(c(5, 4), c(30, 45, 60)))
+# fisher.test can lose a table that ties with the observed one (3x3, n = 600: p off by 8e-5), so 3x3 is enumerated in full.
+fisher33 <- function(t) { r <- rowSums(t); k <- colSums(t); L <- lgamma(0:sum(t) + 1); l <- function(x) L[x + 1]; K <- sum(l(c(r, k))) - l(sum(t)); obs <- sum(l(t)); p <- 0
+  for (a in 0:min(r[1], k[1])) for (b in 0:min(r[1] - a, k[2])) { e <- r[1] - a - b; if (e > k[3]) next
+    q <- expand.grid(d = 0:min(r[2], k[1] - a), f = 0:min(r[2], k[2] - b)); d <- q$d; f <- q$f; i <- r[2] - d - f; ok <- i >= 0 & i <= k[3] - e; d <- d[ok]; f <- f[ok]; i <- i[ok]
+    s <- l(a) + l(b) + l(e) + l(d) + l(f) + l(i) + l(k[1] - a - d) + l(k[2] - b - f) + l(k[3] - e - i); p <- p + sum(exp(K - s[s >= obs - 1e-7])) }
+  p }
+for (k in seq_along(sheets)) for (n in sheets[[k]][[2]]) for (rep in 1:2) { dims <- sheets[[k]][[1]]
+  p <- outer(exp(runif(dims[1], 0, 4)), exp(runif(dims[2], 0, 3))); if (rep == 2) p <- p * exp(matrix(rnorm(prod(dims), 0, .5), dims[1]))
+  t <- matrix(rmultinom(1, n, p), dims[1]); t <- t[rowSums(t) > 0, colSums(t) > 0, drop = FALSE]
+  if (all(dim(t) > 1) && !all(dim(t) == 2)) add(paste("sheet", paste(dims, collapse = "x"), n, rep), "fisherExact", list(m(t)), list(p = if (all(dim(t) == 3)) fisher33(t) else fisher.test(t, workspace = 2e8)$p.value)) }
 
 dir.create(dirname(out), FALSE, TRUE)
 write_json(cases, out, auto_unbox = TRUE, digits = NA)
