@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { POST } from "../route";
 
 const ENV = "MANAN_MCP_API_KEY";
@@ -57,7 +57,7 @@ describe("/api/mcp authorization gate", () => {
   });
 });
 
-describe("/api/mcp open mode (no key configured)", () => {
+describe("/api/mcp with no key configured", () => {
   let original: string | undefined;
 
   beforeAll(() => {
@@ -70,8 +70,18 @@ describe("/api/mcp open mode (no key configured)", () => {
     else process.env[ENV] = original;
   });
 
-  it("does not require auth when MANAN_MCP_API_KEY is unset", async () => {
+  it("is open outside production", async () => {
     const res = await POST(mcpRequest());
-    expect(res.status).not.toBe(401);
+    expect(res.status).toBe(200);
+  });
+
+  it("refuses everyone in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      expect((await POST(mcpRequest())).status).toBe(503);
+      expect((await POST(mcpRequest({ Authorization: "Bearer anything" }))).status).toBe(503);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUserId } from "@/lib/auth";
+import { ensureUser } from "@/lib/actions/user";
+import { saveOrder } from "@/lib/billing/orders";
+import { CURRENCY, priceOf, type Product } from "@/lib/billing/plans";
 import { createRazorpayOrder, isConfigured } from "@/lib/billing/razorpay";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
@@ -19,19 +22,24 @@ export async function POST(req: NextRequest) {
 
     const { plan } = await req.json(); // validate request payload
 
-    if (!plan || !["basic", "pro"].includes(plan)) {
+    // The price is ours; only the choice of product comes from the browser.
+    const amount = priceOf(plan);
+    if (amount === null) {
       return NextResponse.json(
         { error: "Invalid plan. Must be 'basic' or 'pro'" },
         { status: 400 }
       );
     }
+    const product = plan as Product;
 
-    const order = await createRazorpayOrder(plan as "basic" | "pro", userId);
+    await ensureUser();
+    const { id } = await createRazorpayOrder(product, amount, userId);
+    await saveOrder({ razorpayOrderId: id, userId, product, amount, currency: CURRENCY });
 
     return NextResponse.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
+      orderId: id,
+      amount,
+      currency: CURRENCY,
       keyId: process.env.RAZORPAY_KEY_ID,
     });
   } catch (error) {

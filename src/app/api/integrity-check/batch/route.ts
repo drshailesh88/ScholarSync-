@@ -3,6 +3,7 @@ import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { isAIConfigured } from "@/lib/ai/models";
 import { logger } from "@/lib/logger";
 import { db } from "@/lib/db";
+import { getEntitlement } from "@/lib/billing/orders";
 import { integrityBatches, integrityChecks } from "@/lib/db/schema/editor";
 import { eq } from "drizzle-orm";
 import { runIntegrityCheck } from "@/lib/integrity";
@@ -78,7 +79,7 @@ export async function POST(req: Request) {
     }
 
     // Validate file count
-    const maxFiles = MAX_FILES_PRO; // TODO: check user plan
+    const maxFiles = MAX_FILES_PRO; // same for every plan
     if (files.length > maxFiles) {
       return new Response(
         JSON.stringify({
@@ -161,6 +162,7 @@ async function processFilesInBackground(
   userId: string,
   log: ReturnType<typeof logger.withRequestId>
 ) {
+  const { plan } = await getEntitlement(userId);
   let completedCount = 0;
 
   for (const file of files) {
@@ -231,7 +233,7 @@ async function processFilesInBackground(
       try {
         const result = await Promise.race([
           runIntegrityCheck(
-            { text, plan: "pro", userId, mode: "full" },
+            { text, plan, userId, mode: "full" },
           ),
           new Promise<never>((_, reject) =>
             setTimeout(

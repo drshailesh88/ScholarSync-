@@ -13,6 +13,7 @@ import {
 import { eq, and, desc, isNull, count, sql } from "drizzle-orm";
 import { getCurrentUserId } from "@/lib/auth";
 import { ensureUser } from "@/lib/actions/user";
+import { getEntitlement } from "@/lib/billing/orders";
 
 // ---------------------------------------------------------------------------
 // Types from Phase 1 (comprehensive dashboard data)
@@ -90,6 +91,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     recentSearchesResult,
     recentActivityResult,
     userResult,
+    { plan },
   ] = await Promise.all([
     // Recent projects (top 4, non-deleted, ordered by last updated)
     db
@@ -165,6 +167,8 @@ export async function getDashboardData(): Promise<DashboardData> {
 
     // User data for usage stats
     db.select().from(users).where(eq(users.id, userId)),
+
+    getEntitlement(userId),
   ]);
 
   const user = userResult[0];
@@ -220,7 +224,7 @@ export async function getDashboardData(): Promise<DashboardData> {
       tokensLimit: user?.tokens_limit ?? 10000,
       plagiarismChecksUsed: user?.plagiarism_checks_used ?? 0,
       exportsUsed: user?.exports_used_this_month ?? 0,
-      plan: user?.plan ?? "free",
+      plan,
       totalProjects: projectCount,
       totalSearches: searchCount,
     },

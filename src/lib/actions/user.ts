@@ -4,11 +4,14 @@ import { db } from "@/lib/db";
 import { users } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { getCurrentUserId, DEV_USER_ID } from "@/lib/auth";
+import { getEntitlement } from "@/lib/billing/orders";
 
 export async function getUser() {
   const userId = await getCurrentUserId();
   const [user] = await db.select().from(users).where(eq(users.id, userId));
-  return user || null;
+  if (!user) return null;
+  const { plan, endsAt } = await getEntitlement(userId);
+  return { ...user, plan, plan_ends_at: endsAt };
 }
 
 export async function ensureUser() {
@@ -30,8 +33,8 @@ export async function ensureUser() {
           ? "rahul.sharma@aiims.edu"
           : `${userId}@scholarsync.dev`,
       full_name: userId === DEV_USER_ID ? "Dr. Rahul Sharma" : "ScholarSync User",
-      plan: "basic",
-      tokens_limit: 50000,
+      plan: userId === DEV_USER_ID ? "basic" : "free",
+      tokens_limit: userId === DEV_USER_ID ? 50000 : 10000,
       tokens_used_this_month: 0,
       onboarding_completed: true,
     })
@@ -82,9 +85,10 @@ export async function getUserUsageStats() {
       searches_used: users.searches_used_this_month,
       plagiarism_checks: users.plagiarism_checks_used,
       exports_used: users.exports_used_this_month,
-      plan: users.plan,
     })
     .from(users)
     .where(eq(users.id, userId));
-  return user || null;
+  if (!user) return null;
+  const { plan } = await getEntitlement(userId);
+  return { ...user, plan };
 }

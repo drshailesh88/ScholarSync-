@@ -239,13 +239,13 @@ export function AISynthesisPanel({
                 <div className="flex items-center justify-center gap-2 pt-2">
                   <Lock size={14} className="text-ink-muted" />
                   <span className="text-xs text-ink-muted">
-                    Full AI analysis available on Pro
+                    Full AI analysis comes with Basic and Pro
                   </span>
                   <a
-                    href="/settings"
+                    href="/settings?tab=billing"
                     className="text-xs font-medium text-brand hover:text-brand-hover transition-colors ml-1"
                   >
-                    Upgrade to Pro
+                    See plans
                   </a>
                 </div>
               </div>

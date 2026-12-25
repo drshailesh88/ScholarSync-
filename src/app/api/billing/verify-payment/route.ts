@@ -1,63 +1,64 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUserId } from "@/lib/auth";
-import { verifyPaymentSignature, PLAN_PRICES } from "@/lib/billing/razorpay";
-import { createSubscription } from "@/lib/actions/billing";
+import { findOrder, getEntitlement, recordPayment } from "@/lib/billing/orders";
+import { fetchPayment, isConfigured, verifyPaymentSignature } from "@/lib/billing/razorpay";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
-const VALID_PLANS = Object.keys(PLAN_PRICES).filter((p) => p !== "free") as string[];
+const refuse = (error: string, status = 400) => NextResponse.json({ error }, { status });
 
+/**
+ * Called by the browser after checkout. It only says which payment to look at:
+ * the plan and price come from our stored order, the outcome from Razorpay.
+ */
 export async function POST(req: NextRequest) {
   try {
+    if (!isConfigured()) return refuse("Payment gateway not configured", 503);
+
     const userId = await getCurrentUserId();
 
     const rateLimitResponse = await checkRateLimit(userId, "billing", RATE_LIMITS.analysis);
     if (rateLimitResponse) return rateLimitResponse;
 
-    const { orderId, paymentId, signature, plan } = await req.json(); // validate request payload
+    const { orderId, paymentId, signature } = await req.json();
 
-    if (!orderId || !paymentId || !signature || !plan) {
-      return NextResponse.json(
-        { error: "Missing required fields: orderId, paymentId, signature, plan" },
-        { status: 400 }
-      );
+    if (!orderId || !paymentId || !signature) {
+      return refuse("Missing required fields: orderId, paymentId, signature");
+    }
+    if (!verifyPaymentSignature(orderId, paymentId, signature)) {
+      return refuse("Invalid payment signature");
     }
 
-    if (!VALID_PLANS.includes(plan)) {
-      return NextResponse.json(
-        { error: "Invalid plan" },
-        { status: 400 }
-      );
+    const order = await findOrder(orderId, userId);
+    if (!order) return refuse("Order not found", 404);
+
+    const payment = await fetchPayment(paymentId);
+    if (!payment) {
+      // The webhook will still grant the plan.
+      return refuse("Could not confirm the payment yet. Your plan will update shortly.", 502);
+    }
+    if (payment.order_id === orderId && payment.status === "authorized") {
+      return NextResponse.json({ success: false, pending: true }, { status: 202 });
+    }
+    if (
+      payment.order_id !== orderId ||
+      payment.status !== "captured" ||
+      !(await recordPayment(payment))
+    ) {
+      return refuse("Payment does not match the order");
     }
 
-    const isValid = await verifyPaymentSignature(orderId, paymentId, signature);
-
-    if (!isValid) {
-      return NextResponse.json(
-        { error: "Invalid payment signature" },
-        { status: 400 }
-      );
-    }
-
-    // Create/update subscription in database
-    const subscription = await createSubscription({
-      plan,
-      razorpaySubscriptionId: paymentId,
-      razorpayCustomerId: orderId,
-    });
-
+    const { plan, endsAt } = await getEntitlement(userId);
     return NextResponse.json({
       success: true,
+      product: order.product,
       subscription: {
-        plan: subscription.plan,
-        status: subscription.status,
-        currentPeriodEnd: subscription.currentPeriodEnd,
+        plan,
+        status: plan === "free" ? "expired" : "active",
+        currentPeriodEnd: endsAt,
       },
     });
   } catch (error) {
     console.error("Verify payment error:", error);
-    return NextResponse.json(
-      { error: "Payment verification failed" },
-      { status: 500 }
-    );
+    return refuse("Payment verification failed", 500);
   }
 }

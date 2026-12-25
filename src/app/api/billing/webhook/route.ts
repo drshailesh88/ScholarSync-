@@ -1,74 +1,46 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/db";
-import { subscriptions } from "@/lib/db/schema";
-import { users } from "@/lib/db/schema";
-import { eq } from "drizzle-orm";
+import { recordFailure, recordPayment, recordRefund } from "@/lib/billing/orders";
+import { isValidSignature, type RazorpayPayment } from "@/lib/billing/razorpay";
 
+/**
+ * Razorpay tells us here what happened to a payment, even if the customer
+ * closed the tab. Events may repeat or arrive out of order; the ledger copes.
+ * A 500 makes Razorpay try again later.
+ */
 export async function POST(req: NextRequest) {
   try {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    if (!webhookSecret) {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) {
       return NextResponse.json({ error: "Webhook not configured" }, { status: 503 });
     }
 
-    // Verify webhook signature
     const signature = req.headers.get("x-razorpay-signature");
     if (!signature) {
       return NextResponse.json({ error: "Missing signature" }, { status: 401 });
     }
 
     const body = await req.text();
-    const crypto = await import("crypto");
-    const expectedSignature = crypto
-      .createHmac("sha256", webhookSecret)
-      .update(body)
-      .digest("hex");
-
-    // Use timing-safe comparison to prevent timing attacks
-    let isValid = false;
-    try {
-      isValid = crypto.timingSafeEqual(
-        Buffer.from(expectedSignature, "hex"),
-        Buffer.from(signature, "hex")
-      );
-    } catch {
-      isValid = false;
-    }
-
-    if (!isValid) {
+    if (!isValidSignature(secret, body, signature)) {
       return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
     }
 
     const event = JSON.parse(body);
-    const eventType = event.event;
+    const payment: RazorpayPayment | undefined = event.payload?.payment?.entity;
 
-    switch (eventType) {
-      case "payment.captured": {
-        // Payment was successful — subscription already created via verify-payment
-        break;
+    // Payments made outside an order are not ours to handle.
+    if (payment?.order_id) {
+      switch (event.event) {
+        case "payment.captured":
+        case "order.paid":
+          await recordPayment(payment);
+          break;
+        case "payment.failed":
+          await recordFailure(payment);
+          break;
+        case "refund.processed":
+          await recordRefund(payment);
+          break;
       }
-      case "subscription.cancelled":
-      case "subscription.halted": {
-        const rzpSubId = event.payload?.subscription?.entity?.id;
-        if (rzpSubId) {
-          const [sub] = await db
-            .update(subscriptions)
-            .set({ status: "cancelled", updatedAt: new Date() })
-            .where(eq(subscriptions.razorpaySubscriptionId, rzpSubId))
-            .returning();
-
-          if (sub) {
-            await db
-              .update(users)
-              .set({ plan: "free", updated_at: new Date() })
-              .where(eq(users.id, sub.userId));
-          }
-        }
-        break;
-      }
-      default:
-        // Ignore unhandled events
-        break;
     }
 
     return NextResponse.json({ received: true });

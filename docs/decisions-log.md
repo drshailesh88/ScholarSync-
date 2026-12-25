@@ -137,3 +137,17 @@
 **Next sequence (~$2–9/mo total):** harness caching ($0, neutralizes the throttle where it bites) → free ranking work → multi-query/HyDE on DeepSeek (~$5/mo) → re-measure 87q.
 **Full details:** `docs/literature-search/RESILIENCE-PATHWAY.md`
 **Status:** Captured. Dense lane + freshness merged at `1dd9d6f6` (PRs #82, #83), CI green, freshness proven on a real delta. PHASE 0 deferred.
+
+## 2026-12-25 - Plans follow from a payment ledger
+
+**Decision:** Every checkout order is stored in `payment_orders` when it is created, and a user's plan is worked out from the paid, unrefunded orders each time it is read. `users.plan` is only a copy; read plans through `getEntitlement`.
+**Context:** Payments, prices and end dates were not recorded in one place.
+**Rules:** One payment buys 30 days and nothing renews by itself. The better plan runs first and the other waits, so a renewal extends, an upgrade starts at once, and no paid day is lost. A full refund removes that payment; a partial refund does not.
+**Not decided:** Usage limits per plan. The numbers disagree between `database/schema.sql`, the settings page and the code, and nothing counts usage yet.
+
+## 2026-12-25 - `db:migrate` on an empty database stays broken
+
+**Decision:** Leave the old migrations alone. Set up a new database with `CREATE EXTENSION vector;` and then `npx drizzle-kit push`, which creates every table.
+**Context:** `npm run db:migrate` fails on an empty database: `0000` needs the `vector` extension, `0003` repeats tables and columns from `0001`/`0002`, and the later files before `0021` are not in the journal and use enums and tables that no migration creates.
+**Why not fix it:** The repair means rewriting migrations that a live database may already have applied. Doing that safely needs a look at the live database's migration table first.
+**For a live database:** `0021_add_payment_orders.sql` depends only on `users`. Take a backup and apply it on its own with `psql`.

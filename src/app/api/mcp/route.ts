@@ -104,13 +104,16 @@ function unauthorized(): Response {
 }
 
 async function authedHandler(req: Request): Promise<Response> {
-  // Auth is opt-in. With MANAN_MCP_API_KEY unset (internal-tool mode) the
-  // endpoint is open so agents connect without friction. Set the env var to
-  // require `Authorization: Bearer <token>` — e.g. before exposing it publicly.
-  if (isMcpAuthConfigured() && !isValidMcpToken(bearerFromRequest(req))) {
-    return unauthorized();
+  // Searches spend paid API credit, so a deployment without a key serves nobody.
+  // Only local development may run without one.
+  if (!isMcpAuthConfigured()) {
+    if (process.env.NODE_ENV !== "production") return handler(req);
+    return Response.json(
+      { error: "not_configured", error_description: "MANAN_MCP_API_KEY is not set on the server" },
+      { status: 503 }
+    );
   }
-  return handler(req);
+  return isValidMcpToken(bearerFromRequest(req)) ? handler(req) : unauthorized();
 }
 
 export { authedHandler as GET, authedHandler as POST };

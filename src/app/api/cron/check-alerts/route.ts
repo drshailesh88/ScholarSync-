@@ -12,6 +12,7 @@
  */
 
 import { NextResponse } from "next/server";
+import { hasBearerSecret } from "@/lib/bearer-secret";
 import { checkDueAlerts } from "@/lib/systematic-review/living-review";
 
 function validateCronRequest(req: Request) {
@@ -32,10 +33,7 @@ export async function GET(req: Request) {
     return validationError;
   }
 
-  const authHeader = req.headers.get("authorization");
-  const cronSecret = process.env.CRON_SECRET;
-
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!hasBearerSecret(req, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

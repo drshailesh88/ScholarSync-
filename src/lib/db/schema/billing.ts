@@ -67,6 +67,34 @@ export const subscriptions = pgTable("subscriptions", {
 });
 
 // ---------------------------------------------------------------------------
+// payment_orders: what was sold, to whom, at what price, and what became of it.
+// This ledger decides a user's paid plan (see src/lib/billing/orders.ts).
+// `subscriptions` above is only read for rows written before it existed.
+// ---------------------------------------------------------------------------
+export const paymentOrders = pgTable(
+  "payment_orders",
+  {
+    id: serial("id").primaryKey(),
+    razorpayOrderId: text("razorpay_order_id").notNull().unique(),
+    razorpayPaymentId: text("razorpay_payment_id").unique(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    product: text("product").$type<"basic" | "pro" | "thesis">().notNull(),
+    amount: integer("amount").notNull(), // smallest currency unit (paise)
+    currency: text("currency").notNull(),
+    status: text("status")
+      .$type<"created" | "failed" | "paid" | "refunded">()
+      .notNull()
+      .default("created"),
+    paidAt: timestamp("paid_at"),
+    refundedAt: timestamp("refunded_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("idx_payment_orders_user").on(table.userId)]
+);
+
+// ---------------------------------------------------------------------------
 // 39. feedback
 // ---------------------------------------------------------------------------
 export const feedback = pgTable("feedback", {

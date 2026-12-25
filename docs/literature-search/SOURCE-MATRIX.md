@@ -45,7 +45,7 @@ with only the REQUIRED sources up.** Everything else is additive and fails open.
 | `TAVILY_API_KEY` | No | Web/guideline fallback + id repair | No web lane |
 | `SEMANTIC_SCHOLAR_API_KEY` | No | Optional S2 source | S2 unused |
 | `ELICIT_API_KEY` | No (eval only) | Benchmark capture | Eval uses saved fixtures |
-| `MANAN_MCP_API_KEY` | No | MCP bearer auth (opt-in) | MCP open (internal-tool mode) |
+| `MANAN_MCP_API_KEY` | In production | MCP bearer auth | MCP refuses all requests in production; open in local development |
 | `MEDCPT_QUERY_ENCODER_URL` | No | Modal endpoint that encodes the query for the dense lane | Dense lane dormant (`missing_config`) |
 | `TURBOPUFFER_API_KEY` | No | Auth for the MedCPT dense vector store | Dense lane dormant (`missing_config`) |
 | `TURBOPUFFER_REGION` | No | Turbopuffer region subdomain | `aws-us-east-1` |

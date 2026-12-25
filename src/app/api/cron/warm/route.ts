@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { hasBearerSecret } from "@/lib/bearer-secret";
 
 // Keep the owned MedCPT dense endpoint warm so the first user search after idle
 // gets a dense contribution (and low latency) instead of a cold miss. Deliberately
@@ -9,13 +10,9 @@ export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const secret = process.env.CRON_SECRET;
   // Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`.
-  if (secret) {
-    const auth = request.headers.get("authorization");
-    if (auth !== `Bearer ${secret}`) {
-      return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-    }
+  if (!hasBearerSecret(request, process.env.CRON_SECRET)) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
   const searchUrl = process.env.MEDCPT_SEARCH_URL;

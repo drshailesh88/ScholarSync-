@@ -4,6 +4,7 @@
 // Schedule: every 15 minutes
 
 import { NextResponse } from "next/server";
+import { hasBearerSecret } from "@/lib/bearer-secret";
 import { fetchDueFeeds } from "@/lib/feeds/feed-fetcher";
 
 function validateCronRequest(req: Request) {
@@ -24,10 +25,7 @@ export async function GET(req: Request) {
     return validationError;
   }
 
-  const authHeader = req.headers.get("authorization");
-  const cronSecret = process.env.CRON_SECRET;
-
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!hasBearerSecret(req, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
