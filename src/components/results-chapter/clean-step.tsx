@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { ArrowCounterClockwise, ArrowRight, ShieldCheck } from "@phosphor-icons/react";
-import type { Correction, IngestResult } from "@/lib/results-chapter/ingest";
+import { isImpossible, type Correction, type IngestResult } from "@/lib/results-chapter/ingest";
 import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import type { CleaningChange, CleaningQuestion, Column, ColumnKind, Level } from "@/lib/results-chapter/types";
 import { canUndo, groupChanges, KIND_NAMES, repeatsIn } from "./cleaning-words";
+import { impossibleValues } from "./impossible";
+import { ImpossibleValues } from "./impossible-values";
 import type { Study } from "./study";
 import { Button, Fold, IconButton, Notice, plural, Question, Select, StepHeading } from "./ui";
 
@@ -22,7 +24,8 @@ const LONG_LIST = 8;
 export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, onNext }: CleanStepProps) {
   const { dataset, changes, removedIdentifiers, questions } = cleaned;
   const identifiers = changes.filter((c) => c.rule === "identifier_removed");
-  const others = changes.filter((c) => c.rule !== "identifier_removed");
+  const others = changes.filter((c) => c.rule !== "identifier_removed" && !isImpossible(c));
+  const impossible = impossibleValues(cleaned);
   const check = others.filter((c) => c.needsReview);
   const fixed = groupChanges(others.filter((c) => !c.needsReview));
   const answers = study.overrides.answers ?? {};
@@ -40,7 +43,7 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
       <StepHeading
         note={
           others.length === 0
-            ? "Nothing needed fixing. Your file itself is never changed."
+            ? impossible.length > 0 ? "Your file itself is never changed." : "Nothing needed fixing. Your file itself is never changed."
             : `${plural(others.length, "thing")} tidied. Every one is listed here and can be undone. Your file itself is never changed.`
         }
       >
@@ -78,6 +81,8 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
         </div>
       )}
 
+      <ImpossibleValues values={impossible} onCorrect={onCorrect} />
+
       <Repeats cleaned={cleaned} overrides={study.overrides} onCorrect={onCorrect} />
 
       {check.length > 0 && (
@@ -108,9 +113,9 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
                 <Button
                   tone="quiet"
                   small
-                  onClick={() => onCorrect({ type: "redo", change: { row: change.row, columnId: change.columnId, rule: change.rule, before: change.before } }, "Made a fix again", change)}
+                  onClick={() => onCorrect({ type: "redo", change: { row: change.row, columnId: change.columnId, rule: change.rule, before: change.before } }, isImpossible(change) ? "Took back a decision" : "Made a fix again", change)}
                 >
-                  Fix it again
+                  {isImpossible(change) ? "Decide again" : "Fix it again"}
                 </Button>
               </li>
             ))}

@@ -126,7 +126,7 @@ export const ANALYSES: Record<AnalysisType, KindOfAnalysis> = {
   },
   correlation: {
     name: "Relationship between measurements",
-    hint: "Do two numbers rise and fall together?",
+    hint: "Whether two numbers rise and fall together",
     roles: [
       { key: "variables", label: "Measurements", many: true, accepts: isNumber },
       { key: "with", label: "Against", many: true, optional: true, accepts: isNumber },
@@ -294,6 +294,8 @@ export function sentence(spec: AnalysisSpec, columns: PlanColumns): string {
 export function plainMessage(message: string, columns: PlanColumns): string {
   const text = message
     .replace(/^(Analysis|Derivation) "[^"]*"(?: \([^)]*\))?:\s*/, "")
+    .replace(/^needs at least 1 \S+, got 0\.$/, "choose at least one column.")
+    .replace(/^needs at least (\d+) \S+, got \d+\.$/, "choose at least $1 columns.")
     .replace(/"([^"]+)"/g, (whole, id: string) => (columns.some((c) => c.id === id) ? `"${labelOf(columns, id)}"` : whole));
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -398,24 +400,6 @@ export function newAnalysis(type: AnalysisType, plan: AnalysisPlan, columns: Pla
   return spec as unknown as AnalysisSpec;
 }
 
-/**
- * Trades places between two columns wherever one plays a part, so that choosing
- * a different group or outcome leaves the old one among the variables.
- */
-export function exchangeColumns(plan: AnalysisPlan, from: string, to: string): AnalysisPlan {
-  const trade = (id: string) => (id === from ? to : id === to ? from : id);
-  const analyses = plan.analyses.map((spec) => {
-    let next = spec;
-    for (const role of ANALYSES[spec.type].roles) {
-      const now = roleValue(spec, role.key);
-      const traded = [...new Set(now.map(trade))];
-      if (traded.join("\n") !== now.join("\n")) next = withField(next, role.key, role.many ? traded : traded[0]);
-    }
-    return next;
-  });
-  return { ...plan, ...(plan.primaryOutcome ? { primaryOutcome: trade(plan.primaryOutcome) } : {}), analyses };
-}
-
 export function replaceAnalysis(plan: AnalysisPlan, spec: AnalysisSpec): AnalysisPlan {
   return { ...plan, analyses: plan.analyses.map((a) => (a.id === spec.id ? spec : a)) };
 }
@@ -440,3 +424,6 @@ export const DESIGNS: { value: AnalysisPlan["design"]; label: string }[] = [
   { value: "agreement", label: "Agreement" },
   { value: "other", label: "Other" },
 ];
+
+/** An analysis just added has no columns yet, so there is nothing to put in a sentence. */
+export const isUnfilled = (spec: AnalysisSpec): boolean => ANALYSES[spec.type].roles.some((role) => !role.optional && roleValue(spec, role.key).filter(Boolean).length === 0);

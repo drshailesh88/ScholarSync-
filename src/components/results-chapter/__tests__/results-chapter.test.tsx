@@ -169,6 +169,116 @@ describe("ResultsChapter", { timeout: 60_000 }, () => {
     expect(paper().toLowerCase()).toContain("between mesh and suture");
   });
 
+  const type = (label: string | RegExp, value: string) => {
+    const box = [...container.querySelectorAll<HTMLInputElement>("input")].find((i) => (typeof label === "string" ? i.ariaLabel === label || i.getAttribute("aria-label") === label : label.test(i.getAttribute("aria-label") ?? "")))!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box, value);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const choose = (question: string, option: string) => {
+    const set = [...container.querySelectorAll("fieldset")].find((f) => f.querySelector("legend")?.textContent === question)!;
+    act(() => [...set.querySelectorAll("label")].find((l) => l.textContent === option)!.querySelector("input")!.click());
+  };
+  const GROUPS = "Which column holds the groups you want to compare?";
+  const OUTCOME = "Which column is the main outcome?";
+
+  it("asks for the groups and the outcome when it cannot tell, and builds the plan on the answers", async () => {
+    const vague = ["Age (yrs),Batch,Ward,Q7,Q8", ...Array.from({ length: 60 }, (_, i) => `${20 + ((i * 7) % 40)},${i % 2 ? "P" : "Q"},${i % 3 ? "North" : "South"},${(9 + ((i * 13) % 50) / 10).toFixed(1)},${(3 + ((i * 17) % 50) / 10).toFixed(1)}`)].join("\n");
+    show({}, false);
+    await upload(sheetFile(vague, "chart.csv"));
+    ask("Does the new counselling reduce worry?");
+    await press("Clean the sheet");
+    await press("Choose the tests");
+    await step("confirm");
+    expect(container.querySelector(".rc-main h3")?.textContent).toBe("Two things only you can say");
+    expect(container.querySelectorAll("fieldset input:checked")).toHaveLength(0);
+    expect(container.textContent).toContain("the chapter can only describe the patients");
+
+    choose(GROUPS, "Batch");
+    choose(OUTCOME, "Q7");
+    expect(container.textContent).not.toContain("the chapter can only describe the patients");
+    await press("Use these");
+    await step("plan");
+    expect(container.textContent).toContain("Comparison of Q7 by Batch");
+    await press("Change an answer");
+    await step("confirm");
+    choose(GROUPS, "Ward");
+    await press("Use these");
+    await step("plan");
+    await press(/^Run the tests/);
+    await step("chapter");
+    expect(container.querySelector(".rc-paper")!.textContent).toMatch(/between north and south/i);
+  });
+
+  it("does not call a chapter final while an impossible value waits for a decision", async () => {
+    const ages = ["S No,Age (yrs),Arm,Hb (g/dl)", ...Array.from({ length: 60 }, (_, i) => `${i + 1},${i === 19 ? 570 : 20 + ((i * 7) % 40)},${i % 2 ? "Iron" : "Placebo"},${(9 + ((i * 13) % 50) / 10).toFixed(1)}`)].join("\n");
+    const saved: SavedFile[] = [];
+    show({ save: async (file) => void saved.push(file) }, false);
+    await upload(sheetFile(ages, "chart.csv"));
+    ask("Does iron raise haemoglobin more than placebo?");
+    await press("Clean the sheet");
+    await step("clean");
+    expect(container.textContent).toContain("One value cannot be right");
+    expect(container.textContent).toMatch(/Age 570\s*S No 20, row 21/);
+    await press("Choose the tests");
+    await step("confirm");
+    await press("Use these");
+    await step("plan");
+    await press(/^Run the tests/);
+    await step("chapter");
+    const paper = () => container.querySelector(".rc-paper")!.textContent!;
+    expect(container.querySelector(".rc-notice")?.textContent).toContain("Age 570 (S No 20, row 21)");
+    expect(paper()).toContain("Provisional: a value in the sheet cannot be right");
+    expect(paper()).toContain("570");
+    // Said in the opening, and under each table that uses the value.
+    expect(container.querySelector(".rc-footnotes")!.textContent).toContain("Provisional: a value in the sheet cannot be right: Age 570.");
+    // The file is passed on, so it does not say which patient.
+    expect(paper()).not.toContain("S No 20");
+    await press(/^Export/);
+    // The Word file is checked in the browser test: jsdom cannot pack its pictures.
+    await press("Download The R script");
+    await until(() => saved.length === 1);
+    await press("Download The change log");
+    await until(() => saved.length === 2);
+    expect(String(saved[0].data)).toMatch(/^# Provisional: a value in the sheet cannot be right: Age 570\./);
+    expect(String(saved[1].data)).toContain('"Not decided yet"');
+
+    await press(/^Chapter/);
+    await press("Correct it, leave it out or keep it");
+    await step("confirm");
+    type(/^Correct value of Age/, "57");
+    await press("Correct it");
+    await until(() => !container.textContent!.includes("One value cannot be right"));
+    await press("Use these");
+    await step("chapter");
+    await until(() => !paper().includes("570"));
+    expect(paper()).not.toContain("Provisional");
+  });
+
+  it("lets an impossible value be kept on purpose, or left out", async () => {
+    const ages = ["S No,Age (yrs),Arm,Hb (g/dl)", ...Array.from({ length: 60 }, (_, i) => `${i + 1},${i === 19 ? 570 : i === 30 ? 430 : 20 + ((i * 7) % 40)},${i % 2 ? "Iron" : "Placebo"},${(9 + ((i * 13) % 50) / 10).toFixed(1)}`)].join("\n");
+    show({}, false);
+    await upload(sheetFile(ages, "chart.csv"));
+    ask("Does iron raise haemoglobin more than placebo?");
+    await press("Clean the sheet");
+    await press(/^Keep Age 570, .* on purpose$/);
+    await until(() => container.textContent!.includes("One value cannot be right"));
+    await press(/^Leave out Age 430/);
+    await until(() => !container.textContent!.includes("cannot be right"));
+    expect(button("Decide again")).toBeDefined();
+    await press("Choose the tests");
+    await step("confirm");
+    await press("Use these");
+    await step("plan");
+    await press(/^Run the tests/);
+    await step("chapter");
+    const paper = container.querySelector(".rc-paper")!.textContent!;
+    expect(paper).toContain("570");
+    expect(paper).not.toContain("430");
+    expect(paper).not.toContain("Provisional");
+  });
+
   it("asks for the question before going on, and refuses a file it cannot read", async () => {
     show({}, false);
     await upload(sheetFile("%PDF-1.7 not a sheet", "scan.pdf"));

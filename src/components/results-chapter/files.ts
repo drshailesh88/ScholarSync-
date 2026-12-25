@@ -2,6 +2,7 @@
 import { chapterToDocx, type SvgRasterizer } from "@/lib/results-chapter/docx";
 import type { AnalysisPlan, CleaningChange, Dataset, ResultsChapter } from "@/lib/results-chapter/types";
 import { datasetToCsv } from "@/lib/results-chapter/r/generate";
+import { isImpossible } from "@/lib/results-chapter/ingest";
 import type { SavedFile } from "./adapters";
 
 /** The R script reads the data under this name. */
@@ -33,8 +34,8 @@ export function changeLogFile(changes: CleaningChange[], undone: CleaningChange[
   const label = (id: string | null) => (id === null ? "" : (dataset.columns.find((c) => c.id === id)?.label ?? id));
   const rows: (string | number | boolean | null)[][] = [
     ["Sheet row", "Column", "Before", "After", "What was done", "Status"],
-    ...changes.map((c) => [c.row ?? "all", label(c.columnId), c.before, c.after, c.reason, c.needsReview ? "Please check" : "Done"]),
-    ...undone.map((c) => [c.row ?? "all", label(c.columnId), c.before, c.before, c.reason, "Undone by you"]),
+    ...changes.map((c) => [c.row ?? "all", label(c.columnId), c.before, c.after, c.reason, isImpossible(c) ? "Not decided yet" : c.needsReview ? "Please check" : "Done"]),
+    ...undone.map((c) => [c.row ?? "all", label(c.columnId), c.before, c.before, c.reason, isImpossible(c) ? "Kept on purpose by you" : "Undone by you"]),
     ...(plan?.derivations ?? []).map((d) => ["all", d.label, "", "", `New column worked out as ${d.expression}`, "Done"]),
   ];
   if (rows.length === 1) rows.push(["", "", "", "", "Nothing in the sheet needed correcting", ""]);

@@ -6,7 +6,9 @@ import { profileToText } from "@/lib/results-chapter/plan/profileText";
 import type { PlanIssue } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, AnalysisSpec, AnalysisType } from "@/lib/results-chapter/types";
 import { PROVISIONAL, type OpenCodes } from "./codes";
-import { ANALYSES, expressionInWords, filterInWords, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
+import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
+import { openRoles } from "./planning";
+import { ANALYSES, expressionInWords, filterInWords, isUnfilled, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
 import { PlanEditor } from "./plan-editor";
 import type { Study } from "./study";
 import { Button, Dialog, IconButton, Notice, plural, StepHeading } from "./ui";
@@ -26,6 +28,7 @@ export interface PlanStepProps {
   questions: AnalysisPlan["questions"];
   /** Coded columns whose meaning nobody has confirmed. */
   openCodes: OpenCodes[];
+  impossible: ImpossibleValue[];
   /** Names or answers changed after the plan was made. */
   outOfStep: boolean;
   /** Goes back to the codes and questions. */
@@ -40,6 +43,7 @@ export function PlanStep(props: PlanStepProps) {
   const [adding, setAdding] = useState(false);
   const errorsOf = (id: string) => issues.filter((i) => i.where?.analysis === id);
   const broken = plan.analyses.filter((a) => errorsOf(a.id).some((i) => i.severity === "error"));
+  const unsettled = openRoles(plan, study.answers);
   const general = issues.filter((i) => !i.where?.analysis && !i.where?.derivation);
 
   const add = (type: AnalysisType) => {
@@ -65,6 +69,16 @@ export function PlanStep(props: PlanStepProps) {
       {props.openCodes.length > 0 && (
         <Notice tone="caution" title={PROVISIONAL} actions={<Button onClick={props.onConfirm}>Confirm the codes</Button>}>
           <p>{props.openCodes.map((c) => c.label).join(", ")}: nobody has said what the numbers mean. You can run the tests now, but the results will be marked until these are confirmed.</p>
+        </Notice>
+      )}
+      {props.impossible.length > 0 && (
+        <Notice tone="caution" title={NOT_FINAL} actions={<Button onClick={props.onConfirm}>Correct it, leave it out or keep it</Button>}>
+          <p>{listed(props.impossible, (v) => `${inShort(v)} (${v.who})`)}. You can run the tests now, but the results will be marked until you decide.</p>
+        </Notice>
+      )}
+      {unsettled && (
+        <Notice tone="caution" title={unsettled.title} actions={<Button onClick={props.onConfirm}>Choose now</Button>}>
+          <p>{unsettled.text}</p>
         </Notice>
       )}
       {props.outOfStep && (
@@ -183,7 +197,7 @@ function PlanItem({ spec, plan, columns, context, problems, editing, first, last
           </IconButton>
         </div>
       </div>
-      <p>{sentence(spec, columns)}</p>
+      <p>{isUnfilled(spec) ? `${ANALYSES[spec.type].hint.replace(/[.?]$/, "")}. Choose the columns below.` : sentence(spec, columns)}</p>
       {spec.filter && spec.filter.length > 0 && <p className="rc-small">Only patients where {spec.filter.map((f) => filterInWords(f, columns)).join(", and ")}.</p>}
       <dl className="rc-why">
         <dt>Test</dt>

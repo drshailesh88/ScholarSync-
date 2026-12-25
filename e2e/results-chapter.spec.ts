@@ -81,4 +81,60 @@ test.describe("Results chapter", () => {
     await expect(page.getByRole("article", { name: "Results chapter" })).toBeVisible({ timeout: 45_000 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
   });
+
+  test("asks for what it cannot tell, and an impossible value keeps the chapter provisional", async ({ page }) => {
+    await page.route("**/api/results-chapter/plan", (route) => route.fulfill({ status: 503, json: { error: "No planner in tests" } }));
+    const rows = ["S No,Age (yrs),Sex,Batch,Q7", ...Array.from({ length: 60 }, (_, i) => `${i + 1},${i === 19 ? 570 : 20 + ((i * 7) % 40)},${i % 3 ? "M" : "F"},${i % 2 ? "P" : "R"},${(9 + ((i * 13) % 50) / 10).toFixed(1)}`)];
+    await page.getByTestId("results-file").setInputFiles({ name: "vague.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\n")) });
+    await page.getByLabel("What is your study question?").fill("Does the new counselling reduce worry?");
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await expect(page.getByRole("heading", { name: "One value cannot be right" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+
+    await expect(page.getByRole("heading", { name: "Two things only you can say" })).toBeVisible({ timeout: 30_000 });
+    const groups = page.getByRole("group", { name: "Which column holds the groups you want to compare?" });
+    const outcome = page.getByRole("group", { name: "Which column is the main outcome?" });
+    await expect(groups.getByRole("radio", { checked: true })).toHaveCount(0);
+    await groups.getByRole("radio", { name: "Batch" }).check();
+    await outcome.getByRole("radio", { name: "Q7" }).check();
+    await page.getByRole("button", { name: "Use these" }).click();
+    await expect(page.getByRole("heading", { name: "Comparison of Q7 by Batch" })).toBeVisible({ timeout: 30_000 });
+
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    await expect(chapter.getByText("Provisional: a value in the sheet cannot be right").first()).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByText("Age 570 (S No 20, row 21)")).toBeVisible();
+    await page.getByRole("button", { name: "Get the files" }).click();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download Word file" }).click();
+    expect((await download).suggestedFilename()).toBe("results-chapter-provisional.docx");
+
+    await page.getByRole("button", { name: /^Chapter/ }).click();
+    await page.getByRole("button", { name: "Correct it, leave it out or keep it" }).click();
+    await page.getByRole("button", { name: /^Leave out Age 570/ }).click();
+    await page.getByRole("button", { name: "Use these" }).click();
+    await expect(chapter.getByText("Table 5.1").first()).toBeVisible({ timeout: 45_000 });
+    await expect(chapter.getByText(/Provisional/)).toHaveCount(0);
+  });
+
+  test("an analysis added by hand reaches the chapter and the Word file", async ({ page }) => {
+    await page.route("**/api/results-chapter/plan", (route) => route.fulfill({ status: 503, json: { error: "No planner in tests" } }));
+    await openWithSheet(page);
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("button", { name: "Use these" }).click();
+    await page.getByRole("button", { name: "Add an analysis" }).click();
+    await page.getByRole("button", { name: /^Relationship between measurements/ }).click();
+    await expect(page.getByText("Choose at least 2 columns.")).toBeVisible();
+    const measurements = page.getByLabel("Add to Measurements");
+    await measurements.selectOption({ label: "Age" });
+    await measurements.selectOption({ label: "Hb" });
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    await expect(chapter.getByRole("heading", { name: /Relationship between measurements/i }).first()).toBeVisible({ timeout: 45_000 });
+    await page.getByRole("button", { name: "Get the files" }).click();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download Word file" }).click();
+    expect((await download).suggestedFilename()).toBe("results-chapter.docx");
+  });
 });

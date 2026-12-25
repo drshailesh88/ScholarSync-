@@ -845,6 +845,24 @@
 .rc-undone {
   color: var(--rc-soft);
 }
+.rc-impossible {
+  display: grid;
+  gap: 1.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rc-impossible li {
+  display: grid;
+  gap: 0.35rem;
+  min-inline-size: 0;
+  padding-inline-start: 1.1rem;
+  border-inline-start: 3px solid var(--rc-caution);
+}
+.rc-impossible p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .rc-cell-fix {
   display: flex;
   flex-wrap: wrap;

@@ -114,6 +114,9 @@ function readAssumption(options: string[], assumed: string, multiple: boolean): 
 const splitAnswer = (answer: string) => answer.split(";").map((part) => part.trim()).filter(Boolean);
 
 /** One question with its answers; the assumed answer is already chosen. */
+/** More options than this are not all shown at once. */
+const FEW = 8;
+
 export function Question({ question, options, value, assumed, onChange, note, multiple = false }: {
   question: string;
   options: string[];
@@ -127,13 +130,17 @@ export function Question({ question, options, value, assumed, onChange, note, mu
   const name = useId();
   const { chosen, remark } = readAssumption(options, assumed, multiple);
   const ticked = value === assumed ? chosen : multiple ? splitAnswer(value) : [value];
+  // A sheet can have a hundred columns: the likeliest stand in the open, and every other one in a list.
+  const long = !multiple && options.length > FEW;
+  const near = long ? options.filter((o, i) => i < FEW - 2 || i === options.length - 1) : options;
+  const far = long ? options.filter((o) => !near.includes(o)) : [];
   const pick = (option: string, on: boolean) => onChange(multiple ? options.filter((o) => (o === option ? on : ticked.includes(o))).join("; ") : option);
   return (
     <fieldset className="rc-question">
       <legend>{question}</legend>
       {multiple && <p className="rc-small">Choose all that apply.</p>}
       <div className="rc-options">
-        {options.map((option) => (
+        {near.map((option) => (
           <label key={option} className="rc-option">
             <input type={multiple ? "checkbox" : "radio"} name={name} checked={ticked.includes(option)} onChange={(e) => pick(option, e.target.checked)} />
             <span>
@@ -143,6 +150,14 @@ export function Question({ question, options, value, assumed, onChange, note, mu
           </label>
         ))}
       </div>
+      {far.length > 0 && (
+        <Select
+          label="Another column"
+          value={far.includes(value) ? value : ""}
+          options={[{ value: "", label: `Choose from ${far.length} more` }, ...far.map((o) => ({ value: o, label: o }))]}
+          onChange={(o) => o !== "" && onChange(o)}
+        />
+      )}
       {(remark || note) && <p className="rc-small">{remark} {note}</p>}
     </fieldset>
   );

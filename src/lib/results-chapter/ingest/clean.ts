@@ -3,6 +3,7 @@
  * every change. Fixed rules only: the same file always gives the same result.
  */
 import type { Cell, CleaningChange, CleanResult, Column, ColumnKind, Dataset, Level, RawWorkbook, Row } from "../types";
+import { impossibleIn, systolicOf } from "./impossible";
 import { ANSWER, checkPlausible, newPending, QUESTION, typeColumn, type ColumnInput, type Context, type TypedColumn, type Value } from "./columns";
 import { IDENTIFIER_WORDS, identifierKind, scrubText, type IdentifierKind } from "./identify";
 import type { LayoutNote, Table, TableColumn } from "./layout";
@@ -135,7 +136,7 @@ function run(raw: RawWorkbook, options: CleanOptions, leave: Copy[] | null, find
 
   for (const s of over.setValues ?? []) {
     const col = inputs.find((c) => c.id === s.columnId);
-    if (!col && joined) later.push(s);
+    if (!col) later.push(s);
     if (col && origins.filter((o) => o.row === s.row).length > 1) {
       extra.push({ row: s.row, columnId: s.columnId, before: null, after: null, rule: "value_not_changed", reason: `Row ${s.row} was not changed, because more than one sheet has a patient on that row. Correct it in Excel and upload the file again.`, needsReview: true });
       continue;
@@ -203,7 +204,19 @@ function run(raw: RawWorkbook, options: CleanOptions, leave: Copy[] | null, find
     rec.change({ rule: "study_number_added", at: null, columnId: STUDY_NUMBER, before: null, after: null, reason: `A study number was added in place of the removed ${list(removed.filter((r) => r.kind !== "birth_date").map((r) => `"${r.input.label}"`), 4)}${repeats ? ". Rows with the same hospital number share one study number" : ""}.` });
   }
 
+  // A column made here (the two halves of 120/80, an age) has no cells in the sheet to correct.
+  for (const s of [...later]) {
+    const t = typed.find((x) => x.column.id === s.columnId);
+    const ats = t ? origins.flatMap((o, at) => (o.row === s.row ? [at] : [])) : [];
+    if (!t || ats.length !== 1) continue;
+    const value = t.column.kind === "continuous" && typeof s.value === "string" ? (parseNumber(s.value)?.value ?? null) : s.value;
+    extra.push({ row: s.row, columnId: s.columnId, before: t.values[ats[0]], after: value, rule: "user_value", reason: "You typed a new value for this cell.", needsReview: false });
+    t.values[ats[0]] = value;
+    later.splice(later.indexOf(s), 1);
+  }
+
   // ── Checks across columns and rows ───────────────────────────────────────
+  flagImpossible(typed, ctx);
   checkPairs(typed, ctx);
   checkDates(typed, ctx, options.today);
   const copies = find ? copiesToDrop(typed, table.rows.length, find) : [];
@@ -446,18 +459,32 @@ function ageFromBirth(birth: ColumnInput, typed: TypedColumn[], ctx: Context, id
   return { column: { id, label: "Year of birth", kind: "continuous", decimals: 0, missing: 0, sourceIndex: birth.sourceIndex }, values: born.map((b) => (b ? Number(b.slice(0, 4)) : null)) };
 }
 
+/** Ages, shares and lengths of time that nobody can have. The value stays; the person decides. */
+function flagImpossible(typed: TypedColumn[], ctx: Context): void {
+  for (const { column, values } of typed) {
+    if (column.kind !== "continuous" && column.kind !== "ordinal") continue;
+    const cannotBe = impossibleIn(column.label, column.unit, values);
+    if (!cannotBe) continue;
+    values.forEach((v, at) => {
+      const reason = typeof v === "number" ? cannotBe(v) : null;
+      if (reason) ctx.rec.change({ rule: "impossible_value", at, columnId: column.id, before: v, after: v, needsReview: true, reason });
+    });
+  }
+}
+
 /** Diastolic above systolic. */
 function checkPairs(typed: TypedColumn[], ctx: Context): void {
-  const stem = (id: string) => id.replace(/systolic|diastolic|sbp|dbp|sys|dia/g, "#");
-  for (const s of typed) {
-    if (s.column.kind !== "continuous" || !/systolic|sbp|(^|_)sys(_|$)/.test(s.column.id)) continue;
-    const d = typed.find((t) => t !== s && t.column.kind === "continuous" && /diastolic|dbp|(^|_)dia(_|$)/.test(t.column.id) && stem(t.column.id) === stem(s.column.id));
+  const ids = typed.filter((t) => t.column.kind === "continuous").map((t) => t.column.id);
+  for (const d of typed) {
+    if (d.column.kind !== "continuous" || !/diastolic|dbp|(^|_)dia(_|$)/.test(d.column.id)) continue;
+    const s = typed.find((t) => t.column.id === systolicOf(ids, d.column.id));
     // Below zero they are changes in pressure, which need not keep an order.
-    if (!d || [s, d].some((t) => t.values.filter((v) => typeof v === "number" && v < 0).length > 1)) continue;
+    if (!s || [s, d].some((t) => t.values.filter((v) => typeof v === "number" && v < 0).length > 1)) continue;
     d.values.forEach((v, at) => {
       const top = s.values[at];
       if (typeof v !== "number" || typeof top !== "number" || v < top) return;
-      ctx.rec.change({ rule: "diastolic_above_systolic", at, columnId: d.column.id, before: v, after: v, needsReview: true, reason: `The diastolic pressure (${v}) is not below the systolic (${top}). Both were left as typed; please check the case sheet.` });
+      if (v === top) ctx.rec.change({ rule: "diastolic_equals_systolic", at, columnId: d.column.id, before: v, after: v, needsReview: true, reason: `The diastolic and systolic pressures are both ${v}. They were left as typed; please check the case sheet.` });
+      else ctx.rec.change({ rule: "diastolic_above_systolic", at, columnId: d.column.id, before: v, after: v, needsReview: true, reason: `The diastolic pressure (${v}) is above the systolic (${top}).` });
     });
   }
 }

@@ -2,6 +2,7 @@
 import type { Cell, Column, ColumnKind, Level } from "../types";
 import type { Key } from "./legend";
 import type { ColumnInfo } from "./meta";
+import { impossibleIn } from "./impossible";
 import type { Recorder } from "./recorder";
 import {
   cannotBeNegative,
@@ -686,8 +687,10 @@ export function checkPlausible(id: string, label: string, unit: string | undefin
   if (numbers.length === 0) return;
   const range = plausibleRange(label, unit, quantile(numbers, 0.5));
   const negative = !range && cannotBeNegative(label);
+  const cannotBe = impossibleIn(label, unit, values);
   values.forEach((v, i) => {
-    if (typeof v !== "number") return;
+    // What cannot be at all is put to the person by flagImpossible, once the corrections are in.
+    if (typeof v !== "number" || cannotBe?.(v)) return;
     // Nobody else is a child, so an age of 0 is an empty cell in disguise.
     const zeroAge = v === 0 && range?.name === "age in years" && (numbers.find((x) => x > 0) ?? 0) >= 10;
     if (zeroAge) {
@@ -698,8 +701,8 @@ export function checkPlausible(id: string, label: string, unit: string | undefin
     if (!outside) return;
     ctx.rec.change({
       rule: "implausible_value", at: i, columnId: id, before: v, after: v, needsReview: true,
-      reason: range ? `${v} is not possible as ${range.name} (expected ${range.low} to ${range.high}). It was left as typed; please check the case sheet.` : `${v} is below zero, which is not possible for "${label}". It was left as typed; please check the case sheet.`,
-      many: (n) => (range ? `${v} is not possible as ${range.name} (expected ${range.low} to ${range.high}). ${n} cells were left as typed; please check them.` : `${n} cells are below zero. They were left as typed; please check them.`),
+      reason: range ? `${v} is far outside what is seen as ${range.name} (${range.low} to ${range.high}). It was left as typed; please check the case sheet.` : `${v} is below zero, which is not possible for "${label}". It was left as typed; please check the case sheet.`,
+      many: (n) => (range ? `${v} is far outside what is seen as ${range.name} (${range.low} to ${range.high}). ${n} cells were left as typed; please check them.` : `${n} cells are below zero. They were left as typed; please check them.`),
     });
   });
 }

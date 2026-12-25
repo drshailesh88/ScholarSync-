@@ -44,7 +44,7 @@ describe("a messy Master Chart from top to bottom", () => {
   it("reads numbers, units and limits", () => {
     expect(r.col("age_yrs")).toMatchObject({ kind: "continuous", unit: "years", label: "Age" });
     expect(r.values("age_yrs")).toEqual([45, 32, 50, 240, 61, 38, 55, 47, 66, 29]);
-    expect(r.rule("implausible_value")).toEqual([expect.objectContaining({ row: 8, columnId: "age_yrs", before: 240, after: 240, needsReview: true })]);
+    expect(r.rule("impossible_value")).toEqual([expect.objectContaining({ row: 8, columnId: "age_yrs", before: 240, after: 240, needsReview: true })]);
     const hb = r.dataset.columns.find((c) => /Hb/.test(c.label))!;
     expect(hb).toMatchObject({ kind: "continuous", unit: "g/dL" });
     expect(r.values(hb.id)[2]).toBe(11.2);

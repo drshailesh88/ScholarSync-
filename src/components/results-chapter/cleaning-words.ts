@@ -9,7 +9,7 @@ const GROUPS: { title: string; rules: string[] }[] = [
     rules: ["spelling_merged", "same_category", "extra_spaces", "yes_no_code", "sex_code", "sex_in_heading", "unknown_category", "code_not_in_key", "key_guessed", "side_key"],
   },
   { title: "Missing values", rules: ["missing_code", "missing_number", "declared_missing", "blank_means_no"] },
-  { title: "Numbers and units", rules: ["unit_removed", "unit_assumed", "stray_unit", "stray_mark", "decimal_comma", "split_pressure", "not_a_pressure", "diastolic_above_systolic", "implausible_value", "id_made_unique", "duplicate_id"] },
+  { title: "Numbers and units", rules: ["unit_removed", "unit_assumed", "stray_unit", "stray_mark", "decimal_comma", "split_pressure", "not_a_pressure", "diastolic_above_systolic", "diastolic_equals_systolic", "impossible_value", "implausible_value", "id_made_unique", "duplicate_id"] },
   { title: "Dates and ages", rules: ["date_from_text", "date_from_number", "day_month_swapped", "month_day_order", "impossible_date", "not_a_date", "unlikely_date", "dates_out_of_order", "age_computed", "birth_year_kept"] },
   { title: "Phone numbers and emails", rules: ["contact_removed"] },
   { title: "Your own corrections", rules: ["user_value", "user_row_removed", "copy_removed", "row_not_removed", "value_not_changed"] },

@@ -1,6 +1,6 @@
 /** Makes the first plan, and keeps going when no planner can be reached. */
 import { profileDataset, type IngestResult } from "@/lib/results-chapter/ingest";
-import { autoPlan } from "@/lib/results-chapter/plan/autoplan";
+import { autoPlan, NOT_ANSWERED, type GivenRoles } from "@/lib/results-chapter/plan/autoplan";
 import { toContext } from "@/lib/results-chapter/plan/context";
 import { applyCovariates, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
 import { settleReferences } from "@/lib/results-chapter/plan/references";
@@ -8,7 +8,6 @@ import { reviewPlan } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, Dataset } from "@/lib/results-chapter/types";
 import type { ResultsChapterAdapters } from "./adapters";
 import { askedOn, inWords, isAboutCodes, renameHeadings, type CodedColumn } from "./codes";
-import { ANALYSES, exchangeColumns, roleValue } from "./plan-words";
 import type { PlanSource, Study } from "./study";
 
 export interface MadePlan {
@@ -21,10 +20,10 @@ export interface MadePlan {
 const settle = (plan: AnalysisPlan, dataset: Dataset, study: Study, answers: GivenAnswer[] = []): AnalysisPlan =>
   settleReferences(plan, dataset, [study.question, study.methods, ...answers.map((a) => `${a.question} ${a.answer}`)].join("\n"));
 
-export function basicPlan(study: Study, dataset: Dataset, reason?: string, hint = ""): MadePlan {
+export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles?: GivenRoles): MadePlan {
   const context = toContext(dataset);
-  const made = autoPlan(dataset, `${study.question} ${hint}`.trim(), study.design || undefined);
-  const plan = { ...settle(made, dataset, study), question: study.question };
+  const made = autoPlan(dataset, study.question, study.design || undefined, roles);
+  const plan = settle(made, dataset, study);
   return {
     plan,
     source: "auto",
@@ -104,29 +103,57 @@ function compareAsKinds(plan: AnalysisPlan, dataset: Dataset, question: Analysis
   };
 }
 
-/** The basic plan asks which column is the group and which the outcome; an answer changes it at once. */
+const GROUP = "main_group";
+const OUTCOME = "main_outcome";
+
+/** The main questions still waiting for an answer, and what the chapter goes without until then. */
+export function openRoles(plan: Pick<AnalysisPlan, "questions">, answers: Study["answers"]): { title: string; text: string } | null {
+  const open = plan.questions.filter((q) => q.assumed === NOT_ANSWERED && (answers[q.id] ?? NOT_ANSWERED) === NOT_ANSWERED).map((q) => q.id);
+  if (open.includes(GROUP) && open.includes(OUTCOME)) return { title: "Which columns hold the groups and the outcome?", text: "Nobody has said which columns hold the groups and the main outcome, so the chapter can only describe the patients." };
+  if (open.includes(GROUP)) return { title: "Which column holds the groups?", text: "Nobody has said which column holds the groups, so the chapter does not compare any." };
+  if (open.includes(OUTCOME)) return { title: "Which column is the main outcome?", text: "Nobody has said which column is the main outcome, so the study question is not answered yet." };
+  return null;
+}
+
+/** The columns settled so far, by the person or by the plan itself. */
+function rolesOf(plan: AnalysisPlan, dataset: Dataset, answers: Study["answers"]): GivenRoles {
+  const roleOf = (id: string): string | null | undefined => {
+    const answer = answers[id] ?? plan.questions.find((q) => q.id === id)?.assumed;
+    return answer === undefined || answer === NOT_ANSWERED ? undefined : (dataset.columns.find((c) => c.label === answer)?.id ?? null);
+  };
+  const [group, outcome] = [roleOf(GROUP), roleOf(OUTCOME)];
+  // Only what the person said counts as given when the plan had put one column in both places.
+  const same = group === outcome && group !== undefined && group !== null;
+  return {
+    ...(group !== undefined && !(same && answers[GROUP] === undefined) ? { group } : {}),
+    ...(outcome !== undefined && !(same && answers[OUTCOME] === undefined) ? { outcome } : {}),
+  };
+}
+
+/** The basic plan asks which column is the group and which the outcome; an answer makes the plan afresh, and keeps what was changed by hand. */
 export function answerBasicPlan(study: Study, plan: AnalysisPlan, dataset: Dataset, questionId: string, answer: string): AnalysisPlan {
   const question = plan.questions.find((q) => q.id === questionId);
   if (!question || isAboutCodes(question)) return plan;
   if (questionId.startsWith("covariates_")) return applyCovariates(plan, dataset, questionId, answer);
   if (questionId.startsWith("order_")) return compareAsKinds(plan, dataset, question, answer === SEPARATE_KINDS);
-  const columnCalled = (label: string) => dataset.columns.find((c) => c.label === label)?.id;
-  const before = columnCalled(study.answers[questionId] ?? question.assumed);
-  const after = columnCalled(answer);
-  if (before === after) return plan;
-  if (before && after) return exchangeColumns(plan, before, after);
-  if (after) return { ...basicPlan(study, dataset, undefined, answer).plan, questions: plan.questions };
-  if (!before) return plan;
-  // "There are no groups": drop what cannot stand without that column.
-  const analyses = plan.analyses.flatMap((spec) => {
-    let next = spec;
-    for (const role of ANALYSES[spec.type].roles) {
-      if (role.many || !roleValue(spec, role.key).includes(before)) continue;
-      if (!role.optional) return [];
-      const { [role.key as "group"]: _gone, ...rest } = next as typeof next & { group?: string };
-      next = rest as typeof next;
-    }
-    return [next];
-  });
-  return { ...plan, analyses };
+  if (questionId !== GROUP && questionId !== OUTCOME) return plan;
+  if ((study.answers[questionId] ?? question.assumed) === answer) return plan;
+
+  const made = (answers: Study["answers"]): AnalysisPlan => {
+    const fresh = basicPlan(study, dataset, undefined, rolesOf(plan, dataset, answers)).plan;
+    // The two main questions keep their wording and place, so that a mind can be changed.
+    const main = plan.questions.filter((q) => q.id === GROUP || q.id === OUTCOME);
+    const whole = { ...fresh, questions: [...main, ...fresh.questions.filter((q) => q.id !== GROUP && q.id !== OUTCOME)] };
+    return Object.entries(answers).reduce((next, [id, a]) => (id.startsWith("covariates_") ? applyCovariates(next, dataset, id, a) : next), whole);
+  };
+  const before = made(study.answers);
+  const after = made({ ...study.answers, [questionId]: answer });
+  const was = new Map(before.analyses.map((a) => [a.id, JSON.stringify(a)]));
+  const byHand = plan.analyses.filter((a) => was.get(a.id) !== JSON.stringify(a));
+  const dropped = before.analyses.filter((a) => !plan.analyses.some((x) => x.id === a.id)).map((a) => a.id);
+  return {
+    ...after,
+    derivations: plan.derivations.length > 0 ? plan.derivations : after.derivations,
+    analyses: [...after.analyses.filter((a) => !dropped.includes(a.id)).map((a) => byHand.find((x) => x.id === a.id) ?? a), ...byHand.filter((x) => !after.analyses.some((a) => a.id === x.id))],
+  };
 }

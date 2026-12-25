@@ -6,6 +6,7 @@ import { layOutChapter, refusals, type Section } from "./chapter-layout";
 import { SidePanel, type Panel } from "./side-panel";
 import { traceCell, traceIndex, traceProse, type Entry, type LabelOfColumn, type Trace } from "./trace";
 import { PROVISIONAL } from "./codes";
+import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
 import { Button, Notice, plural, showPlace, StepHeading } from "./ui";
 
 export interface ChapterStepProps {
@@ -18,6 +19,9 @@ export interface ChapterStepProps {
   /** Names of coded columns whose meaning nobody has confirmed. */
   unconfirmed: string[];
   onConfirmCodes: () => void;
+  /** Values that cannot be right and that nobody has decided about. */
+  impossible: ImpossibleValue[];
+  onDecide: () => void;
   busy: string | null;
   problem: string | null;
   onRewrite: () => void;
@@ -33,7 +37,8 @@ export function ChapterStep(props: ChapterStepProps) {
   const refused = useMemo(() => refusals(outputs), [outputs]);
   // What was left out has its own notice, so it is not said twice.
   const warnings = useMemo(() => chapter.warnings.filter((w) => !refused.some((r) => w.includes(r.why))), [chapter, refused]);
-  const tables = useMemo(() => new Map([...chapter.tables, ...outputs.flatMap((o) => o.tables)].map((t) => [t.id, t])), [chapter, outputs]);
+  // The chapter's own copy wins: it carries the notes about what is still provisional.
+  const tables = useMemo(() => new Map([...outputs.flatMap((o) => o.tables), ...chapter.tables].map((t) => [t.id, t])), [chapter, outputs]);
   const figures = useMemo(() => new Map([...chapter.figures, ...outputs.flatMap((o) => o.figures)].map((f) => [f.id, f])), [chapter, outputs]);
   const everything = useMemo(() => [...index.values()].flat(), [index]);
   const note = (section: Section) => section.outputs.flatMap((o) => chapter.teaching.filter((t) => t.analysisId === o.spec.id))[0];
@@ -59,6 +64,11 @@ export function ChapterStep(props: ChapterStepProps) {
           actions={<Button onClick={props.onConfirmCodes}>Confirm the codes</Button>}
         >
           <p>Say what the numbers in {props.unconfirmed.length > 3 ? plural(props.unconfirmed.length, "column") : props.unconfirmed.join(", ")} mean. A code read the wrong way round reverses the result. The Word file says “Provisional” until then.</p>
+        </Notice>
+      )}
+      {props.impossible.length > 0 && (
+        <Notice tone="caution" title={NOT_FINAL} actions={<Button onClick={props.onDecide}>Correct it, leave it out or keep it</Button>}>
+          <p>{listed(props.impossible, (v) => `${inShort(v)} (${v.who})`)}. The number was used as typed. The Word file says “Provisional” until you decide.</p>
         </Notice>
       )}
       {refused.length > 0 && (

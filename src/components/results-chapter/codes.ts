@@ -9,6 +9,7 @@ import { toContext } from "@/lib/results-chapter/plan/context";
 import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import { columnsOf } from "@/lib/results-chapter/plan/questions";
 import type { AnalysisOutput, AnalysisPlan, Column, Dataset, Level, ResultsChapter } from "@/lib/results-chapter/types";
+import { impossibleIn, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
 import { ANALYSES, roleValue } from "./plan-words";
 
 export interface CodedColumn {
@@ -55,7 +56,8 @@ function withSources(ids: Iterable<string>, plan: Pick<AnalysisPlan, "derivation
   return all;
 }
 
-const usedBy = (plan: AnalysisPlan): Set<string> => withSources(plan.analyses.flatMap(columnsOf), plan);
+/** Every column that a result of this plan rests on. */
+export const columnsIn = (plan: AnalysisPlan): Set<string> => withSources(plan.analyses.flatMap(columnsOf), plan);
 const DIRECTING = ["group", "by", "outcome", "event", "reference"];
 
 /** The bare code, or a stand-in such as "code 1": nobody has said what it means. */
@@ -70,7 +72,7 @@ function doubtAbout(column: Column, questions: IngestResult["questions"]): strin
 
 /** The coded columns of the plan, those that set a direction first. */
 export function codedColumns(cleaned: Pick<IngestResult, "dataset" | "unexplainedCodes" | "questions">, plan: AnalysisPlan, known: Record<string, boolean>): CodedColumn[] {
-  const used = usedBy(plan);
+  const used = columnsIn(plan);
   const open = new Set(cleaned.unexplainedCodes);
   const directing = withSources(plan.analyses.flatMap((spec) => ANALYSES[spec.type].roles.flatMap((role) => (DIRECTING.includes(role.key) ? roleValue(spec, role.key) : []))), plan);
   const events = new Set(plan.analyses.flatMap((spec) => ["outcome", "event", "reference"].flatMap((key) => (spec.type === "regression" && spec.family === "linear" ? [] : roleValue(spec, key)))));
@@ -115,7 +117,7 @@ export const inWords = (levels: Level[]): string =>
 
 /** The names and order of the plan's categories, to tell whether they changed since the plan was made. */
 export function namesUsed(columns: Column[], plan: AnalysisPlan): string {
-  const used = usedBy(plan);
+  const used = columnsIn(plan);
   return JSON.stringify(columns.filter((c) => used.has(c.id) && c.levels).map((c) => [c.id, c.levels?.map((l) => l.label)]));
 }
 
@@ -150,24 +152,39 @@ const quoted = (labels: string[]) => {
 export const PROVISIONAL = "Provisional: please confirm the codes";
 
 /** Writes the mark into the chapter itself, so that the Word file, Studio and a saved copy carry it too. */
-export function markProvisional(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[]): ResultsChapter {
-  if (open.length === 0) return chapter;
-  const text = `<b>${PROVISIONAL}.</b> Nobody has confirmed what the codes in ${quoted(open.map((c) => c.label))} mean. If one is the wrong way round, the results that use it are reversed.`;
+export function markProvisional(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[], impossible: ImpossibleValue[] = []): ResultsChapter {
+  if (open.length + impossible.length === 0) return chapter;
+  const marks: { text: string; script: string }[] = [];
+  if (open.length > 0) {
+    marks.push({
+      text: `<b>${PROVISIONAL}.</b> Nobody has confirmed what the codes in ${quoted(open.map((c) => c.label))} mean. If one is the wrong way round, the results that use it are reversed.`,
+      script: `${PROVISIONAL} in ${quoted(open.map((c) => c.label))}.`,
+    });
+  }
+  // The file is passed on, so it names the value but not the patient.
+  if (impossible.length > 0) {
+    marks.push({
+      text: `<b>${NOT_FINAL}.</b> ${listed(impossible)}. Nobody has yet corrected ${impossible.length === 1 ? "it, left it out, or kept it" : "these, left them out, or kept them"} on purpose, and the results that use ${impossible.length === 1 ? "it" : "them"} may change.`,
+      script: `${NOT_FINAL}: ${listed(impossible)}.`,
+    });
+  }
   const at = chapter.blocks[0]?.type === "heading" && chapter.blocks[0].text.trim().toLowerCase() === chapter.title.trim().toLowerCase() ? 1 : 0;
   const affected = new Map(
     outputs.flatMap((o) => {
       const used = withSources(columnsOf(o.spec), plan);
       const labels = open.filter((c) => c.analyses.includes(o.spec.id) || c.columns.some((id) => used.has(id))).map((c) => c.label);
-      return labels.length > 0 ? o.tables.map((t) => [t.id, labels] as const) : [];
+      const values = impossibleIn({ ...plan, analyses: [o.spec] }, impossible);
+      const notes = [...(labels.length > 0 ? [`${PROVISIONAL} in ${quoted(labels)}.`] : []), ...(values.length > 0 ? [`${NOT_FINAL}: ${listed(values)}.`] : [])];
+      return notes.length > 0 ? o.tables.map((t) => [t.id, notes] as const) : [];
     }),
   );
   return {
     ...chapter,
-    blocks: [...chapter.blocks.slice(0, at), { type: "paragraph", text }, ...chapter.blocks.slice(at)],
+    blocks: [...chapter.blocks.slice(0, at), ...marks.map(({ text }) => ({ type: "paragraph", text }) as const), ...chapter.blocks.slice(at)],
     tables: chapter.tables.map((t) => {
-      const labels = affected.get(t.id);
-      return labels ? { ...t, footnotes: [...t.footnotes, `${PROVISIONAL} in ${quoted(labels)}.`] } : t;
+      const notes = affected.get(t.id);
+      return notes ? { ...t, footnotes: [...t.footnotes, ...notes] } : t;
     }),
-    rScript: `# ${PROVISIONAL} in ${quoted(open.map((c) => c.label))}.\n${chapter.rScript}`,
+    rScript: `${marks.map((m) => `# ${m.script}\n`).join("")}${chapter.rScript}`,
   };
 }

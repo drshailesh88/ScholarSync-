@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUUpLeft, ArrowUUpRight, LockSimple } from "@phosphor-icons/react";
 import { chapterToTiptap } from "@/lib/results-chapter/docx";
-import { addCorrection, IngestError, LIMITS, profileDataset, type Correction, type IngestResult, type Overrides } from "@/lib/results-chapter/ingest";
+import { addCorrection, IngestError, isImpossible, LIMITS, profileDataset, type Correction, type IngestResult, type Overrides } from "@/lib/results-chapter/ingest";
 import { toContext } from "@/lib/results-chapter/plan/context";
 import { cleaningForPolish, outputsForPolish, type CleaningTrace } from "@/lib/results-chapter/plan/polish";
 import { provisionalResults, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
@@ -26,7 +26,8 @@ import { changeLogFile, csvFile, rFile, wordFile } from "./files";
 import { record, redo, startHistory, undo, type History } from "./history";
 import { labelOf, planColumns } from "./plan-words";
 import { PlanStep } from "./plan-step";
-import { answerBasicPlan, choosePlan, givenAnswers, renameInBasicPlan, type MadePlan } from "./planning";
+import { impossibleIn, impossibleValues, type ImpossibleValue } from "./impossible";
+import { answerBasicPlan, choosePlan, givenAnswers, openRoles, renameInBasicPlan, type MadePlan } from "./planning";
 import { NEW_STUDY, type Problem, type Study } from "./study";
 import { Trail, type StepId, type TrailStep } from "./trail";
 import { Button, IconButton, plural } from "./ui";
@@ -95,6 +96,8 @@ interface Finished {
   run: FinishedRun;
   plan: AnalysisPlan;
   open: OpenCodes[];
+  /** Values that nobody can have and nobody had decided about by then. */
+  impossible: ImpossibleValue[];
   /** What was cleaned before this run, without any value. */
   cleaning: CleaningTrace;
 }
@@ -323,7 +326,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       takePlan(made, result, "Made the plan");
       const { coded, questions } = toConfirm(made.plan, result, study.codes);
       setNews("The plan is ready.");
-      go(coded.some((c) => !c.isGrade) || questions.length > 0 ? "confirm" : "plan");
+      go(coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(made.plan, impossibleValues(result)).length > 0 ? "confirm" : "plan");
     });
   };
   const useBasicPlan = () => planner.current?.abort();
@@ -336,8 +339,10 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       if (still()) setBusy({ what: "run", text: progress.done === progress.total ? progress.title : `${progress.title} (${progress.done + 1} of ${progress.total})`, progress });
     });
     if (!still()) return;
-    const run = samePatient || copies ? { ...made, chapter: { ...made.chapter, warnings: [REPEATS_WARNING, ...made.chapter.warnings] } } : made;
-    setFinished({ key: runKey({ ...from, plan }), run, plan, open, cleaning: cleaningForPolish(sheet) });
+    const unsettled = openRoles(plan, from.answers);
+    const first = [...(unsettled ? [unsettled.text] : []), ...(samePatient || copies ? [REPEATS_WARNING] : [])];
+    const run = first.length > 0 ? { ...made, chapter: { ...made.chapter, warnings: [...first, ...made.chapter.warnings] } } : made;
+    setFinished({ key: runKey({ ...from, plan }), run, plan, open, impossible: impossibleIn(plan, impossibleValues(sheet)), cleaning: cleaningForPolish(sheet) });
     setNews("Your chapter is ready.");
     go("chapter");
   };
@@ -355,7 +360,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
         takePlan(made, result, "Made the plan");
         from = { ...study, plan: made.plan };
         const { coded, questions } = toConfirm(made.plan, result, study.codes);
-        if (made.source !== "sample" && (coded.some((c) => !c.isGrade) || questions.length > 0)) {
+        if (made.source !== "sample" && (coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(made.plan, impossibleValues(result)).length > 0)) {
           onward.current = true;
           setNews("One thing first: please check the answers on this page.");
           return go("confirm");
@@ -458,12 +463,13 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const columns = useMemo(() => (result ? planColumns(result.dataset, plan?.derivations ?? []) : []), [result, plan?.derivations]);
   const issues = useMemo(() => (plan && context ? reviewPlan(plan, context) : []), [plan, context]);
   const { coded, questions } = useMemo(() => (plan && result ? toConfirm(plan, result, study.codes) : { coded: [], questions: [] }), [plan, result, study.codes]);
+  const impossible = useMemo(() => (plan && result ? impossibleIn(plan, impossibleValues(result)) : []), [plan, result]);
   const openCodes = useMemo(() => (plan && result ? unexplained(study, plan, result) : []), [plan, result, study]);
   const outOfStep = plan !== null && result !== null && (namesUsed(result.dataset.columns, plan) !== study.planNames || (study.planSource !== "auto" && adapters.callPlanner !== null && isAnswered(study, questions)));
   const key = runKey(study);
   const stale = !saved && finished !== null && finished.key !== key;
   const wording = finished && study.wording?.key === finished.key ? study.wording.paragraphs : null;
-  const chapter = useMemo(() => (saved ? saved.chapter : finished ? markProvisional(withWording(finished.run.chapter, wording), finished.run.outputs, finished.plan, finished.open) : null), [saved, finished, wording]);
+  const chapter = useMemo(() => (saved ? saved.chapter : finished ? markProvisional(withWording(finished.run.chapter, wording), finished.run.outputs, finished.plan, finished.open, finished.impossible) : null), [saved, finished, wording]);
   const outputs = saved?.outputs ?? finished?.run.outputs ?? null;
   const savedColumns = useMemo(() => new Map([...(saved?.profile.columns ?? []), ...(saved?.plan.derivations ?? [])].map((c) => [c.id, c.label])), [saved]);
   const nameOfColumn = useCallback((id: string) => savedColumns.get(id) ?? labelOf(columns, id), [columns, savedColumns]);
@@ -484,7 +490,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const { save, rasterize } = adapters;
   const items: ExportItem[] = [];
   if (save && chapter) {
-    items.push({ id: "word", name: "The chapter in Word", what: "A4, Times New Roman, 1.5 spacing, numbered tables and figures, as universities ask.", make: async () => save(await wordFile(chapter, { chapterNumber: study.chapterNumber, includeMethods: study.includeMethods, provisional: !saved && (finished?.open.length ?? 0) > 0 }, rasterize)) });
+    items.push({ id: "word", name: "The chapter in Word", what: "A4, Times New Roman, 1.5 spacing, numbered tables and figures, as universities ask.", make: async () => save(await wordFile(chapter, { chapterNumber: study.chapterNumber, includeMethods: study.includeMethods, provisional: !saved && (finished?.open.length ?? 0) + (finished?.impossible.length ?? 0) > 0 }, rasterize)) });
     items.push({ id: "r", name: "The R script", what: "Gives every number in the chapter again, from the clean data.", make: () => save(rFile(chapter, adapters.rScriptName)) });
     if (result && !saved) {
       items.push({ id: "csv", name: "The clean data", what: "One row per patient, without names or phone numbers. The R script reads this file.", make: () => save(csvFile(result.dataset)) });
@@ -530,12 +536,13 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     return () => window.removeEventListener("beforeunload", warn);
   }, [atRisk]);
 
-  const fixes = result ? result.changes.filter((c) => c.rule !== "identifier_removed").length : 0;
+  const fixes = result ? result.changes.filter((c) => c.rule !== "identifier_removed" && !isImpossible(c)).length : 0;
   const ready = !saved && result !== null;
+  const unsettled = plan ? openRoles(plan, study.answers) : null;
   const steps: TrailStep[] = [
     { id: "upload", open: true, done: saved !== null || result !== null, result: saved ? saved.fileName : result ? plural(result.dataset.rows.length, "patient") : "" },
     { id: "clean", open: ready, done: ready && plan !== null, result: ready ? `${fixes.toLocaleString("en-IN")} tidied` : "" },
-    { id: "confirm", open: ready && coded.length + questions.length > 0, done: ready && plan !== null && openCodes.length === 0 && step !== "confirm", result: !ready || !plan ? "" : openCodes.length > 0 ? `${plural(openCodes.length, "column")} to name` : coded.length > 0 ? "codes confirmed" : questions.length > 0 ? plural(questions.length, "question") : "nothing to ask" },
+    { id: "confirm", open: ready && coded.length + questions.length + impossible.length > 0, done: ready && plan !== null && openCodes.length + impossible.length === 0 && !unsettled && step !== "confirm", result: !ready || !plan ? "" : unsettled ? "your answer needed" : impossible.length > 0 ? `${plural(impossible.length, "value")} to check` : openCodes.length > 0 ? `${plural(openCodes.length, "column")} to name` : coded.length > 0 ? "codes confirmed" : questions.length > 0 ? plural(questions.length, "question") : "nothing to ask" },
     { id: "plan", open: ready && plan !== null, done: ready && finished !== null, result: !saved && plan ? plural(plan.analyses.length, "analysis", "analyses") : "" },
     { id: "chapter", open: chapter !== null, done: chapter !== null && !stale, result: chapter ? `${plural(chapter.tables.length, "table")}, ${plural(chapter.figures.length, "figure")}` : "" },
     { id: "export", open: chapter !== null, done: false, result: chapter ? "Word, R, data" : "" },
@@ -627,6 +634,8 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             onConfirm={(names, label) => change((s) => nameCodes(s, names), label)}
             onAnswer={answerPlan}
             onUse={(names) => matchPlan("confirm", names)}
+            impossible={impossible}
+            onCorrect={correct}
           />
         )}
         {allowed === "plan" && plan && context && profile && (
@@ -643,6 +652,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             onPlan={(next, label) => change({ plan: next }, label)}
             questions={questions}
             openCodes={openCodes}
+            impossible={impossible}
             outOfStep={outOfStep}
             onConfirm={() => go("confirm")}
             onReplan={() => matchPlan("plan")}
@@ -657,6 +667,11 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             labelOf={nameOfColumn}
             stale={stale}
             unconfirmed={saved ? [] : openCodes.map((c) => c.label)}
+            impossible={saved ? [] : impossible}
+            onDecide={() => {
+              onward.current = true;
+              go("confirm");
+            }}
             onConfirmCodes={() => {
               onward.current = true;
               go("confirm");

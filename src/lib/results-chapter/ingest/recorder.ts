@@ -1,5 +1,6 @@
 /** Collects what was changed, what must be asked, and what the user has undone. */
 import type { Cell, CleaningChange, CleaningQuestion } from "../types";
+import { isImpossible } from "./impossible";
 
 /** Points at entries of CleanResult.changes. */
 export interface ChangeRef {
@@ -94,7 +95,8 @@ export class Recorder {
       needsReview: g[0].needsReview ?? false,
     });
     for (const g of groups.values()) {
-      if (g.length <= LIST_LIMIT || g[0].at === null) {
+      // Each impossible value needs an answer of its own.
+      if (g.length <= LIST_LIMIT || g[0].at === null || isImpossible(g[0])) {
         out.push(...g.map(plain));
         continue;
       }

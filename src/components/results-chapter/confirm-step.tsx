@@ -1,8 +1,13 @@
 /** The last things only the resident knows: what the codes mean, and the plan's own questions. */
 import { useId, useState } from "react";
 import { ArrowRight, ArrowsDownUp, CheckCircle } from "@phosphor-icons/react";
-import type { AnalysisPlan, Level } from "@/lib/results-chapter/types";
+import type { Correction } from "@/lib/results-chapter/ingest";
+import { NOT_ANSWERED } from "@/lib/results-chapter/plan/autoplan";
+import type { AnalysisPlan, CleaningChange, Level } from "@/lib/results-chapter/types";
 import { inOrder, inWords, isAboutCodes, isOpen, isUnnamed, type CodedColumn } from "./codes";
+import type { ImpossibleValue } from "./impossible";
+import { ImpossibleValues } from "./impossible-values";
+import { openRoles } from "./planning";
 import { Button, Fold, Notice, plural, Question, StepHeading } from "./ui";
 
 /** Column id → the names given to its codes. */
@@ -19,12 +24,14 @@ export interface ConfirmStepProps {
   onAnswer: (questionId: string, answer: string) => void;
   /** Goes on with everything as it stands; `names` are codes the person named without pressing "This is right". */
   onUse: (names: CodeNames) => void;
+  impossible: ImpossibleValue[];
+  onCorrect: (correction: Correction, label: string, change?: CleaningChange) => void;
 }
 
 const signature = (c: CodedColumn) => JSON.stringify([c.levels, c.doubt]);
 const named = (levels: Level[]) => levels.every((l) => l.label.trim() !== "");
 
-export function ConfirmStep({ coded, questions, answers, busy, problem, onConfirm, onAnswer, onUse }: ConfirmStepProps) {
+export function ConfirmStep({ coded, questions, answers, busy, problem, onConfirm, onAnswer, onUse, impossible, onCorrect }: ConfirmStepProps) {
   const [drafts, setDrafts] = useState<CodeNames>({});
   const [apart, setApart] = useState<string[]>([]);
   const [changing, setChanging] = useState<string[]>([]);
@@ -52,7 +59,10 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
     />
   );
   const aboutCodes = questions.filter(isAboutCodes);
-  const aboutStudy = questions.filter((q) => !isAboutCodes(q));
+  // What the plan could not tell from the sheet stands first, and stays there once it is answered.
+  const roles = questions.filter((q) => q.assumed === NOT_ANSWERED);
+  const aboutStudy = questions.filter((q) => !isAboutCodes(q) && !roles.includes(q));
+  const unsettled = openRoles({ questions }, answers);
 
   const confirm = (columns: CodedColumn[], levels: Level[]) => {
     const names = Object.fromEntries(columns.map((c) => [c.id, levels.map((l) => ({ ...l, label: l.label.trim() }))]));
@@ -76,6 +86,18 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
     <section>
       <StepHeading note="Only you and your guide know these. A wrong answer here can turn a result round.">Before the tests are run</StepHeading>
       {problem && <Notice tone="bad" title="That did not work">{problem}</Notice>}
+
+      {roles.length > 0 && (
+        <div className="rc-block">
+          <h3>{roles.length === 1 ? "One thing only you can say" : "Two things only you can say"}</h3>
+          <p className="rc-small">Your question and your column names do not settle this, so nothing has been chosen for you. The likeliest columns come first.</p>
+          {roles.map((q) => (
+            <Question key={q.id} question={q.question} options={q.options} assumed="" value={answers[q.id] ?? ""} onChange={(answer) => onAnswer(q.id, answer)} />
+          ))}
+        </div>
+      )}
+
+      <ImpossibleValues values={impossible} onCorrect={onCorrect} />
 
       {coded.length + aboutCodes.length > 0 && (
         <div className="rc-block">
@@ -118,13 +140,14 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
         </div>
       )}
 
-      {coded.length + questions.length === 0 && <Notice tone="plain">There is nothing to confirm for this plan.</Notice>}
+      {coded.length + questions.length + impossible.length === 0 && <Notice tone="plain">There is nothing to confirm for this plan.</Notice>}
 
       <div className="rc-next">
         <Button tone="main" busy={busy !== null} onClick={use}>
           {busy ?? "Use these"}
           {!busy && <ArrowRight size={16} aria-hidden />}
         </Button>
+        {unsettled && <p className="rc-small">{unsettled.text}</p>}
         {waiting.length > 0 && (
           <p className="rc-small">
             The codes of {plural(waiting.length, "column")} are not confirmed yet. You can go on, but the results will be marked “Provisional” until they are.
