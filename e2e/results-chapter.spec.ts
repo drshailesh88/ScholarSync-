@@ -104,6 +104,8 @@ test.describe("Results chapter", () => {
     const chapter = page.getByRole("article", { name: "Results chapter" });
     await expect(chapter.getByText("Provisional: a value in the sheet cannot be right").first()).toBeVisible({ timeout: 45_000 });
     await expect(page.getByText("Age 570 (S No 20, row 21)")).toBeVisible();
+    // Under the table itself too: tables are what gets copied into a thesis.
+    await expect(chapter.getByText(/^Provisional: a value in the sheet cannot be right: Age 570/).first()).toBeVisible();
     await page.getByRole("button", { name: "Get the files" }).click();
     const download = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download Word file" }).click();
