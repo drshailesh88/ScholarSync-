@@ -80,7 +80,7 @@
     "@phosphor-icons/react": "^2.1.10",
     "@react-pdf/renderer": "^4.3.2",
     "@scienceicons/react": "^0.0.13",
-    "@sentry/nextjs": "^10.40.0",
+    "@sentry/nextjs": "^10.75.3",
     "@tabler/icons-react": "^3.38.0",
     "@tanstack/react-table": "^8.21.3",
     "@tiptap/core": "^3.19.0",
@@ -143,7 +143,7 @@
     "mammoth": "^1.11.0",
     "mcp-handler": "^1.1.0",
     "mermaid": "^11.12.3",
-    "next": "16.1.6",
+    "next": "16.4.6",
     "next-themes": "^0.4.6",
     "nspell": "^2.1.5",
     "openai": "^6.21.0",
@@ -218,6 +218,9 @@
   "overrides": {
     "editorconfig": {
       "minimatch": "^9.0.8"
+    },
+    "@mapbox/node-pre-gyp": {
+      "tar": "^7.5.24"
     }
   }
 }

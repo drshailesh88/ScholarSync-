@@ -12,7 +12,7 @@ import { getCurrentUserId } from "@/lib/auth";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import {
-  extractDataFromPaper,
+  extractDataFromPaperWithCoverage,
   extractDataFromPaperWithChunks,
   batchExtractData,
   batchExtractDataWithChunks,
@@ -107,21 +107,21 @@ export async function POST(req: Request) {
     const data = parsed.data;
 
     if (data.mode === "single") {
-      const results = await extractDataFromPaper(
+      const { extractions, coverage } = await extractDataFromPaperWithCoverage(
         data.schema as ExtractionField[],
         data.title,
         data.textContent
       );
-      return NextResponse.json({ extractions: results });
+      return NextResponse.json({ extractions, coverage });
     }
 
     if (data.mode === "single-fulltext") {
-      const { extractions, chunks } = await extractDataFromPaperWithChunks(
+      const { extractions, chunks, coverage } = await extractDataFromPaperWithChunks(
         data.schema as ExtractionField[],
         data.title,
         data.paperId
       );
-      return NextResponse.json({ extractions, chunks });
+      return NextResponse.json({ extractions, chunks, coverage });
     }
 
     if (data.mode === "batch-fulltext") {
