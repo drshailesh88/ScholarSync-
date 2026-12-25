@@ -12,6 +12,11 @@ import {
   Compass,
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
+import {
+  buildStudioDocxRequest,
+  docxFileName,
+  fetchStudioDocx,
+} from "@/components/export/studio-docx";
 import { SaveIndicator } from "@/components/studio/SaveIndicator";
 import { TiptapEditor } from "@/components/editor/tiptap-editor";
 import { KeyboardShortcutsDialog } from "@/components/editor/KeyboardShortcutsDialog";
@@ -749,23 +754,24 @@ function StudioContent() {
 
   const handleExportDocx = async () => {
     setShowMoreMenu(false);
-    const content = getEditorContent();
-    if (!content) return;
+    const editor = editorRef.current;
+    if (!editor || editor.isDestroyed) return;
 
     try {
-      const res = await fetch("/api/export/docx", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: docTitle, content }),
+      const { references, citationStyle } = useReferenceStore.getState();
+      const request = await buildStudioDocxRequest({
+        title: docTitle,
+        document: editor.getJSON(),
+        references,
+        citationStyle,
       });
+      const blob = await fetchStudioDocx("/api/export/docx", request);
+      if (!blob) return;
 
-      if (!res.ok) return;
-
-      const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${docTitle.replace(/[^a-zA-Z0-9]/g, "_")}.doc`;
+      a.download = docxFileName(docTitle);
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
