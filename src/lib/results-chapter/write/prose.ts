@@ -168,6 +168,7 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
   };
   for (const o of outputs) {
     [o.spec.title, o.spec.objective ?? "", o.spec.rationale ?? ""].forEach(addText);
+    if (o.spec.type === "regression" && o.spec.select) addText(String(o.spec.select.below));
     for (const { result } of o.results) {
       if (result.status === "ok") visit(result, "");
       else { addText(result.refusal ?? ""); visit(result.details.sample, ""); }
@@ -226,7 +227,7 @@ export function checkProse(text: string, outputs: readonly AnalysisOutput[], cle
     if (stem || (tail && !/^(st|nd|rd|th)$/.test(tail))) {
       // Part of a name such as HbA1c or CD4: the whole word must be known.
       const word = `${stem}${token}${tail}`.toLowerCase();
-      if (words.has(word) || words.has(word.replace(/-/g, " "))) continue;
+      if (words.has(word) || words.has(word.replace(/-/g, " ")) || said.includes(word)) continue;
       if (!stem.endsWith("-") && !tail.startsWith("-")) { add(token, at, `"${stem}${token}${tail}" does not appear in the results.`); continue; }
     }
     const ref = /\b(tables?|figures?)\s+(?:\d+\s*(?:,|and|to|-)\s*)*$/i.exec(before);
@@ -251,7 +252,8 @@ export function checkProse(text: string, outputs: readonly AnalysisOutput[], cle
     const ps = [...s.matchAll(/\bP\s*([=<])\s*(0?\.\d+)/gi)];
     if (ps.length !== 1) continue;
     const p = Number(ps[0][2]) - (ps[0][1] === "<" ? 1e-9 : 0);
-    const negative = /\b(?:not|no|non-?|without|neither|nor)\b[^,;]*\bsignifican/i.test(s) || /\b(?:non-?significant|insignificant)/i.test(s);
+    // "Outcome without treatment differed significantly" is a positive claim, so the word must be near.
+    const negative = /\b(?:(?:not|none|neither|nor|no)\s+(?:\S+\s+){0,6}|without\s+(?:\S+\s+)?)(?:\w+ly\s+)?significan/i.test(s) || /\b(?:non-?significant|insignificant)/i.test(s);
     const positive = !negative && /\bsignifican/i.test(s);
     if (positive && !isSignificant(p)) add(ps[0][0], m.index, "The sentence says significant, but its P value is 0.05 or more.");
     if (negative && isSignificant(p)) add(ps[0][0], m.index, "The sentence says not significant, but its P value is below 0.05.");

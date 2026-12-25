@@ -207,6 +207,7 @@ class Parser {
   }
 
   private compare(op: BinaryOp, l0: Expr, r0: Expr, pos: number): Expr {
+    this.notNa(l0, r0, pos);
     let l = l0;
     let r = r0;
     l = this.matchLevel(l, r);
@@ -276,6 +277,11 @@ class Parser {
     if (!this.isOp("^")) return base;
     const pos = this.next().pos;
     return this.arith("^", base, this.guard(() => this.unary()), pos);
+  }
+
+  /** Nothing is ever equal to a missing value, so "x == NA" would quietly be missing for everyone. */
+  private notNa(l: Expr, r: Expr, pos: number): void {
+    if (l.kind === "na" || r.kind === "na") throw new ExpressionError("To ask whether a value is missing, write is_missing(x) or not is_missing(x).", pos);
   }
 
   private arith(op: BinaryOp, left: Expr, right: Expr, pos: number): Expr {

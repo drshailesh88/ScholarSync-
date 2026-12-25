@@ -4,17 +4,19 @@
  * significance comes from the P value beside it.
  */
 import type { Column, Dataset, Estimate, Interval, Level, StatResult } from "../types";
-import { columnOf, eventLabel, isYesNo, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, okResult, predictorsOf, resultOf, selectionOf, type Finished, type SpecOf } from "../run/context";
 import { CHANGE, correlationPairs, pairKey } from "../run/measures";
+import { wholeP } from "../run/models";
+import { rocModel } from "../run/rocModels";
 import { describeFilters } from "../run/prepare";
 import type { Sample } from "../run/runAnalysis";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
 import { statisticText } from "./cells";
 import { ciText, formatNumber, limitsText, inSentence, intervalDigits, isSignificant, listText, pText, wasOrWere, withUnit } from "./format";
 import { digitsFor, pairRows } from "./groupTables";
-import { changeOf, COEFFICIENT, isMixed, mixedDetails, type MixedContrast, type RmEffectRow } from "./measureTables";
+import { changeOf, COEFFICIENT, groupParts, isMixed, mixedDetails, type MixedContrast, type RmEffectRow } from "./measureTables";
 import { cutText, digitsForEffect, effectName, effectOf, regressionDetails, rocDetails, rowFor } from "./modelTables";
-import { eventName, survivalGroups, timeUnitOf, type PairwiseLogRank } from "./survivalTables";
+import { eventName, personTime, rateDigits, ratesOf, survivalGroups, timeUnitOf, type PairwiseLogRank } from "./survivalTables";
 
 const count = (n: number): string => formatNumber(n, "count");
 const patients = (n: number): string => `${count(n)} patient${n === 1 ? "" : "s"}`;
@@ -27,8 +29,6 @@ function interval(ci: Interval | undefined, digits: number): string[] {
 }
 const evidence = (r: StatResult): string[] => [...(r.statistic ? [statisticText(r).replace(/ \(df (.+)\)$/, ", df $1")] : []), ...(r.p === undefined ? [] : [pText(r.p)])];
 const inBrackets = (parts: string[]): string => (parts.length ? ` (${parts.join("; ")})` : "");
-const flipped = (e: Pick<Estimate, "value" | "ci">): { value: number; ci?: Interval } =>
-  e.value < 0 ? { value: -e.value, ...(e.ci ? { ci: { ...e.ci, low: -e.ci.high, high: -e.ci.low } } : {}) } : { value: e.value, ...(e.ci ? { ci: e.ci } : {}) };
 function amount(e: { value: number; ci?: Interval }, digits: number, unit?: string): { value: string; ci: string[] } {
   const d = intervalDigits(e.value, e.ci, digits);
   return { value: withUnit(formatNumber(e.value, "decimal", d), unit), ci: interval(e.ci, d) };
@@ -38,6 +38,7 @@ function centre(g: NumericGroup, style: NumericSummaryDetails["style"], digits: 
   const s = g.summary;
   if (!s) return "not recorded";
   const f = (v: number) => formatNumber(v, "decimal", digits);
+  if (s.n === 1) return withUnit(f(s.median), unit);
   if (style === "median_iqr") return `${withUnit(f(s.median), unit)} (IQR ${f(s.q1)} to ${f(s.q3)})`;
   const spread = style === "mean_se" ? s.se : s.sd;
   return withUnit(`${f(s.mean)}${spread === null ? "" : ` ± ${f(spread)}`}`, unit);
@@ -53,7 +54,7 @@ const shareIn = (c: { count: number; percent: number | null }, n: number): strin
 const among = (part: string, name: string): string => (/^patients | patients$/.test(name) ? `${part} ${name}` : `${part} in ${name}`);
 /** Counts in each group. With yes/no groups the condition is named once: "… patients without asthma and … patients with it". */
 function amongEach(parts: string[], names: string[], group: Column, levels: Level[]): string {
-  if (names.length === 2 && isYesNo(levels) && names[0].startsWith("patients without")) return `${among(parts[0], names[0])} and ${parts[1]} patients with ${wasOrWere(group.label) === "were" ? "them" : "it"}`;
+  if (names.length === 2 && isPlainYesNo(levels) && names[0].startsWith("patients without")) return `${among(parts[0], names[0])} and ${parts[1]} patients with ${wasOrWere(group.label) === "were" ? "them" : "it"}`;
   // "52 of 96 patients (54.2%) in the White group, 9 of 25 (36.0%) in the Black group": the first says what is counted.
   return listText(parts.map((s, i) => among(i === 0 && !/^patients | patients$/.test(names[0]) ? s.replace(" (", " patients (") : s, names[i])));
 }
@@ -62,9 +63,9 @@ function amongEach(parts: string[], names: string[], group: Column, levels: Leve
 const CODE = /^(?:[\d.]+|[IVX]+[a-c]?)$/;
 
 /** "patients with hypertension" for yes/no groups, "the Drug group" for the rest. */
-function groupPhrase(data: Dataset, group: Column, label: string): string {
+export function groupPhrase(data: Dataset, group: Column, label: string): string {
   const levels = levelsOf(data, group);
-  if (isYesNo(levels)) return `patients ${label === levels[1].label ? "with" : "without"} ${inSentence(group.label)}`;
+  if (isPlainYesNo(levels)) return `patients ${label === levels[1].label ? "with" : "without"} ${inSentence(group.label)}`;
   if (/^(fe)?male$/i.test(label.trim())) return `${label.trim().toLowerCase()} patients`;
   if (CODE.test(label.trim())) return `patients with ${levelName(group, label)}`;
   return /group$/i.test(label) ? `the ${label}` : `the ${label} group`;
@@ -84,12 +85,20 @@ export function nameOf(f: Finished, key: string): string {
   if (key === "multi") return "The multivariable model";
   if (key.startsWith("uni_") && column) return `The univariable model for ${inSentence(column.label)}`;
   if (key === "logrank" || key === "km") return "The survival analysis";
+  if (key === "rates") return "The event rate";
+  const part = /^(.+?)__(.+?)__in_g\d+$/.exec(key);
+  if (part) {
+    const [x, y] = [part[1], part[2]].map((k) => inSentence(columnOf(f.data, k).label));
+    return `The correlation between ${x} and ${y} in ${groupParts(f.results, `${part[1]}__${part[2]}`).find((g) => g.r === resultOf(f.results, key))?.label ?? "one group"}`;
+  }
   if (column) return column.label;
   return f.spec.title ? `"${f.spec.title}"` : "This analysis";
 }
+/** "The multivariable model is not reported." */
+export const notReported = (name: string): string => `${capital(name)} ${!name.startsWith("The ") && wasOrWere(name) === "were" ? "are" : "is"} not reported.`;
 /** Sentences about results the engine declined to give. */
 export function refusalSentences(f: Finished): string[] {
-  return f.results.filter((r) => r.result.status === "refused").map((r) => `${capital(nameOf(f, r.key))} is not reported. ${firstSentence(r.result.refusal ?? "")}`);
+  return f.results.filter((r) => r.result.status === "refused").map((r) => `${notReported(nameOf(f, r.key))} ${firstSentence(r.result.refusal ?? "")}`);
 }
 export function sampleOf(f: Pick<Finished, "results">): Sample | undefined {
   return f.results[0]?.result.details.sample as Sample | undefined;
@@ -116,10 +125,14 @@ export function narrate(f: Finished): string[] {
 }
 
 // ── Describing ─────────────────────────────────────────────────────────────
+const MANY = 15, TOLD = 12;
 function describeText({ spec, data, results }: Finished<SpecOf<"describe">>): string[] {
   const sentences: string[] = [];
   const yes: string[] = [];
-  for (const id of new Set(spec.variables)) {
+  const ids = [...new Set(spec.variables)];
+  // A paragraph can carry about a dozen characteristics; the table has them all.
+  const told = ids.length > MANY ? ids.slice(0, TOLD) : ids;
+  for (const id of told) {
     const column = columnOf(data, id);
     const d = summaryDetails(okResult(results, id));
     if (!d) continue;
@@ -134,31 +147,42 @@ function describeText({ spec, data, results }: Finished<SpecOf<"describe">>): st
       continue;
     }
     const levels = levelsOf(data, column);
-    if (isYesNo(levels)) { yes.push(`${inSentence(eventLabel(column, levels[1]))} in ${shareOf(d.overall.counts[1], d.overall.n)}`); continue; }
+    if (isPlainYesNo(levels)) { yes.push(`${inSentence(eventLabel(column, levels[1]))} in ${shareOf(d.overall.counts[1], d.overall.n)}`); continue; }
     const seen = d.overall.counts.filter((c) => c.count > 0);
     const many = seen.length > 8;
     const shown = many ? [...seen].sort((a, b) => b.count - a.count).slice(0, 3) : seen;
     sentences.push(`${capital(column.label)} ${wasOrWere(column.label)} ${many ? "most often " : ""}${listText(shown.map((c, i) => `${c.label} in ${i ? share(c) : shareOf(c, d.overall.n)}`))}.`);
   }
   if (yes.length) sentences.push(`The records showed ${listText(yes)}.`);
+  if (told.length < ids.length) sentences.push("The other characteristics are given in the table.");
   return [[`The characteristics of the ${patients(data.rows.length)} are shown in ${tableRef(`${spec.id}_table`)}.`, ...sentences].join(" ")];
 }
 
+const DIFFERENCE = /^(mean_difference|hodges_lehmann)$/;
+
 // ── Comparing groups ───────────────────────────────────────────────────────
-function compareText({ spec, data, results }: Finished<SpecOf<"compare_groups">>): string[] {
+function compareText({ spec, data, results, primary }: Finished<SpecOf<"compare_groups">>): string[] {
   const group = columnOf(data, spec.group);
   const ids = [...new Set(spec.variables)];
   const first = ids.map((id) => summaryDetails(resultOf(results, `${id}_summary`))).find((d) => d !== null);
   if (!first) return [];
   const names = first.groups.map((g) => groupPhrase(data, group, g.label));
-  const lead = `${tableRef(`${spec.id}_table`)} compares ${listText(first.groups.map((g, i) => `${names[i]} (n = ${count(g.size)})`))}.`;
+  const direction = names.length === 2 && ids.some((id) => okResult(results, id)?.estimates.some((e) => DIFFERENCE.test(e.name)))
+    ? ` Every difference is given as ${names[1]} minus ${names[0]}.` : "";
+  const lead = `${tableRef(`${spec.id}_table`)} compares ${listText(first.groups.map((g, i) => `${names[i]} (n = ${count(g.size)})`))}.${direction}`;
   const tested = ids.flatMap((id) => { const r = okResult(results, id); return r ? [{ id, column: columnOf(data, id), r }] : []; });
   const yes = tested.filter((t) => isSignificant(t.r.p));
   const no = tested.filter((t) => !isSignificant(t.r.p));
   const inFull = tested.length <= 4;
-  const sentences = (inFull ? tested : yes).map((t) => variableSentence(t.id, t.column, t.r, data, names, results, group));
+  const withP = (list: typeof tested, word: "and" | "or"): string => listText(list.map((t) => `${inSentence(t.column.label)} (${pText(t.r.p ?? 1)})`), word);
+  // The main outcome is never the one left to the list.
+  const main = yes.filter((t) => t.id === primary);
+  const full = inFull ? tested : yes.length > MANY ? [...main, ...yes.filter((t) => t.id !== primary)].slice(0, TOLD) : yes;
+  const sentences = full.map((t) => variableSentence(t.id, t.column, t.r, data, names, results, group));
+  const more = inFull ? [] : yes.filter((t) => !full.includes(t));
+  if (more.length) sentences.push(`Significant differences were also found in ${withP(more, "and")}.`);
   if (!inFull && no.length)
-    sentences.push(`No significant difference between the groups was found in ${listText(no.map((t) => `${inSentence(t.column.label)} (${pText(t.r.p ?? 1)})`), "or")}.`);
+    sentences.push(no.length > MANY ? "No significant difference between the groups was found in the other variables, whose P values are given in the table." : `No significant difference between the groups was found in ${withP(no, "or")}.`);
   const out = [[lead, ...sentences].join(" ")];
   const after = ids.flatMap((id) => {
     const r = okResult(results, `${id}_posthoc`);
@@ -175,21 +199,23 @@ function variableSentence(id: string, column: Column, r: StatResult, data: Datas
   if (!d) return "";
   if (d.kind === "numeric") {
     const digits = digitsFor(data, column, d.style === "median_iqr" ? d.overall.summary?.iqr : d.overall.summary?.sd);
-    const opening = `The ${middleName(d.style)} ${label} ${wasOrWere(label)} ${listText(d.groups.map((g, i) => `${centre(g, d.style, digits, column.unit)} in ${names[i]}`))}`;
+    const none = names.filter((_, i) => !d.groups[i].summary);
+    const nobody = none.length ? ` (nobody in ${listText(none, "or")} had a recorded value)` : "";
+    const opening = `The ${middleName(d.style)} ${label} ${wasOrWere(label)} ${listText(d.groups.flatMap((g, i) => (g.summary ? [`${centre(g, d.style, digits, column.unit)} in ${names[i]}`] : [])))}${nobody}`;
     if (d.groups.length > 2)
       return `${opening}; ${yes ? "the groups differed significantly" : "no significant difference between the groups was found"}${inBrackets(evidence(r))}.`;
-    const e = r.estimates.find((x) => x.name === "mean_difference" || x.name === "hodges_lehmann");
-    const size = e ? amount(flipped(e), digits, column.unit) : null;
+    const e = r.estimates.find((x) => DIFFERENCE.test(x.name));
+    const size = e ? amount(e, digits, column.unit) : null;
     const bracket = inBrackets([...(size ? [`${e?.name === "mean_difference" ? "mean difference" : "median difference"} ${size.value}`, ...size.ci] : []), ...evidence(r)]);
     if (!yes) return `${opening}; the difference was not statistically significant${bracket}.`;
     // Ranks can differ while the medians are equal, so the direction comes from the test's own estimate.
-    const sign = e && Math.abs(e.value) > 1e-9 ? e.value : middle(d.groups[0], d.style) - middle(d.groups[1], d.style);
+    const sign = e && Math.abs(e.value) > 1e-9 ? e.value : middle(d.groups[1], d.style) - middle(d.groups[0], d.style);
     if (sign === 0) return `${opening}; the distributions differed significantly${bracket}.`;
-    return `${opening}; values were significantly higher in ${names[sign > 0 ? 0 : 1]}${bracket}.`;
+    return `${opening}; values were significantly ${sign > 0 ? "higher" : "lower"} in ${names[1]}${bracket}.`;
   }
   const levels = levelsOf(data, column);
   if (levels.length === 2) {
-    const shown = isYesNo(levels) ? `${capital(eventLabel(column, levels[1]))} ${wasOrWere(eventLabel(column, levels[1]))} recorded in` : `${capital(column.label)} ${wasOrWere(label)} ${levels[1].label} in`;
+    const shown = isPlainYesNo(levels) ? `${capital(eventLabel(column, levels[1]))} ${wasOrWere(eventLabel(column, levels[1]))} recorded in` : `${capital(column.label)} ${wasOrWere(label)} ${levels[1].label} in`;
     const values = amongEach(d.groups.map((g) => shareIn(g.counts[1], g.n)), names, group, levelsOf(data, group));
     // With an empty cell the ratio rests on an added half patient: the counts say it better.
     const empty = d.groups.some((g) => g.counts.some((c) => c.count === 0));
@@ -207,12 +233,12 @@ function variableSentence(id: string, column: Column, r: StatResult, data: Datas
 function largestGap(label: string, groups: CategoryGroup[], names: string[]): string {
   let best = { gap: 0, at: 0 };
   groups[0]?.counts.forEach((_, i) => {
-    const p = groups.map((g) => g.counts[i]?.percent ?? 0);
+    const p = groups.flatMap((g) => g.counts[i]?.percent ?? []);
     const gap = Math.max(...p) - Math.min(...p);
     if (gap > best.gap) best = { gap, at: i };
   });
   if (best.gap === 0) return "";
-  return `: ${label} ${wasOrWere(label)} ${groups[0].counts[best.at].label} in ${listText(groups.map((g, i) => `${formatNumber(g.counts[best.at].percent, "percent")}% of ${names[i]}`))}`;
+  return `: ${label} ${wasOrWere(label)} ${groups[0].counts[best.at].label} in ${listText(groups.flatMap((g, i) => (g.counts[best.at].percent === null ? [] : [`${formatNumber(g.counts[best.at].percent, "percent")}% of ${names[i]}`])))}`;
 }
 const differences = (n: number): string => (n === 1 ? "only significant difference" : "significant differences");
 function pairSentence(column: Column, group: Column, r: StatResult, data: Dataset): string {
@@ -221,8 +247,9 @@ function pairSentence(column: Column, group: Column, r: StatResult, data: Datase
   const label = inSentence(column.label);
   if (!found.length) return `For ${label}, none of the pairwise comparisons was significant after correction.`;
   const each = found.map((p) => {
-    const e = p.difference !== undefined ? amount(flipped({ value: p.difference, ci: p.ci }), digitsFor(data, column, p.ci ? (p.ci.high - p.ci.low) / 2 : 0), column.unit) : null;
-    return `${levelName(group, p.a)} and ${levelName(group, p.b)}${inBrackets([...(e ? [`difference ${e.value}`, ...e.ci] : []), `adjusted ${pText(p.pAdjusted ?? p.p ?? 1)}`])}`;
+    const e = p.difference !== undefined ? amount({ value: p.difference, ci: p.ci }, digitsFor(data, column, p.ci ? (p.ci.high - p.ci.low) / 2 : 0), column.unit) : null;
+    // The pair is stored later group first, which is also the direction of its difference.
+    return `${levelName(group, p.b)} and ${levelName(group, p.a)}${inBrackets([...(e ? [`${levelName(group, p.a)} minus ${levelName(group, p.b)}: ${e.value}`, ...e.ci] : []), `adjusted ${pText(p.pAdjusted ?? p.p ?? 1)}`])}`;
   });
   return `For ${label}, the ${differences(each.length)} after correction ${each.length === 1 ? "was" : "were"} between ${listText(each)}.`;
 }
@@ -294,8 +321,18 @@ function pairedText({ spec, data, results }: Finished<SpecOf<"paired">>): string
   const change = okResult(results, CHANGE);
   const changed = summaryDetails(okResult(results, `${CHANGE}_summary`));
   if (change && changed?.kind === "numeric")
-    out.push(`The ${changed.style === "median_iqr" ? "median" : "mean"} change from ${inSentence(columns[0].label)} to ${inSentence(columns[columns.length - 1].label)} was ${listText(changed.groups.map((g, i) => `${centre(g, changed.style, digits, unit)} in ${names[i]}`))}; ${isSignificant(change.p) ? "the change differed significantly between the groups" : "no significant difference in the change was found between the groups"}${inBrackets(evidence(change))}.`);
+    out.push(`The ${changed.style === "median_iqr" ? "median" : "mean"} change from ${inSentence(columns[0].label)} to ${inSentence(columns[columns.length - 1].label)} was ${listText(changed.groups.map((g, i) => `${centre(g, changed.style, digits, unit)} in ${names[i]}`))}; ${isSignificant(change.p) ? "the change differed significantly between the groups" : "no significant difference in the change was found between the groups"}${inBrackets(evidence(change))}.${bothRight(between, change)}`);
   return out;
+}
+
+/** Why the course over time and the change from first to last may seem to disagree. */
+function bothRight(between: StatResult | undefined, change: StatResult): string {
+  if (between?.method !== "rm_anova") return "";
+  const [course, ends] = [isSignificant(between.p), isSignificant(change.p)];
+  if (course === ends) return "";
+  return course
+    ? " Both results can be right: the group × time test follows the whole course, whereas the change uses only the first and last measurements and does not see a difference that came and went between them."
+    : " Both results can be right: the change uses only the first and last measurements, whereas the group × time test spreads the same difference over every occasion.";
 }
 
 function mixedText(spec: SpecOf<"paired">, data: Dataset, r: StatResult, names: string[], digits: number, unit?: string): string {
@@ -321,16 +358,27 @@ function mixedText(spec: SpecOf<"paired">, data: Dataset, r: StatResult, names: 
 
 // ── Correlation ────────────────────────────────────────────────────────────
 function correlationText({ spec, data, results }: Finished<SpecOf<"correlation">>): string[] {
-  const all = correlationPairs(spec).flatMap(([x, y]) => { const r = okResult(results, pairKey(x, y)); return r ? [{ x: inSentence(columnOf(data, x).label), y: inSentence(columnOf(data, y).label), r, e: r.estimates[0] }] : []; });
+  const all = correlationPairs(spec).flatMap(([x, y]) => { const r = okResult(results, pairKey(x, y)); return r ? [{ key: pairKey(x, y), x: inSentence(columnOf(data, x).label), y: inSentence(columnOf(data, y).label), r, e: r.estimates[0] }] : []; });
   if (!all.length) return [];
   const bracket = (r: StatResult, e: Estimate): string => {
     const a = amount(e, 2);
     return inBrackets([`${COEFFICIENT[r.method].symbol} = ${a.value}`, ...a.ci, pText(r.p ?? 1), `n = ${count(r.n)}`]);
   };
   const strength = (v: number): string => (Math.abs(v) < 0.3 ? "weak" : Math.abs(v) < 0.7 ? "moderate" : "strong");
+  const by = spec.by ? columnOf(data, spec.by) : null;
+  const inside = (key: string): string => {
+    const parts = groupParts(results, key).filter((g) => g.r.status === "ok");
+    if (!by || !parts.length) return "";
+    const yes = parts.filter((g) => isSignificant(g.r.p)), no = parts.filter((g) => !isSignificant(g.r.p));
+    const say = (g: (typeof parts)[number]): string => `${groupPhrase(data, by, g.label)}${bracket(g.r, g.r.estimates[0])}`;
+    return [
+      yes.length ? ` Within groups, the correlation was significant in ${listText(yes.map(say))}.` : "",
+      no.length ? ` ${yes.length ? "It was not significant" : "Within groups, no significant correlation was found"} in ${listText(no.map(say), "or")}.` : "",
+    ].join("");
+  };
   const sentences = all.map((p) => (isSignificant(p.r.p)
     ? `There was a significant ${strength(p.e.value)} ${p.e.value > 0 ? "positive" : "negative"} correlation between ${p.x} and ${p.y}${bracket(p.r, p.e)}.`
-    : `No significant correlation was found between ${p.x} and ${p.y}${bracket(p.r, p.e)}.`));
+    : `No significant correlation was found between ${p.x} and ${p.y}${bracket(p.r, p.e)}.`) + inside(p.key));
   return [[`The ${all.length === 1 ? "correlation is" : "correlations are"} shown in ${tableRef(`${spec.id}_table`)}.`, ...sentences].join(" ")];
 }
 
@@ -338,7 +386,8 @@ function correlationText({ spec, data, results }: Finished<SpecOf<"correlation">
 const singular = (unit: string): string => (/^(year|month|week|day|hour|minute)s$/i.test(unit) ? unit.slice(0, -1) : unit);
 
 function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>): string[] {
-  const predictors = [...new Set(spec.predictors)];
+  const predictors = predictorsOf(spec);
+  const selection = selectionOf(results);
   const outcome = columnOf(data, spec.outcome);
   const multi = okResult(results, "multi");
   const unis = predictors.flatMap((id) => { const r = okResult(results, `uni_${id}`); return r ? [{ id, r }] : []; });
@@ -364,11 +413,7 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
     return `${inSentence(column.label)} (${(t.levels ?? []).filter((l) => l.value !== t.reference?.value).map((l) => one(l.value)).filter(Boolean).join("; ")})`;
   };
   // A variable with several categories is judged as a whole; the others by the P value printed beside them.
-  const pOf = (r: StatResult, id: string): number => {
-    const t = term(r, id);
-    if (t && t.df > 1) return t.p ?? 1;
-    return regressionDetails(r).coefficients.find((c) => c.term === id)?.p ?? t?.p ?? 1;
-  };
+  const pOf = (r: StatResult, id: string): number => wholeP(r, id) ?? 1;
   const none = (r: (id: string) => StatResult, ids: string[]): string => listText(ids.map((id) => `${inSentence(columnOf(data, id).label)} (${pText(pOf(r(id), id))})`), "or");
   const out: string[] = [];
   const lead = `Factors related to ${inSentence(outcome.label)} are shown in ${tableRef(`${spec.id}_table`)}.`;
@@ -382,8 +427,14 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
       no.length ? `${yes.length ? "No" : "On univariable analysis, no"} significant association was found with ${none(of, no.map((u) => u.id))}.` : "",
     ].filter(Boolean).join(" "));
   }
+  const named = (ids: { id: string }[]): string => listText(ids.map((e) => inSentence(columnOf(data, e.id).label)));
   if (multi) {
     const d = regressionDetails(multi);
+    const by = selection?.entered.filter((e) => !e.kept) ?? [], kept = selection?.entered.filter((e) => e.kept) ?? [];
+    const screen = selection ? [
+      by.length ? `The ${by.length === 1 ? "factor" : "factors"} with a univariable P value below ${selection.below} (${named(by)}) ${by.length === 1 ? "was" : "were"} entered in the multivariable model.` : `No factor had a univariable P value below ${selection.below}.`,
+      kept.length ? `${capital(named(kept))} ${kept.length === 1 ? "was" : "were"} entered whatever ${kept.length === 1 ? "its P value" : "their P values"}.` : "",
+    ].filter(Boolean) : [];
     const inModel = predictors.filter((id) => d.terms.some((t) => t.id === id));
     const single = inModel.length === 1;
     const no = inModel.filter((id) => !isSignificant(pOf(multi, id)));
@@ -397,6 +448,7 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
     });
     out.push([
       ...(unis.length ? [] : [lead]),
+      ...screen,
       `${single ? "The model" : "The multivariable model"} included ${patients(multi.n)}${d.events !== undefined ? ` and ${count(d.events)} event${d.events === 1 ? "" : "s"}` : ""}.`,
       ...yes,
       no.length ? `${single ? "No" : "After adjustment, no"} significant association was found with ${none(() => multi, no)}.` : "",
@@ -446,9 +498,21 @@ function survivalText({ spec, data, results }: Finished<SpecOf<"survival">>): st
   const out = [[
     `The event studied was ${happened}. It occurred in ${groups.length === 1 ? shareOf(share100(groups[0]), groups[0].n) : group ? amongEach(groups.map((g) => shareIn(share100(g), g.n)), names, group, levelsOf(data, group)) : ""} (${tableRef(`${spec.id}_table`)}).`,
     ...(groups.every((g) => g.medianFollowUp.value !== null) ? [`Median follow-up was ${listText(groups.map((g, i) => `${time(g.medianFollowUp.value ?? 0)}${where(i)}`))}.`] : []),
-    `${death ? "Median survival" : "The median time to the event"} was ${listText(medians)}.`,
+    `${death ? "Median survival" : "The median time to the event"} was ${groups.length > 1 && groups.every((g) => g.median.value === null) ? "not reached in any group" : listText(medians)}.`,
     ...groups[0].at.map((a, k) => `At ${unit ? "" : "time "}${time(a.time)}, ${death ? "estimated survival" : "the estimated proportion free of the event"} was ${listText(groups.map((g, i) => `${g.at[k].survival === null ? "not estimable" : `${formatNumber(g.at[k].survival, "proportion")}%`}${where(i)}`))}.`),
   ].join(" ")];
+  const rates = okResult(results, "rates");
+  if (rates) {
+    const { per, groups: lines } = ratesOf(rates);
+    const each = lines.map((g, i) => {
+      const e = rates.estimates[i];
+      const d = rateDigits(e.value);
+      const everyone = lines.length > 1 && i === lines.length - 1;
+      return `${formatNumber(e.value, "decimal", d)}${inBrackets(e.ci ? [`95% CI ${ciText(e.ci, d)}`] : [])}${lines.length === 1 ? "" : everyone ? " overall" : ` in ${names[i]}`}`;
+    });
+    const total = lines[lines.length - 1];
+    out.push(`There ${total.events === 1 ? "was 1 event" : `were ${count(total.events)} events`} in ${plain(total.time)} ${personTime(unit)} of follow-up (${tableRef(`${spec.id}_rates`)}). The event rate per ${count(per)} ${personTime(unit)} was ${listText(each)}.`);
+  }
   const test = okResult(results, "logrank");
   if (!test) return out;
   const parts = [`${isSignificant(test.p) ? "The survival curves differed significantly between the groups" : "No significant difference in survival was found between the groups"} (log-rank test: ${evidence(test).join("; ")}).`];
@@ -477,23 +541,28 @@ function rocText({ spec, data, results }: Finished<SpecOf<"roc">>): string[] {
   const outcome = columnOf(data, spec.outcome);
   const target = isYesNo(levelsOf(data, outcome)) ? inSentence(outcome.label) : `${inSentence(outcome.label)} (${shown[0].d.event.label})`;
   const one = shown.length === 1;
+  /** "the clinical model" for a model, "age" for a marker. */
+  const called = (id: string): string => { const { label } = columnOf(data, id); return rocModel(okResult(results, id)) && /model$/i.test(label) ? `the ${inSentence(label)}` : inSentence(label); };
   const first = shown.map(({ column, r }) => {
     const auc = pick(r, "auc") ?? r.estimates[0];
-    return `For ${inSentence(column.label)}, the AUC for ${target} was ${formatNumber(auc.value, "decimal", 3)}${inBrackets([...interval(auc.ci, 3), pText(auc.p ?? 1)])}, which was ${isSignificant(auc.p) ? "" : "not "}significantly ${auc.value < 0.5 ? "different from" : "better than"} chance.`;
+    const model = rocModel(r);
+    return `${model ? `For ${called(column.id)}, a logistic regression model of ${listText(model.predictors.map((id) => inSentence(columnOf(data, id).label)))}` : `For ${inSentence(column.label)}`}, the AUC for ${target} was ${formatNumber(auc.value, "decimal", 3)}${inBrackets([...interval(auc.ci, 3), pText(auc.p ?? 1)])}, which was ${isSignificant(auc.p) ? "" : "not "}significantly ${auc.value < 0.5 ? "different from" : "better than"} chance.`;
   });
   const out = [[`The ${one ? "area" : "areas"} under the ROC curve${one ? "" : "s"} (AUC) ${one ? "is" : "are"} shown in ${tableRef(`${spec.id}_table`)}.`, ...first].join(" ")];
+  const models = shown.filter((x) => rocModel(x.r));
+  if (models.length) out[0] += ` ${models.length === 1 ? "The model was" : "The models were"} tested on the patients ${models.length === 1 ? "it was" : "they were"} fitted to, without cross-validation, so this is apparent performance and is likely to be lower in new patients.`;
   const cuts = shown.flatMap(({ column, r, d }) => {
     if (!d.cutoff) return [];
     const [ppv, npv] = [pick(r, "ppv"), pick(r, "npv")];
-    return [`For ${inSentence(column.label)}, a value of ${withUnit(cutText(d, d.cutoff), column.unit)} had a sensitivity of ${pct(pick(r, "sensitivity"))} and a specificity of ${pct(pick(r, "specificity"))}${ppv && npv ? `, with positive and negative predictive values of ${formatNumber(ppv.value, "proportion")}% and ${formatNumber(npv.value, "proportion")}%` : ""}.`];
+    return [`For ${called(column.id)}, ${rocModel(r) ? "a predicted risk" : "a value"} of ${withUnit(cutText(d, d.cutoff), column.unit)} had a sensitivity of ${pct(pick(r, "sensitivity"))} and a specificity of ${pct(pick(r, "specificity"))}${ppv && npv ? `, with positive and negative predictive values of ${formatNumber(ppv.value, "proportion")}% and ${formatNumber(npv.value, "proportion")}%` : ""}.`];
   });
   if (cuts.length) out.push([`The performance at the ${typeof spec.cutoff === "number" ? "stated cut-off" : "best cut-off, chosen by the Youden index,"} is shown in ${tableRef(`${spec.id}_cutoffs`)}.`, ...cuts].join(" "));
   const compared = okResult(results, "compare");
   if (compared) {
     const pairs = (compared.details.pairs ?? []) as { a: string; b: string }[];
     const gaps = compared.estimates.slice(shown.length);
-    const list = pairs.flatMap((p, i) => { const e = gaps[i]; return e ? [{ names: `${inSentence(columnOf(data, p.a).label)} and ${inSentence(columnOf(data, p.b).label)}`, e: flipped(e), p: e.p ?? 1 }] : []; });
-    const say = (x: (typeof list)[number]): string => `${x.names}${inBrackets([`difference ${formatNumber(x.e.value, "decimal", 3)}`, ...interval(x.e.ci, 3), pText(x.p)])}`;
+    const list = pairs.flatMap((p, i) => { const e = gaps[i]; return e ? [{ names: `${called(p.a)} and ${called(p.b)}`, e, p: e.p ?? 1 }] : []; });
+    const say = (x: (typeof list)[number]): string => `${x.names}${inBrackets([`first minus second: ${formatNumber(x.e.value, "decimal", 3)}`, ...interval(x.e.ci, 3), pText(x.p)])}`;
     const [yes, no] = [list.filter((x) => isSignificant(x.p)), list.filter((x) => !isSignificant(x.p))];
     out.push([
       `The AUCs were compared by DeLong's test (${tableRef(`${spec.id}_compare`)}).`,
@@ -520,8 +589,7 @@ function diagnosticText({ spec, data, results }: Finished<SpecOf<"diagnostic">>)
       return ["sensitivity", "specificity"].flatMap((m) => {
         const e = pick(r, `${m}_difference`);
         if (!e) return [];
-        const f = flipped(e);
-        const size = inBrackets([`difference ${formatNumber(f.value, "proportion")} percentage points`, ...(f.ci ? [`95% CI ${limitsText(f.ci, "proportion")}`] : []), pText(e.p ?? 1)]);
+        const size = inBrackets([`first minus second: ${formatNumber(e.value, "proportion")} percentage points`, ...(e.ci ? [`95% CI ${limitsText(e.ci, "proportion")}`] : []), pText(e.p ?? 1)]);
         return [isSignificant(e.p) ? `The ${m} of ${one} and ${two} differed significantly${size}.` : `No significant difference in ${m} was found between ${one} and ${two}${size}.`];
       });
     })].join(" "));

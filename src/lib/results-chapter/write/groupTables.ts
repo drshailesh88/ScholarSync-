@@ -1,9 +1,11 @@
 /** "Table 1" and its relatives: describing patients and comparing groups. */
 import type { Column, Dataset, ResultTable, StatResult, TableCell } from "../types";
 import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { alternativesNote } from "../run/alternatives";
+import { leftOutOf, type Replaced } from "../run/groups";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
-import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, pCell, rowLabel, statisticCell, table, testNote, type Abbreviation } from "./cells";
-import { dataDecimals, formatNumber, inSentence, rangeText, summaryDigits } from "./format";
+import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, pCell, rowLabel, statisticCell, table, testNote, theTest, type Abbreviation } from "./cells";
+import { dataDecimals, formatNumber, inSentence, listText, rangeText, summaryDigits } from "./format";
 
 /** Decimals used for every summary of one variable, so its row lines up. */
 export function digitsFor(data: Dataset, column: Column, spread: number | null | undefined): number {
@@ -14,6 +16,7 @@ export const STYLE_NAME = { mean_sd: "mean ± SD", median_iqr: "median (IQR)", m
 export function summaryText(g: NumericGroup, style: NumericSummaryDetails["style"], digits: number): string {
   const s = g.summary;
   if (!s) return "–";
+  if (s.n === 1) return formatNumber(s.median, "decimal", digits);
   if (style === "median_iqr") return `${formatNumber(s.median, "decimal", digits)} (${rangeText(s.q1, s.q3, digits)})`;
   const spread = style === "mean_se" ? s.se : s.sd;
   return `${formatNumber(s.mean, "decimal", digits)}${spread === null ? "" : ` ± ${formatNumber(spread, "decimal", digits)}`}`;
@@ -77,6 +80,31 @@ export function describeTables({ spec, data, results }: Finished<SpecOf<"describ
 
 export interface PairRow { a: string; b: string; difference?: number; ci?: StatResult["estimates"][number]["ci"]; statistic?: number; p?: number; pAdjusted?: number }
 
+/** "For Hypertension, Fisher's exact test was used instead of the chi-square test, because …" */
+function replacedNotes(spec: SpecOf<"compare_groups">, data: Dataset, results: Finished["results"]): string[] {
+  const same = new Map<string, string[]>();
+  for (const id of new Set(spec.variables)) {
+    const r = okResult(results, id);
+    const d = r?.details.replaced as Replaced | undefined;
+    if (!r || !d) continue;
+    const label = columnOf(data, id).label;
+    // The reason may name the variable; then each has its own note.
+    const text = `${theTest(r.label)} was used instead of ${d.named}, because ${d.reason}`;
+    same.set(text, [...(same.get(text) ?? []), label]);
+  }
+  return [...same].map(([text, labels]) => `For ${listText(labels)}, ${text}.`);
+}
+
+/** One line for all variables that left out the same groups. */
+function leftOutNotes(spec: SpecOf<"compare_groups">, data: Dataset, results: Finished["results"]): string[] {
+  const same = new Map<string, string[]>();
+  for (const id of new Set(spec.variables)) {
+    const l = leftOutOf(okResult(results, id));
+    if (l) same.set(l.who, [...(same.get(l.who) ?? []), columnOf(data, id).label]);
+  }
+  return [...same].map(([who, labels]) => `For ${listText(labels)}, ${who.charAt(0).toLowerCase()}${who.slice(1)}, so the test leaves out ${/ and the group /.test(who) ? "those groups" : "that group"}.`);
+}
+
 export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_groups">>): ResultTable[] {
   const group = columnOf(data, spec.group);
   const first = spec.variables.map((id) => summaryDetails(resultOf(results, `${id}_summary`))).find((d) => d !== null);
@@ -106,6 +134,9 @@ export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_
       [
         spreadNote(styles),
         testNote(tests),
+        ...replacedNotes(spec, data, results),
+        ...spec.variables.map((id) => alternativesNote(columnOf(data, id).label, okResult(results, id))),
+        ...leftOutNotes(spec, data, results),
         categories ? "Percentages are of the patients in each column with a recorded value." : null,
         missingNote([group, ...spec.variables.map((id) => columnOf(data, id))]),
         ...refusals,

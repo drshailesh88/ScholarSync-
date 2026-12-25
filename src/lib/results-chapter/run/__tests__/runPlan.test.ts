@@ -37,7 +37,7 @@ describe("runPlan", () => {
       const { out, r } = pairs();
       expect(r?.method).toBe("pairwise_chi_square");
       const list = r?.details.comparisons as Pair[];
-      expect(list.map((c) => c.a + c.b)).toEqual(["AB", "AC", "BC"]);
+      expect(list.map((c) => c.a + c.b)).toEqual(["BA", "CA", "CB"]);
       // R: p.adjust(c(chisq 27/30 v 15/30, 27/30 v 6/30, 15/30 v 6/30, correct = FALSE), "holm")
       expect(list.map((c) => c.p)).toEqual([expect.closeTo(0.00072323, 7), expect.closeTo(5.05137e-8, 12), expect.closeTo(0.0148509, 6)]);
       expect(list.map((c) => c.pAdjusted)).toEqual([expect.closeTo(0.00144647, 7), expect.closeTo(1.515412e-7, 12), expect.closeTo(0.0148509, 6)]);
@@ -121,11 +121,11 @@ describe("runPlan", () => {
     expect(JSON.stringify(data)).toBe(before);
   });
 
-  it("refuses to test a group of one", () => {
+  it("compares a group of one by ranks, and warns", () => {
     const [out] = run([compare({ group: "rare", variables: ["age"] })]);
     const r = out.results.find((x) => x.key === "age")?.result;
-    expect(r?.status).toBe("refused");
-    expect(r?.p).toBeUndefined();
+    expect(r?.method).toBe("mann_whitney");
+    expect(r?.warnings.join()).toMatch(/only one patient/);
   });
 
   it("refuses nine predictors for three events", () => {

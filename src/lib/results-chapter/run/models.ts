@@ -1,10 +1,13 @@
 /** Runs regression, survival, ROC and diagnostic analyses on the engine. */
 import { compareTests, diagnosticAccuracy } from "../stats/diagnostic";
-import { linearRegression, logisticRegression, poissonRegression, riskRatioRegression } from "../stats/regression";
+import { linearRegression, logisticRegression, poissonRegression, riskRatioRegression, type CoefficientRow, type TermRow } from "../stats/regression";
 import { compareRoc, rocAnalysis } from "../stats/roc";
-import { coxRegression, kaplanMeier, logRankTest } from "../stats/survival";
+import { qchisq } from "../stats/distributions";
+import { finish, interval, refuse } from "../stats/support";
+import { coxRegression, kaplanMeier, logRankTest, type KaplanMeierCurve } from "../stats/survival";
 import type { Dataset, StatResult } from "../types";
-import { columnOf, isCategorical, isScore, numbersOf, scoresAsNumbers, type KeyedResult, type SpecOf } from "./context";
+import { columnOf, isCategorical, isScore, numbersOf, predictorsOf, scoresAsNumbers, type KeyedResult, type Selection, type SpecOf } from "./context";
+import { addRocModels } from "./rocModels";
 import { splitRows } from "./summaries";
 
 const withChoices = (r: StatResult, ...choices: string[]): StatResult => ({ ...r, choices: [...choices, ...r.choices] });
@@ -12,8 +15,9 @@ export const unique = (ids: readonly string[]): string[] => [...new Set(ids)];
 
 export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedResult[] {
   const data = scoresAsNumbers(raw);
-  const predictors = unique(spec.predictors);
+  const predictors = predictorsOf(spec);
   const outcome = columnOf(raw, spec.outcome);
+  const firth = spec.firth === true && spec.family === "logistic";
   const reference = spec.reference
     ? Object.fromEntries(Object.entries(spec.reference).filter(([id]) => predictors.includes(id) && isCategorical(columnOf(data, id))))
     : undefined;
@@ -21,7 +25,7 @@ export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedRe
   const fit = (terms: string[]): StatResult => {
     switch (spec.family) {
       case "linear": return linearRegression(data, { outcome: spec.outcome, predictors: terms, reference });
-      case "logistic": return logisticRegression(data, { outcome: spec.outcome, predictors: terms, reference });
+      case "logistic": return withProfileLimits(logisticRegression(data, { outcome: spec.outcome, predictors: terms, reference, firth }));
       case "poisson": return yesNo
         ? riskRatioRegression(data, { outcome: spec.outcome, predictors: terms, reference })
         : poissonRegression(data, { outcome: spec.outcome, predictors: terms, reference });
@@ -32,14 +36,43 @@ export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedRe
     }
   };
   const single = predictors.length === 1;
-  const uni = spec.univariable ?? (!single && spec.multivariable !== false);
+  const select = single ? undefined : spec.select;
+  const uni = select !== undefined || (spec.univariable ?? (!single && spec.multivariable !== false));
   const multi = single ? !uni : spec.multivariable ?? true;
-  const scores = predictors.filter((id) => isScore(columnOf(raw, id))).map((id) => columnOf(raw, id).label);
-  const note = scores.length ? [`entered as a number, not as separate categories: ${scores.join(", ")}`] : [];
+  const scores = (ids: string[]): string[] => {
+    const labels = ids.filter((id) => isScore(columnOf(raw, id))).map((id) => columnOf(raw, id).label);
+    return labels.length ? [`entered as a number, not as separate categories: ${labels.join(", ")}`] : [];
+  };
+  const aside = spec.firth && !firth ? ["Firth's method is for logistic regression only, so it was not used"] : [];
   const out: KeyedResult[] = [];
-  if (uni) for (const p of predictors) out.push({ key: `uni_${p}`, result: withChoices(fit([p]), "one predictor at a time, each using every patient with that predictor and the outcome recorded") });
-  if (multi || !uni) out.push({ key: "multi", result: withChoices(fit(predictors), ...note) });
-  return out;
+  if (uni) for (const p of predictors) out.push({ key: `uni_${p}`, result: withChoices(fit([p]), "one predictor at a time, each using every patient with that predictor and the outcome recorded", ...aside) });
+  if (!multi && uni) return out;
+  if (!select) return [...out, { key: "multi", result: withChoices(fit(predictors), ...scores(predictors), ...aside) }];
+  // Screening by P value, because the plan asked for it.
+  const screened = predictors.map((id) => ({ id, p: wholeP(out.find((r) => r.key === `uni_${id}`)?.result, id), kept: spec.keep?.includes(id) ?? false }));
+  const enters = (s: (typeof screened)[number]): boolean => s.kept || (s.p !== null && s.p < select.below);
+  const selection: Selection = { below: select.below, entered: screened.filter(enters), left: screened.filter((s) => !enters(s)).map(({ id, p }) => ({ id, p })) };
+  const entered = selection.entered.map((s) => s.id);
+  const model = entered.length
+    ? withChoices(fit(entered), `entered because their univariable P was below ${select.below}${spec.keep?.length ? " or the plan always keeps them" : ""}: ${entered.map((id) => columnOf(raw, id).label).join(", ")}`, ...scores(entered), ...aside)
+    : refuse(`${spec.family}_regression`, "Multivariable model", raw.rows.length, `No predictor had a univariable P value below ${select.below}, so there was nothing to enter in a multivariable model.`);
+  return [...out, { key: "multi", result: { ...model, details: { ...model.details, selection } } }];
+}
+
+/** Firth's P values come from the penalised likelihood, so the matching interval is the profile one; Wald limits could contradict them. */
+function withProfileLimits(r: StatResult): StatResult {
+  if (r.status !== "ok" || r.method !== "firth_logistic") return r;
+  const rows = r.details.coefficients as CoefficientRow[];
+  return { ...r, details: { ...r.details, coefficients: rows.map((c) => ({ ...c, ratioCi: c.profileCi, waldCi: c.ratioCi })) } };
+}
+
+/** The P value of a predictor as the table prints it: of the whole variable when it has several categories. */
+export function wholeP(r: StatResult | undefined, id: string): number | null {
+  if (r?.status !== "ok") return null;
+  const d = r.details as unknown as { terms: TermRow[]; coefficients: CoefficientRow[] };
+  const t = d.terms.find((x) => x.id === id);
+  if (t && t.df > 1) return t.p;
+  return d.coefficients.find((c) => c.term === id)?.p ?? t?.p ?? null;
 }
 
 /** Times to print when the plan names none: usual landmarks inside the follow-up. */
@@ -62,6 +95,7 @@ export function runSurvival(spec: SpecOf<"survival">, data: Dataset): KeyedResul
   const common = { time: spec.time, event: spec.event, timeUnit: unit || undefined };
   const km = kaplanMeier(data, { ...common, group: spec.group, at });
   const out: KeyedResult[] = [{ key: "km", result: spec.at?.length || !at.length ? km : withChoices(km, `survival printed at ${at.join(", ")}${unit ? ` ${unit}` : ""}, chosen from the length of follow-up`) }];
+  if (spec.ratePer !== undefined) out.push({ key: "rates", result: eventRates(km, spec.ratePer, unit) });
   if (!spec.group) return out;
   out.push({ key: "logrank", result: logRankTest(data, { ...common, group: spec.group }) });
   const column = columnOf(data, spec.group);
@@ -73,11 +107,52 @@ export function runSurvival(spec: SpecOf<"survival">, data: Dataset): KeyedResul
   return out;
 }
 
+/** One line of an event-rate table. In `details.groups` of "rates", everyone last when there are groups. */
+export interface RateGroup { label: string; n: number; events: number; time: number }
+
+/** Events per person-time, with the exact Poisson interval (Garwood 1936), from the follow-up the Kaplan-Meier analysis used. */
+function eventRates(km: StatResult, per: number, unit: string): StatResult {
+  const label = "Event rate";
+  if (km.status !== "ok") return refuse("incidence_rate", label, km.n, km.refusal ?? "The survival analysis could not be done.");
+  if (!(per > 0) || !Number.isFinite(per)) return refuse("incidence_rate", label, km.n, "The amount of person-time for the event rate must be a number above zero.");
+  const groups = (km.details.groups as { label: string; n: number; events: number; curve: KaplanMeierCurve }[]).map((g): RateGroup => ({
+    label: g.label, n: g.n, events: g.events,
+    time: g.curve.time.reduce((s, t, i) => s + t * (g.curve.nEvent[i] + g.curve.nCensor[i]), 0),
+  }));
+  const add = (k: "n" | "events" | "time"): number => groups.reduce((s, g) => s + g[k], 0);
+  const lines = groups.length > 1 ? [...groups, { label: "All patients", n: add("n"), events: add("events"), time: add("time") }] : groups;
+  if (lines.some((g) => !(g.time > 0))) return refuse("incidence_rate", label, km.n, "At least one group has no follow-up time, so it has no event rate.");
+  return finish({
+    method: "incidence_rate", label, n: km.n,
+    estimates: lines.map((g) => ({
+      name: "rate", label: g.label, value: (per * g.events) / g.time,
+      ci: interval((per * (g.events ? qchisq(0.025, 2 * g.events) / 2 : 0)) / g.time, (per * qchisq(0.975, 2 * g.events + 2)) / 2 / g.time, 0.95),
+    })),
+    details: { per, timeUnit: unit, groups: lines },
+    choices: [`events divided by the total follow-up time, for each ${per}${unit ? ` person-${unit}` : " units of person-time"}`, "exact Poisson 95% confidence interval"],
+    assumptions: [{ name: "Steady rate", passed: null, detail: "One rate describes the whole of follow-up only if events come at a steady pace. The Kaplan-Meier curve shows whether they do." }],
+  });
+}
+
 export function runRoc(spec: SpecOf<"roc">, raw: Dataset): KeyedResult[] {
-  const data = scoresAsNumbers(raw);
+  const added = addRocModels(spec, raw);
+  const data = scoresAsNumbers(added.data);
   const markers = unique(spec.markers);
   const out: KeyedResult[] = markers.map((marker) => ({ key: marker, result: rocAnalysis(data, { outcome: spec.outcome, marker, cutoff: spec.cutoff }) }));
-  if (spec.compare && markers.length > 1) out.push({ key: "compare", result: compareRoc(data, { outcome: spec.outcome, markers }) });
+  for (const [key, { model, warnings }] of added.models) {
+    // A cut-off fixed on a marker's own scale means nothing for a predicted risk.
+    const r = rocAnalysis(data, { outcome: spec.outcome, marker: key, direction: "higher", cutoff: "youden" });
+    out.push({
+      key, result: {
+        ...withChoices(r, "marker: the risk predicted by a logistic regression model", "tested on the patients the model was fitted to (apparent performance), without cross-validation"),
+        details: { ...r.details, model },
+        warnings: [...r.warnings, ...warnings, `${model.label} was tested on the same patients it was fitted to, so its AUC is likely to be lower in new patients.`],
+      },
+    });
+  }
+  out.push(...added.refused);
+  const all = [...markers, ...added.models.keys()];
+  if (spec.compare && all.length > 1) out.push({ key: "compare", result: compareRoc(data, { outcome: spec.outcome, markers: all, directions: Object.fromEntries([...added.models.keys()].map((k) => [k, "higher"])) }) });
   return out;
 }
 

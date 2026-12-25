@@ -157,5 +157,9 @@ const PROPER = new Set(["Apgar", "Glasgow", "Bishop", "Barthel", "Child", "Killi
 
 /** Verb for a label: "spontaneous abortions were", "age was". */
 export function wasOrWere(label: string): "was" | "were" {
-  return /[^s]s$/i.test(label.trim()) && !/(is|us|as|abetes|series)$/i.test(label.trim()) ? "were" : "was";
+  // The noun that counts comes first: "number of injections", "pain scores at rest", "stroke: 1 = yes".
+  const head = label.trim().split(/[:(]|\s(?:at|of|in|for|after|before|to|with|without|from|by|on|per|under|within|during|and)\s/i)[0].trim();
+  const last = head.split(/\s+/).pop() ?? "";
+  // Capitals such as OS or LOS are abbreviations, not plurals.
+  return /[^s]s$/i.test(head) && /[a-z]s$/.test(last) && !/(is|us|as|abetes|series|ascites|herpes|caries|rabies|scabies|measles|mumps|(bi|tri)ceps)$/i.test(head) ? "were" : "was";
 }

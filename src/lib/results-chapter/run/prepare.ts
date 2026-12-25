@@ -1,7 +1,7 @@
 /** Derived columns and row filters, applied before any analysis runs. */
 import type { AnalysisPlan, AnalysisSpec, Column, Dataset, Filter, Level, Row } from "../types";
 import { columnType, dayNumber, evaluate, parseExpression } from "./expression";
-import { listText } from "../write/format";
+import { formatNumber, listText } from "../write/format";
 
 export interface Prepared {
   dataset: Dataset;
@@ -80,6 +80,21 @@ export function prepare(dataset: Dataset, plan: Pick<AnalysisPlan, "derivations"
     }
   }
   return { dataset: { name: dataset.name, columns, rows }, failed, warnings };
+}
+
+/**
+ * A warning when the numbers of a column look like two scales put together: neighbours
+ * a hundredfold apart, or a range of a million. Both are rare in one honest measurement.
+ */
+export function scaleWarning(column: Column, rows: readonly Row[]): string | null {
+  if (column.kind !== "continuous") return null;
+  const sizes = rows.flatMap((r) => { const v = r[column.id]; return typeof v === "number" && Number.isFinite(v) && v !== 0 ? [Math.abs(v)] : []; }).sort((a, b) => a - b);
+  if (sizes.length < 5) return null;
+  const [low, high] = [sizes[0], sizes[sizes.length - 1]];
+  const gap = sizes.findIndex((v, i) => i > 0 && v >= 100 * sizes[i - 1]);
+  if (gap < 0 && high < 1e6 * low) return null;
+  const show = (v: number): string => formatNumber(v, "decimal", v >= 100 || Number.isInteger(v) ? 0 : v >= 1 ? 1 : 3);
+  return `"${column.label}" runs from ${show(low)} to ${show(high)}${gap > 0 ? `, with nothing between ${show(sizes[gap - 1])} and ${show(sizes[gap])}` : ""}. It may mix two units or two scales. Check these values against the case records before you use any result that depends on them.`;
 }
 
 // ── Filters ────────────────────────────────────────────────────────────────
@@ -165,10 +180,10 @@ export function columnsOf(spec: AnalysisSpec): string[] {
       case "describe": return spec.variables;
       case "compare_groups": return [spec.group, ...spec.variables];
       case "paired": return [...spec.measures, spec.group];
-      case "correlation": return [...spec.variables, ...(spec.with ?? [])];
-      case "regression": return [spec.outcome, spec.time, ...spec.predictors];
+      case "correlation": return [...spec.variables, ...(spec.with ?? []), spec.by];
+      case "regression": return [spec.outcome, spec.time, ...spec.predictors, ...(spec.keep ?? [])];
       case "survival": return [spec.time, spec.event, spec.group];
-      case "roc": return [spec.outcome, ...spec.markers];
+      case "roc": return [spec.outcome, ...spec.markers, ...(spec.models ?? []).flatMap((m) => m.predictors)];
       case "diagnostic": return [spec.reference, ...spec.tests];
       case "agreement": return spec.raters;
     }

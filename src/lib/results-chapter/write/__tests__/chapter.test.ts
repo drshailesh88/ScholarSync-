@@ -16,7 +16,7 @@ const specs: AnalysisSpec[] = [
   { id: "a6", title: "Predictors of relief", type: "regression", family: "logistic", outcome: "relief", predictors: ["arm", "age", "grade"], multivariable: true },
   { id: "a7", title: "Survival", type: "survival", time: "months", event: "died", group: "arm" },
   { id: "a8", title: "Pain as a marker", type: "roc", outcome: "relief", markers: ["after", "before"] },
-  { id: "a9", title: "Impossible", type: "compare_groups", group: "rare", variables: ["age"] },
+  { id: "a9", title: "Impossible", type: "compare_groups", group: "arm", variables: ["arm"] },
   { id: "a10", title: "Older patients", type: "compare_groups", group: "arm", variables: ["after"], filter: [{ columnId: "age", op: ">=", value: 50 }] },
 ];
 
@@ -59,7 +59,7 @@ describe("writeChapter", () => {
     expect(paragraphs().join(" ")).toMatch(/limited to 45 of the 80 patients \(Age: at least 50\)/);
   });
   it("says in the text and in the warnings what was refused", () => {
-    expect(paragraphs().join(" ")).toMatch(/Age is not reported\./);
+    expect(paragraphs().join(" ")).toMatch(/Arm is not reported\./);
     expect(chapter.warnings.some((w) => w.startsWith("Impossible:"))).toBe(true);
   });
   it("names each test in the methods, with no digit that is not a setting", () => {

@@ -1,6 +1,7 @@
 /** Chooses and draws the figures for each finished analysis. */
 import type { ResultFigure, StatResult } from "../types";
-import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, type Finished, type SpecOf } from "../run/context";
+import { rocModel } from "../run/rocModels";
+import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, type Finished, type SpecOf } from "../run/context";
 import { coded, correlationPairs, pairKey } from "../run/measures";
 import { splitRows, summaryDetails } from "../run/summaries";
 import { linearRegression } from "../stats/regression";
@@ -78,7 +79,9 @@ export function regressionFigures({ spec, data, results }: Finished<SpecOf<"regr
   if (!effect.ratio) return [];
   const rows: ForestRow[] = [];
   let count = 0;
-  for (const id of new Set(spec.predictors)) {
+  const chosen = selectionOf(results)?.entered.map((e) => e.id);
+  const shown = predictorsOf(spec).filter((id) => !multi || !chosen || chosen.includes(id));
+  for (const id of shown) {
     const model = multi ?? okResult(results, `uni_${id}`);
     if (!model) continue;
     const column = columnOf(data, id);
@@ -99,7 +102,7 @@ export function regressionFigures({ spec, data, results }: Finished<SpecOf<"regr
     }
   }
   if (count < 2) return [];
-  const adjusted = multi !== undefined && spec.predictors.length > 1;
+  const adjusted = multi !== undefined && shown.length > 1;
   const what = `${effect.long}s for ${inSentence(columnOf(data, spec.outcome).label)}`;
   return [forestPlot(
     { id: `${spec.id}_figure`, title: `${adjusted ? "Adjusted" : "Unadjusted"} ${what}`, legend: `Squares are ${effect.long}s and lines their 95% confidence intervals, on a logarithmic scale. A line that crosses 1 is not statistically significant.${multi ? ` Multivariable model of ${multi.n} patients.` : ""}` },
@@ -153,7 +156,7 @@ export function rocFigures({ spec, data, results }: Finished<SpecOf<"roc">>): Re
   return [rocCurve({
     id: `${spec.id}_figure`,
     title: `ROC curve${shown.length > 1 ? "s" : ""} of ${listText(shown.map((s) => inSentence(columnOf(data, s.id).label)))} for ${inSentence(columnOf(data, spec.outcome).label)}`,
-    legend: `The dashed diagonal is a marker no better than chance. AUC, area under the curve; CI, confidence interval.${series.some((s) => s.cutoff) ? " The marked point on each curve is the cut-off." : ""}`,
+    legend: `The dashed diagonal is a marker no better than chance. AUC, area under the curve; CI, confidence interval.${series.some((s) => s.cutoff) ? " The marked point on each curve is the cut-off." : ""}${shown.some((s) => rocModel(s.r)) ? " Curves of models are for the patients the model was fitted to." : ""}`,
   }, { series })];
 }
 

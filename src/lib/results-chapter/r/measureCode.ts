@@ -1,15 +1,18 @@
 /** R for repeated measurements, correlation and agreement. */
-import type { Column, Dataset, StatResult } from "../types";
+import type { Column, Dataset, Row, StatResult } from "../types";
 import { columnOf, isScore, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { alternativesOf } from "../run/alternatives";
 import { isNumeric } from "../run/groups";
-import { CHANGE, changeData, commonLevels, completeRowsOf, correlationPairs, pairedKind, pairKey } from "../run/measures";
-import { summaryDetails } from "../run/summaries";
+import { CHANGE, changeData, coded, commonLevels, completeRowsOf, correlationPairs, groupKey, pairedKind, pairKey } from "../run/measures";
+import { splitRows, summaryDetails } from "../run/summaries";
 import { compareCode } from "./groupCode";
-import { frameName, note, ref, rLabel, rString, rVector } from "./rcode";
+import { frameName, note, ref, rLabel, rString, rVector, settled } from "./rcode";
 
 const names = (ids: readonly string[]): string => `c(${ids.map(rString).join(", ")})`;
 const asNumber = (at: string, c: Column): string => (isNumeric(c) ? at : `as.integer(${at})`);
 
+/** Every value of these columns, as the engine codes them. */
+const numbers = (data: Dataset, columns: Column[], rows: Row[]): number[] => columns.flatMap((c) => coded(data, c, rows)).filter((v): v is number => v !== null);
 const yesNo = (v: unknown): string => (v === true ? "TRUE" : "FALSE");
 /** How each pair of occasions was ranked: the places its changes were rounded to, and whether its P value is exact. */
 function rankSettings(r: StatResult): string {
@@ -48,10 +51,14 @@ export function pairedCode({ spec, data, results }: Finished<SpecOf<"paired">>):
       case "wilcoxon_signed_rank": lines.push(`report_signed_rank(${id}, ${m[1]}, ${m[0]}, places = ${Number(r.details.differenceDecimals)}, exact = ${yesNo(r.details.exact)})`); break;
       case "mcnemar": case "mcnemar_exact": lines.push(`report_mcnemar(${id}, table(one$${ids[0]}, one$${ids[1]}), exact = ${r.method === "mcnemar_exact" ? "TRUE" : "FALSE"})`); break;
       case "cochran_q": lines.push(`report_cochran(${id}, ${matrix})`); break;
-      case "friedman": lines.push(`report_friedman(${id}, ${matrix})`); break;
+      case "friedman": lines.push(`report_friedman(${id}, ${settled(matrix, numbers(data, columns, completeRowsOf(data, ids, data.rows)))})`); break;
       case "rm_anova": lines.push(`report_rm_anova(${id}, ${matrix})`); break;
       case "pairwise_paired_t": case "pairwise_wilcoxon_signed_rank": case "pairwise_mcnemar_exact":
         lines.push(`report_occasions(${id}, ${matrix}, ${rString(r.method.replace("pairwise_", ""))}${rankSettings(r)})`); break;
+    }
+    for (const a of alternativesOf(r)) {
+      const test = a.method === "paired_t" ? `t.test(${m[1]} - ${m[0]})` : `suppressWarnings(wilcox.test(round(${m[1]} - ${m[0]}, ${a.places ?? 10}), exact = ${yesNo(a.exact)}, correct = TRUE))`;
+      lines.push(note("The answer depends on the test, so here is the P value of the other usual test"), `report(${rString(`${spec.id}.${key}.alt.${a.method}.p`)}, ${test}$p.value, ${rString(`P value: ${a.label}`)})`);
     }
     out.push(lines.join("\n"));
   };
@@ -95,12 +102,25 @@ function mixedCode(spec: SpecOf<"paired">, columns: Column[], key: string, r: St
 
 export function correlationCode({ spec, data, results }: Finished<SpecOf<"correlation">>): string[] {
   const frame = frameName(spec);
+  const by = spec.by ? columnOf(data, spec.by) : null;
+  const groups = by ? splitRows(data, by).groups : [];
   return correlationPairs(spec).map(([x, y]) => {
     const [cx, cy] = [columnOf(data, x), columnOf(data, y)];
     const r = resultOf(results, pairKey(x, y));
     const title = note(`${cx.label} and ${cy.label}`);
     if (r?.status !== "ok") return `${title}\n${note(`Not calculated. ${r?.refusal ?? ""}`)}`;
-    return `${title}\nreport_correlation(${rString(`${spec.id}.${pairKey(x, y)}`)}, ${asNumber(ref(frame, x), cx)}, ${asNumber(ref(frame, y), cy)}, ${rString(r.method)})`;
+    const both = completeRowsOf(data, [x, y], data.rows);
+    const at = (from: string, c: Column, rows: Row[]): string => { const v = asNumber(ref(from, c.id), c); return r.method === "pearson" ? v : settled(v, numbers(data, [c], rows)); };
+    const parts = groups.map((g, i) => {
+      const part = resultOf(results, groupKey(pairKey(x, y), i));
+      if (!by || part?.status !== "ok") return note(`${g.label}: not calculated. ${part?.refusal ?? ""}`);
+      const rows = completeRowsOf(data, [x, y], g.rows);
+      return [
+        `part <- ${frame}[which(${ref(frame, by.id)} == ${rLabel(data, by, g.level?.value ?? g.label)}), ]   # ${g.label}`,
+        `report_correlation(${rString(`${spec.id}.${groupKey(pairKey(x, y), i)}`)}, ${at("part", cx, rows)}, ${at("part", cy, rows)}, ${rString(part.method)})`,
+      ].join("\n");
+    });
+    return `${title}\nreport_correlation(${rString(`${spec.id}.${pairKey(x, y)}`)}, ${at(frame, cx, both)}, ${at(frame, cy, both)}, ${rString(r.method)})${parts.length ? `\n${parts.join("\n")}` : ""}`;
   });
 }
 

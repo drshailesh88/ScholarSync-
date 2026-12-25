@@ -4,8 +4,9 @@ import { anova, kruskalWallis, mannWhitney, postHoc, tTest, welchAnova, type Adj
 import { ADJUST_LABEL, finish, pAdjust, refuse } from "../stats/support";
 import type { Column, Dataset, StatResult } from "../types";
 import { listText } from "../write/format";
-import { checkNormality, checkVariances, needsExact } from "./choose";
-import { columnOf, isCategorical, isScore, levelOfRow, levelsOf, numbersOf, type KeyedResult, type SpecOf } from "./context";
+import { RULES, checkNormality, checkVariances, needsExact } from "./choose";
+import { withAlternatives, withExactness } from "./alternatives";
+import { columnOf, isCategorical, isCodedOrder, isScore, levelOfRow, levelsOf, numbersOf, type KeyedResult, type SpecOf } from "./context";
 import { unique } from "./models";
 import { isBlank } from "./prepare";
 import { allRows, categorySummary, numericSummary, splitRows, type GroupOfRows, type NumericSummaryDetails } from "./summaries";
@@ -67,19 +68,76 @@ export function runCompare(spec: SpecOf<"compare_groups">, data: Dataset): Keyed
     const bad = id === spec.group ? `"${column.label}" is the grouping itself.` : unusable(column);
     if (bad) return [{ key: id, result: refuse("compare_groups", column.label, 0, bad) }];
     if (groups.every((g) => g.rows.every((r) => isBlank(r[id])))) return [{ key: id, result: refuse("compare_groups", column.label, 0, `"${column.label}" has no recorded values.`) }];
-    const named = spec.test && spec.test !== "auto" ? spec.test : undefined;
-    const ranked = column.kind === "ordinal" && named !== undefined && RANKS.has(named);
+    const own = spec.tests?.[id];
+    const asked = own ?? spec.test;
+    const named = asked && asked !== "auto" ? asked : undefined;
+    const codes = isCodedOrder(data, column);
+    const ranked = named === undefined ? codes : (column.kind === "ordinal" || codes) && RANKS.has(named);
     const out = isNumeric(column) || ranked ? numericVariable(spec, data, column, groups, named) : categoryVariable(spec, data, column, groups, named);
-    return out.map((r) => (r.key === id ? { ...r, result: { ...r.result, choices: [...r.result.choices, ...aside] } } : r));
+    const main = out.find((r) => r.key === id)?.result;
+    // Said beside the table when the plan asked for this variable by name, or asked for a chi-square test that would not be safe.
+    const changed = named && main?.status === "ok" ? replacement(named, main.method) : null;
+    const replaced = changed && (own !== undefined || changed.counts) ? { named: TEST_NAMES[named ?? "auto"], reason: changed.reason } : undefined;
+    return out.map((r) => (r.key === id ? { ...r, result: { ...r.result, choices: [...r.result.choices, ...aside], ...(replaced ? { details: { ...r.result.details, replaced } } : {}) } } : r));
   });
 }
 
-const tooSmall = (method: string, column: Column, sizes: { label: string; n: number }[]): StatResult | null => {
-  const small = sizes.filter((s) => s.n < 2);
-  if (!small.length) return null;
-  return refuse(method, column.label, sizes.reduce((a, s) => a + s.n, 0),
-    `${listText(small.map((s) => `${s.label} has ${s.n === 0 ? "no patients" : "only one patient"}`))} with ${column.label} recorded. A group that small cannot be tested; combine it with another or leave it out.`);
+const TEST_NAMES: Record<Named, string> = {
+  auto: "", student_t: "Student's t test", welch_t: "Welch's t test", mann_whitney: "the Mann-Whitney U test", anova: "analysis of variance", welch_anova: "Welch's analysis of variance",
+  kruskal: "the Kruskal-Wallis test", chi_square: "the chi-square test", chi_square_yates: "the chi-square test with Yates' correction", fisher: "Fisher's exact test",
 };
+/** In `details.replaced` of a result whose test is not the one the plan named. */
+export interface Replaced { named: string; reason: string }
+/** Why the test used is not the one the plan named; null when it is. */
+function replacement(named: Named, used: string): { reason: string; counts: boolean } | null {
+  const method = used === "kruskal_wallis" ? "kruskal" : used;
+  if (method === named) return null;
+  if (isNumericTest(named)) {
+    if (/^(mann_whitney|kruskal)$/.test(method) && !RANKS.has(named)) return { reason: "it needs at least two patients in each group", counts: false };
+    if (/^(chi_square|fisher)/.test(method)) return { reason: "that test is for measurements, not for categories", counts: false };
+    return { reason: "there are more than two groups", counts: false };
+  }
+  if (!/^(chi_square|fisher)/.test(method)) return { reason: "that test is for categories, not for measurements", counts: false };
+  return { reason: "the expected counts were too small for it", counts: true };
+}
+
+type Size = { label: string; n: number };
+const smallGroups = (small: Size[]): string =>
+  `${listText(small.map((s, i) => `${i ? "the" : "The"} group "${s.label}" has ${s.n === 0 ? "no patients" : "only one patient"}`))} with a recorded value`;
+/** Refuses only when fewer than two groups are left to compare. */
+const tooSmall = (method: string, column: Column, sizes: Size[], needed: number): StatResult | null => {
+  if (sizes.filter((s) => s.n >= needed).length >= 2) return null;
+  return refuse(method, column.label, sizes.reduce((a, s) => a + s.n, 0), `${smallGroups(sizes.filter((s) => s.n < needed))}, so there are not two groups to compare.`);
+};
+/** In `details.leftOut` of a comparison: groups that are in the table but not in the test. */
+export interface LeftOut { labels: string[]; who: string }
+export const leftOutOf = (r: StatResult | undefined): LeftOut | null => (r?.details.leftOut as LeftOut | undefined) ?? null;
+/** Marks the groups a test did not use, and warns about a group of one that it did use. */
+function withSmall(r: StatResult, sizes: Size[], needed: number): StatResult {
+  if (r.status !== "ok") return r;
+  const out = sizes.filter((s) => s.n < needed);
+  const single = sizes.filter((s) => s.n === 1 && s.n >= needed);
+  const note = out.length ? `${smallGroups(out)}, so ${out.length === 1 ? "it was" : "they were"} left out of the test` : "";
+  return {
+    ...r,
+    details: { ...r.details, ...(out.length ? { leftOut: { labels: out.map((s) => s.label), who: smallGroups(out) } satisfies LeftOut } : {}) },
+    choices: [...r.choices, ...(note ? [note] : [])],
+    warnings: [...r.warnings, ...(note ? [`${note}.`] : []), ...(single.length ? [`${smallGroups(single)}. The test is valid, but it says almost nothing about a group of one.`] : [])],
+  };
+}
+
+/** Post hoc differences as later group minus earlier, the direction of every other estimate here. */
+function laterMinusEarlier(r: StatResult): StatResult {
+  type Pair = { a: string; b: string; difference: number; statistic: number; ci: { low: number; high: number; level: number } | null };
+  const list = r.details.comparisons as Pair[] | undefined;
+  if (r.status !== "ok" || !list) return r;
+  const turn = <T extends { low: number; high: number }>(ci: T): T => ({ ...ci, low: -ci.high, high: -ci.low });
+  return {
+    ...r,
+    estimates: r.estimates.map((e, i) => ({ ...e, label: `${list[i].b} − ${list[i].a}`, value: -e.value, ...(e.ci ? { ci: turn(e.ci) } : {}) })),
+    details: { ...r.details, comparisons: list.map((c) => ({ ...c, a: c.b, b: c.a, difference: -c.difference, statistic: -c.statistic, ci: c.ci ? turn(c.ci) : c.ci })) },
+  };
+}
 
 /** The smallest two-sided P a rank test can give with these group sizes. */
 function smallestRankP(n1: number, n2: number): number {
@@ -89,55 +147,77 @@ function smallestRankP(n1: number, n2: number): number {
 }
 
 function numericVariable(spec: SpecOf<"compare_groups">, data: Dataset, column: Column, groups: GroupOfRows[], named: Named | undefined): KeyedResult[] {
-  const values = valuesFor(data, column, groups);
-  const labels = groups.map((g) => g.label);
-  const first: [string, string] = [labels[0], labels[1]];
-  const pairs = groups.map((g, i) => ({ label: g.label, values: values[i] }));
+  const everyone = valuesFor(data, column, groups).map((v, i) => ({ label: groups[i].label, values: v }));
+  const sizes = everyone.map((p) => ({ label: p.label, n: p.values.length }));
+  // Tests of means need two values in a group to know its spread; tests of ranks take a group of one.
+  const paired = sizes.filter((s) => s.n >= 2).length >= 2;
+  const singles = sizes.some((s) => s.n === 1);
+  const byMeans = named !== undefined && isNumericTest(named) && !RANKS.has(named) && paired;
+  const needed = byMeans ? 2 : 1;
+  const pairs = everyone.filter((p) => p.values.length >= needed);
+  const values = pairs.map((p) => p.values);
+  const labels = pairs.map((p) => p.label);
   const score = isScore(column) || !isNumeric(column);
+  const codes = isCodedOrder(data, column) ? listText(levelsOf(data, column).map((l) => l.label)) : "";
   const shape = checkNormality(pairs);
   const spread = checkVariances(pairs);
-  const two = groups.length === 2;
+  const two = pairs.length === 2;
   const why: string[] = [];
   let test: NumericTest;
-  if (named && isNumericTest(named)) {
+  if (named && isNumericTest(named) && !RANKS.has(named) && !paired) {
+    test = two ? "mann_whitney" : "kruskal";
+    why.push(`${TEST_NAMES[named]}, named in the plan, needs at least two patients in each group, so ranks were compared`);
+  } else if (named && isNumericTest(named)) {
     test = !two && MANY[named] ? MANY[named] : named;
-    why.push(test === named ? "test named in the plan" : `the plan named a two-group test; with ${groups.length} groups its equivalent for several groups was used`);
+    why.push(test === named ? "test named in the plan" : `the plan named a two-group test; with ${pairs.length} groups its equivalent for several groups was used`);
   } else {
     const normal = shape.normal && !score;
     test = !normal ? (two ? "mann_whitney" : "kruskal") : spread.equal ? (two ? "student_t" : "anova") : two ? "welch_t" : "welch_anova";
-    why.push(score ? "chosen because the variable is a score: ranks are compared, not means"
+    if (named) why.push(`${TEST_NAMES[named]}, named in the plan, does not suit a measurement`);
+    why.push(codes ? `chosen because the codes ${codes} were taken as an order: ranks are compared, not proportions`
+      : score ? "chosen because the variable is a score: ranks are compared, not means"
+      : singles ? "chosen because a group of one patient has no spread, so means cannot be compared"
       : !normal ? "chosen because the values were not normally distributed in every group"
         : spread.equal ? "chosen because the values were roughly normal in each group and the spreads were similar"
-          : "chosen because the values were roughly normal in each group but the spreads differed");
+          : `chosen because the values were roughly normal in each group but ${spread.reason}`);
   }
   const style = summaryStyle(spec.summary, named && isNumericTest(named) ? !RANKS.has(test) : !RANKS.has(test) && shape.normal);
   const summary: KeyedResult = {
     key: `${column.id}_summary`,
     result: isNumeric(column) ? numericSummary(column, groups, style) : categorySummary(data, column, groups),
   };
-  const small = tooSmall(test, column, pairs.map((p) => ({ label: p.label, n: p.values.length })));
+  const small = tooSmall(test, column, sizes, needed);
   if (small) return [{ key: column.id, result: small }, summary];
-  const run = (): StatResult => {
+  const turned: [string, string] = [labels[1], labels[0]];
+  const run = (test: NumericTest): StatResult => {
     switch (test) {
-      case "student_t": return two ? tTest(values[0], values[1], { labels: first, variant: "student" }) : anova(values, { labels });
-      case "welch_t": return two ? tTest(values[0], values[1], { labels: first, variant: "welch" }) : welchAnova(values, { labels });
-      case "mann_whitney": return mannWhitney(values[0], values[1], { labels: first });
+      // Second group first: every difference is the second group minus the first, as an odds ratio is second against first.
+      case "student_t": return two ? tTest(values[1], values[0], { labels: turned, variant: "student" }) : anova(values, { labels });
+      case "welch_t": return two ? tTest(values[1], values[0], { labels: turned, variant: "welch" }) : welchAnova(values, { labels });
+      case "mann_whitney": return mannWhitney(values[1], values[0], { labels: turned });
       case "anova": return anova(values, { labels });
       case "welch_anova": return welchAnova(values, { labels });
       case "kruskal": return kruskalWallis(values, { labels });
     }
   };
-  const raw = run();
+  const raw = run(test);
   const warnings = [...raw.warnings];
   if (test === "mann_whitney" && smallestRankP(values[0].length, values[1].length) > 0.05)
     warnings.push(`With groups of ${values[0].length} and ${values[1].length} this test cannot give P below 0.05, whatever the values.`);
   if (named && !RANKS.has(test) && !shape.normal) warnings.push(`${column.label} was not normally distributed in every group; a rank test would be safer than the test named in the plan.`);
-  if ((test === "student_t" || test === "anova") && spread.check.passed === false) warnings.push(`The spread of ${column.label} differed between groups; Welch's version would be safer.`);
-  const result: StatResult = { ...raw, warnings, choices: [...why, ...raw.choices], assumptions: [...(score ? [] : [shape.check, spread.check]), ...raw.assumptions] };
-  const out: KeyedResult[] = [{ key: column.id, result }, summary];
+  if ((test === "student_t" || test === "anova") && spread.check.passed === false) warnings.push(`For ${column.label}, ${spread.reason}; Welch's version would be safer.`);
+  if (codes && !named) warnings.push(`${column.label} is recorded only as the codes ${codes}. They were taken as an order, lowest to highest. If the numbers are only names, tell us what they stand for, and the proportions will be compared instead.`);
+  const others = (): StatResult[] => {
+    // An order that is not a measurement has no mean; its usual alternative compares the proportions.
+    if (!isNumeric(column)) return codes ? [categoryVariable({ ...spec, posthoc: "none" }, data, column, groups, undefined, true)[0].result] : [];
+    const family: NumericTest[] = two ? ["student_t", "welch_t", "mann_whitney"] : ["anova", "welch_anova", "kruskal"];
+    return family.filter((t) => t !== test && (RANKS.has(t) || values.every((v) => v.length >= RULES.LEAST_FOR_MEANS))).map((t) => withExactness(run(t)));
+  };
+  const result = withAlternatives(withExactness({ ...raw, warnings, choices: [...why, ...raw.choices], assumptions: [...(score ? [] : [shape.check, spread.check]), ...raw.assumptions] }), others);
+  const out: KeyedResult[] = [{ key: column.id, result: withSmall(result, sizes, needed) }, summary];
   const after = two || result.status !== "ok" ? null : posthocFor(spec.posthoc, test, result.p);
   if (after) {
-    const r = postHoc(values, { method: after.method, labels, adjust: after.adjust });
+    const r = laterMinusEarlier(postHoc(values, { method: after.method, labels, adjust: after.adjust }));
     out.push({ key: `${column.id}_posthoc`, result: { ...r, choices: [after.why, ...r.choices] } });
   }
   return out;
@@ -152,27 +232,43 @@ function posthocFor(asked: SpecOf<"compare_groups">["posthoc"], test: NumericTes
   return { method: asked, why };
 }
 
-function categoryVariable(spec: SpecOf<"compare_groups">, data: Dataset, column: Column, groups: GroupOfRows[], named: Named | undefined): KeyedResult[] {
+function categoryVariable(spec: SpecOf<"compare_groups">, data: Dataset, column: Column, groups: GroupOfRows[], named: Named | undefined, alone = false): KeyedResult[] {
   const summary = categorySummary(data, column, groups);
   const levels = levelsOf(data, column);
-  const seen = groups.map((g) => levels.map((l) => g.rows.filter((r) => levelOfRow(levels, r, column.id) === l).length));
+  const everyone = groups.map((g) => levels.map((l) => g.rows.filter((r) => levelOfRow(levels, r, column.id) === l).length));
+  const sizes = groups.map((g, i) => ({ label: g.label, n: everyone[i].reduce((a, b) => a + b, 0) }));
+  // A group without any recorded value cannot be in the test; a group of one can.
+  const tested = groups.filter((_, i) => sizes[i].n > 0);
+  const seen = everyone.filter((_, i) => sizes[i].n > 0);
   const used = levels.map((_, j) => j).filter((j) => seen.some((r) => r[j] > 0));
   // Rows are the categories, columns the groups, as in the printed table.
   const table = used.map((j) => seen.map((r) => r[j]));
-  const options = { rowLabels: used.map((j) => levels[j].label), colLabels: groups.map((g) => g.label) };
-  const sizes = groups.map((g, i) => ({ label: g.label, n: seen[i].reduce((a, b) => a + b, 0) }));
+  const options = { rowLabels: used.map((j) => levels[j].label), colLabels: tested.map((g) => g.label) };
   const kept = { key: `${column.id}_summary`, result: summary };
-  const small = tooSmall("chi_square", column, sizes);
+  const small = tooSmall("chi_square", column, sizes, 1);
   if (small) return [{ key: column.id, result: small }, kept];
   if (used.length < 2)
     return [{ key: column.id, result: refuse("chi_square", column.label, summary.n, `Every patient has the same value of ${column.label} (${levels[used[0]]?.label ?? ""}), so there is nothing to compare.`) }, kept];
   if (used.length > 20)
     return [{ key: column.id, result: refuse("chi_square", column.label, summary.n, `${column.label} has ${used.length} different values, too many to compare as categories. Group them first.`) }, kept];
   const need = needsExact(table);
-  const test = named === "chi_square" || named === "chi_square_yates" || named === "fisher" ? named : need.exact ? "fisher" : "chi_square";
-  const why = named === test ? "test named in the plan" : `chosen because ${need.reason}`;
+  const own = named === "chi_square" || named === "chi_square_yates" || named === "fisher" ? named : undefined;
+  // Chi-square is not safe with small expected counts, even when the plan names it.
+  const test = own && !(need.exact && own !== "fisher") ? own : need.exact ? "fisher" : "chi_square";
+  const why = [
+    ...(named && named !== test && !own ? [`${TEST_NAMES[named]}, named in the plan, does not suit categories`] : []),
+    ...(named && named !== test && own ? [`the plan named ${TEST_NAMES[named]}`] : []),
+    named === test ? "test named in the plan" : `chosen because ${need.reason}`,
+  ];
   const raw = test === "fisher" ? fisherExact(table, options) : chiSquare(table, { ...options, yates: test === "chi_square_yates" });
-  const out: KeyedResult[] = [{ key: column.id, result: { ...raw, choices: [why, ...raw.choices] } }, kept];
+  const others = (): StatResult[] => {
+    if (test === "fisher") return [chiSquare(table, options)];
+    // Counting every large table takes long, and only a P value near the line could change sides.
+    if (table.length * table[0].length > 4 && !(raw.p !== undefined && raw.p > 0.001 && raw.p < 0.5)) return [];
+    const r = fisherExact(table, options);
+    return r.details.exact === false ? [] : [r];
+  };
+  const out: KeyedResult[] = [{ key: column.id, result: withSmall(alone ? raw : withAlternatives({ ...raw, choices: [...why, ...raw.choices] }, others), sizes, 1) }, kept];
   if (raw.status === "ok" && groups.length === 2 && used.length === 2) {
     // Second level of each is the event and the exposure, as in the rest of the engine.
     const [no, yes] = used;
@@ -180,7 +276,7 @@ function categoryVariable(spec: SpecOf<"compare_groups">, data: Dataset, column:
     out.push({ key: `${column.id}_risk`, result: { ...risk, details: { ...risk.details, event: levels[yes].label, exposed: groups[1].label, unexposed: groups[0].label } } });
   }
   const after = pairsAsked(spec.posthoc, raw);
-  if (groups.length > 2 && after) out.push({ key: `${column.id}_posthoc`, result: categoryPairs(table, groups.map((g) => g.label), test, named === test, after) });
+  if (tested.length > 2 && after) out.push({ key: `${column.id}_posthoc`, result: categoryPairs(table, tested.map((g) => g.label), test, named === test, after) });
   return out;
 }
 
@@ -199,7 +295,8 @@ function categoryPairs(table: number[][], labels: string[], overall: "chi_square
   const pairs = labels.flatMap((_, i) => labels.slice(i + 1).map((_, k) => {
     const j = i + 1 + k;
     // A category that neither group has says nothing about the pair.
-    return { a: labels[i], b: labels[j], counts: table.map((r) => [r[i], r[j]]).filter((r) => r[0] + r[1] > 0) };
+    // Later group first, as in every other list of pairs.
+    return { a: labels[j], b: labels[i], counts: table.map((r) => [r[i], r[j]]).filter((r) => r[0] + r[1] > 0) };
   }));
   // One test for every pair, so that their P values can be read side by side.
   const exact = overall === "fisher" || (!named && pairs.some((p) => p.counts.length > 1 && needsExact(p.counts).exact));

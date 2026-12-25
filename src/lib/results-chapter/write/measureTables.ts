@@ -2,6 +2,7 @@
 import type { Estimate, Interval, ResultTable, StatResult, TableCell } from "../types";
 import { columnOf, groupHeading, isYesNo, labelWithUnit, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
 import { CHANGE, commonLevels, correlationPairs, pairKey } from "../run/measures";
+import { alternativesNote } from "../run/alternatives";
 import { summaryDetails, type CategoryGroup } from "../run/summaries";
 import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, statisticCell, statisticText, table, testName, testNote } from "./cells";
 import { formatNumber, limitsText, inSentence, listText, pText } from "./format";
@@ -24,6 +25,13 @@ const refusals = (results: Finished["results"], name: (key: string) => string): 
 
 const pctCi = (e: Estimate): TableCell =>
   cell(`${formatNumber(e.value, "proportion")}${e.ci ? ` (${limitsText(e.ci, "proportion")})` : ""}`, [e.value * 100, ...(e.ci ? [e.ci.low * 100, e.ci.high * 100] : [])], { align: "center" });
+
+/** Each pair is exact or approximate by itself. */
+function pairExactness(list: StatResult[]): string {
+  const each = list.flatMap((r) => ((r.details.comparisons ?? []) as { exact?: boolean }[]).flatMap((c) => (typeof c.exact === "boolean" ? [c.exact] : [])));
+  if (!each.length || !/signed.rank/i.test(list[0].method)) return "";
+  return each.every(Boolean) ? " (exact P)" : each.some(Boolean) ? " (exact P for pairs without ties or unchanged patients, approximate P for the others)" : " (approximate P)";
+}
 
 export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>): ResultTable[] {
   const ids = [...new Set(spec.measures)];
@@ -84,6 +92,8 @@ export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>
       [
         [...(first.kind === "numeric" ? [first.style === "median_iqr" ? "IQR" as const : "SD" as const] : []), ...(changes.some(Boolean) ? ["CI" as const] : [])].map((k) => abbreviations(k).slice(0, -1)).join("; ").replace(/.$/, "$&."),
         testNote(named, true),
+        ...tests.map((t, i) => alternativesNote(group ? `the change in ${groupHeading(group, groups[i].label)}` : "the change", t)),
+        alternativesNote("the change between groups", changeTest),
         mixed ? "Means and SDs are of the values recorded at each time; the mixed model also uses patients with some measurements missing." : "Only patients with every measurement are included.",
         missingNote([...columns, ...(group ? [group] : [])]),
         ...refusals(results, (k) => (k.startsWith("g") && group ? groups[Number(/\d+/.exec(k)?.[0] ?? 1) - 1]?.label ?? k : "Comparison")),
@@ -101,7 +111,7 @@ export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>
         // McNemar's change is second minus first; the label from the engine is turned to match.
         ...r.estimates.map((e) => [rowLabel(share ? e.label.split(" − ").reverse().join(" − ") : e.label, label ? 1 : 0), share ? pctCi(e) : estimateCell(e.value, e.ci, digits), pCell(e.p)]),
       ]),
-      [abbreviations("CI"), `${posts[0].r.label}; P values corrected by Bonferroni's method, intervals not corrected.`],
+      [abbreviations("CI"), `${posts[0].r.label}${pairExactness(posts.map((p) => p.r))}; P values corrected by ${/holm/i.test(`${posts[0].r.label} ${posts[0].r.choices.join(" ")}`) ? "Holm" : "Bonferroni"}'s method, intervals not corrected.`],
     ));
   }
   if (between?.method === "rm_anova") {
@@ -113,7 +123,7 @@ export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>
         rowLabel(e.label), numberCell(e.F, "decimal"), cell([e.dfUsed, e.dfErrorUsed].map((v) => formatNumber(v, "decimal", Number.isInteger(v) ? 0 : 1)).join(", "), [e.dfUsed, e.dfErrorUsed], { align: "center" }),
         numberCell(e.partialEtaSquared, "decimal", 3), pCell(e.pUsed),
       ]),
-      ["The group × time row tests whether the groups changed differently over time.", `${between.label}; ${between.choices.find((c) => /spheric|correction applied/i.test(c)) ?? ""}.`],
+      ["The group × time row tests whether the groups changed differently over time.", `${between.label}; ${between.choices.find((c) => /correction applied/i.test(c)) ?? ""}, whatever Mauchly's test showed.`],
     ));
   }
   if (mixed) {
@@ -139,6 +149,11 @@ export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>
 export const COEFFICIENT: Record<string, { symbol: string; name: string }> = {
   pearson: { symbol: "r", name: "Pearson's correlation" }, spearman: { symbol: "ρ", name: "Spearman's rank correlation" }, kendall: { symbol: "τ", name: "Kendall's tau-b" },
 };
+/** The correlations of one pair inside each group of `by`. */
+export function groupParts(results: Finished["results"], key: string): { label: string; r: StatResult }[] {
+  return results.filter((r) => r.key.startsWith(`${key}__in_g`)).map((r) => ({ label: /^within .*?: (.*)$/.exec(r.result.choices[0] ?? "")?.[1] ?? String(r.result.details.group ?? ""), r: r.result }));
+}
+
 export function correlationTables({ spec, data, results }: Finished<SpecOf<"correlation">>): ResultTable[] {
   const shown = correlationPairs(spec).map(([x, y]) => ({ x: columnOf(data, x), y: columnOf(data, y), r: resultOf(results, pairKey(x, y)) }));
   const ok = shown.filter((s) => s.r?.status === "ok");
@@ -146,20 +161,30 @@ export function correlationTables({ spec, data, results }: Finished<SpecOf<"corr
   const used = new Map<string, string[]>();
   for (const s of ok) if (s.r) used.set(COEFFICIENT[s.r.method].name, [...(used.get(COEFFICIENT[s.r.method].name) ?? []), `${s.x.label} and ${s.y.label}`]);
   const mixedMethods = used.size > 1;
+  const by = spec.by ? columnOf(data, spec.by) : null;
   return [table(
     `${spec.id}_table`, spec.title || `Correlation between ${listText([...new Set(shown.flatMap((s) => [s.x.label, s.y.label]))].slice(0, 6).map(inSentence))}`,
     [[head("Variables", { align: "left" }), head("n"), head("Coefficient (95% CI)"), head("P value")]],
-    ok.map(({ x, y, r }) => {
+    ok.flatMap(({ x, y, r }) => {
       const e = r?.estimates[0];
       if (!r || !e) return [];
       const symbol = COEFFICIENT[r.method].symbol;
-      return [rowLabel(`${x.label} and ${y.label}`), numberCell(r.n, "count"), { ...estimateCell(e.value, e.ci, 2), text: `${symbol} = ${estimateCell(e.value, e.ci, 2).text}` }, pCell(r.p)];
+      const line = (label: TableCell, one: StatResult): TableCell[] => {
+        const v = one.estimates[0];
+        const c = estimateCell(v?.value, v?.ci, 2);
+        return [label, numberCell(one.n, "count"), one.status === "ok" && v ? { ...c, text: `${symbol} = ${c.text}` } : blank("–"), one.status === "ok" ? pCell(one.p) : blank("–")];
+      };
+      const name = rowLabel(`${x.label} and ${y.label}`);
+      const inside = groupParts(results, pairKey(x.id, y.id));
+      return [line(name, r), ...inside.map((g) => line(rowLabel(by ? groupHeading(by, g.label) : g.label, 1), g.r))];
     }),
     [
       abbreviations("CI"),
       mixedMethods ? `${[...used].map(([m]) => `${COEFFICIENT[m.startsWith("Pearson") ? "pearson" : m.startsWith("Spearman") ? "spearman" : "kendall"].symbol}, ${m}`).join("; ")}.` : `${[...used.keys()][0]}.`,
       `Coefficients run from −1 to 1; 0 means no ${used.has(COEFFICIENT.pearson.name) && !mixedMethods ? "straight-line" : "steady"} relationship.`,
       missingNote([...new Set([...spec.variables, ...(spec.with ?? [])])].map((id) => columnOf(data, id))),
+      by ? `The indented lines give the same correlation inside each category of ${inSentence(by.label)}. A difference between them was not tested.` : null,
+      ...ok.flatMap((s) => groupParts(results, pairKey(s.x.id, s.y.id)).filter((g) => g.r.status === "refused").map((g) => `${s.x.label} and ${s.y.label}, ${by ? groupHeading(by, g.label) : g.label}: ${g.r.refusal ?? ""}`)),
       ...shown.filter((s) => s.r?.status === "refused").map((s) => `${s.x.label} and ${s.y.label}: ${s.r?.refusal ?? ""}`),
     ],
   )];

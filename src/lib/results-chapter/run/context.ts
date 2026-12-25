@@ -20,6 +20,12 @@ export function mainFirst(ids: readonly string[], primary: string | undefined): 
 }
 export type SpecOf<T extends AnalysisSpec["type"]> = Extract<AnalysisSpec, { type: T }>;
 
+/** Every predictor studied: the plan's list and those it always keeps in the model. */
+export const predictorsOf = (spec: SpecOf<"regression">): string[] => [...new Set([...spec.predictors, ...(spec.keep ?? [])])];
+/** Which predictors the P value screen let into the multivariable model. In `details.selection`. */
+export interface Selection { below: number; entered: { id: string; p: number | null; kept: boolean }[]; left: { id: string; p: number | null }[] }
+export const selectionOf = (results: readonly KeyedResult[]): Selection | undefined => results.find((r) => r.key === "multi")?.result.details.selection as Selection | undefined;
+
 export function columnOf(data: Dataset, id: string): Column {
   return data.columns.find((c) => c.id === id) ?? { id, label: id, kind: "text", missing: 0, sourceIndex: -1 };
 }
@@ -62,6 +68,15 @@ export function isScore(c: Column): boolean {
   if (c.kind !== "ordinal") return false;
   return !c.levels?.length || (c.levels.length > 6 && c.levels.every((l) => typeof l.value === "number"));
 }
+/**
+ * A category recorded only as the numbers 0, 1, 2 (number of sites, grade). The numbers
+ * are taken as an order, so groups are compared by ranks, and the reader is told.
+ */
+export function isCodedOrder(data: Dataset, c: Column): boolean {
+  if ((c.kind !== "nominal" && c.kind !== "ordinal") || isScore(c)) return false;
+  const levels = levelsOf(data, c);
+  return levels.length > 2 && levels.every((l) => /^(code\s*)?\d+$/i.test(l.label.trim()));
+}
 /** The dataset with scores marked as measurements, so the engine treats them as numbers. */
 export function scoresAsNumbers(data: Dataset): Dataset {
   if (!data.columns.some(isScore)) return data;
@@ -86,5 +101,9 @@ export function groupHeading(column: Column, label: string): string {
 }
 /** "Diabetes" for yes; "Outcome: died" when the word carries meaning. */
 export function eventLabel(column: Column, level: Level): string {
-  return /^(yes|y|true|present|done|1)$/i.test(level.label.trim()) ? column.label : `${column.label}: ${level.label}`;
+  return /^(yes|y|true|present|done)$/i.test(level.label.trim()) ? column.label : `${column.label}${/^\d+$/.test(level.label.trim()) ? "" : ":"} ${level.label}`;
+}
+/** "with" and "without" the condition say it all: not so for alive/died or normal/abnormal. */
+export function isPlainYesNo(levels: readonly Level[]): boolean {
+  return isYesNo(levels) && /^(yes|y|present|true|done|\+|\+ve)$/i.test(levels[1].label.trim());
 }

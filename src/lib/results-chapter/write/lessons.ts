@@ -59,7 +59,7 @@ export const LESSONS = {
     assumes: "The two groups are independent and the values are roughly normal within each group. Equal variances are not needed.",
     caution: "Its degrees of freedom are usually not a whole number. That is correct and not an error.",
     viva: [
-      { question: "Why Welch's test rather than Student's?", answer: "The spread was not the same in the two groups. Student's test pools the variances and can then give a misleading P value, mostly when the group sizes also differ." },
+      { question: "Why Welch's test rather than Student's?", answer: "Equal spread could not be assumed: Levene's test was significant, or one SD was more than twice the other, or a very small group was compared with a large one. Student's test pools the variances and can then give a misleading P value, mostly when the group sizes also differ." },
       { question: "What do you lose by using Welch's test when the variances are in fact equal?", answer: "Almost nothing: a very small amount of power." },
       NORMALITY, P_VALUE, CI,
     ],
@@ -94,7 +94,7 @@ export const LESSONS = {
     assumes: "The groups are independent and the values are roughly normal within each group.",
     caution: "Like ordinary ANOVA, it says that some group differs, not which. The Games-Howell comparisons that go with it do not assume equal variances either.",
     viva: [
-      { question: "Why Welch's ANOVA rather than the usual one?", answer: "Levene's test showed that the spread differed between the groups. The usual F test can then give too many or too few false positives." },
+      { question: "Why Welch's ANOVA rather than the usual one?", answer: "The groups could not be assumed to have equal spread: Levene's test was significant, or one SD was more than twice another, or a very small group was compared with a large one. The usual F test can then give too many or too few false positives." },
       { question: "Which post hoc test goes with it?", answer: "Games-Howell, because it also does not need equal variances or equal group sizes." },
       { question: "What does Levene's test check?", answer: "Whether the spread is the same in all groups. A P value below 0.05 suggests that it is not." },
     ],
@@ -181,10 +181,11 @@ export const LESSONS = {
   rm_anova: {
     name: "Repeated-measures ANOVA",
     what: "Repeated-measures ANOVA compares the means of three or more measurements made on the same patients. It separates the change over time from the steady differences between patients.",
-    assumes: "The values are roughly normal, and the variances of the differences between every pair of times are similar (sphericity). The Greenhouse-Geisser correction is applied when they are not. Every patient must have every measurement.",
+    assumes: "The values are roughly normal, and the variances of the differences between every pair of times are similar (sphericity). The Greenhouse-Geisser correction is always applied here, so this need not hold exactly. Every patient must have every measurement.",
     caution: "Patients with one missing visit are left out altogether, which can bias the result if patients dropped out because they were doing badly.",
     viva: [
-      { question: "What is sphericity?", answer: "The differences between any two time points have about the same variance. Mauchly's test checks it. If it fails, the degrees of freedom are reduced by the Greenhouse-Geisser or Huynh-Feldt correction." },
+      { question: "What is sphericity?", answer: "The differences between any two time points have about the same variance. Mauchly's test checks it, and the Greenhouse-Geisser correction allows for it by reducing the degrees of freedom." },
+      { question: "Why was the correction used even when Mauchly's test was not significant?", answer: "With few patients Mauchly's test misses real departures, so a clear result does not prove sphericity. When sphericity does hold, the correction changes almost nothing." },
       { question: "Why not repeat paired t tests?", answer: "Each test adds to the chance of a false positive. One overall test keeps it at 5%, and corrected pairwise tests follow." },
       { question: "What happens to patients with a missing visit?", answer: "This method leaves them out. A linear mixed model can use the visits they did attend." },
     ],
@@ -269,6 +270,28 @@ export const LESSONS = {
       { question: "How many factors can go in the model?", answer: "A common guide is 10 events for each factor. With fewer, the odds ratios are unstable and too extreme." },
       { question: "What does it mean if the confidence interval includes 1?", answer: "The association is not significant at the 5% level: the data fit both higher and lower odds." },
       { question: "What is confounding?", answer: "A third factor linked to both the exposure and the outcome makes them seem related, or hides a relation. Multivariable analysis adjusts for the confounders that were measured." },
+    ],
+  },
+  firth: {
+    name: "Firth's penalised logistic regression",
+    what: "This is logistic regression with a small correction (a penalty) that pulls extreme results back towards no effect. Ordinary logistic regression gives odds ratios that are too far from 1 when there are few events, and endless ones when a factor predicts the outcome perfectly. Firth's method gives usable odds ratios in both cases. They are read in the usual way: above 1 the odds of the outcome are higher, below 1 lower.",
+    assumes: "The same as ordinary logistic regression, except that it copes with fewer events: the patients are independent and continuous factors act steadily on the log-odds.",
+    caution: "It repairs the bias from few events but cannot add information, so the intervals stay wide. A wide interval is an honest answer.",
+    viva: [
+      { question: "Why Firth's method and not ordinary logistic regression?", answer: "There were few events for the number of factors. Ordinary logistic regression then gives odds ratios that are too extreme. Firth's penalty removes most of that bias." },
+      { question: "What is separation?", answer: "A factor, or a mix of factors, predicts the outcome perfectly: for example, every patient with it had the event. The ordinary odds ratio is then infinite. Firth's method still gives a finite one." },
+      { question: "Why are the confidence limits not evenly placed around the odds ratio?", answer: "They are profile likelihood limits, which follow the real shape of the likelihood. With few events that shape is lopsided, and the usual (Wald) limits would be misleading." },
+      { question: "Does it allow any number of factors?", answer: "No. It lowers the bias, but a model with many factors and few events is still unstable. The factors should be few and chosen in advance." },
+    ],
+  },
+  rate: {
+    name: "The event rate",
+    what: "An event rate is the number of events divided by the total time that all patients were followed (person-time). Ten patients followed for two years give 20 person-years, and so do 20 patients followed for one year.",
+    assumes: "Events come at about the same pace throughout follow-up, and one patient's event does not make another's more likely.",
+    caution: "A rate is not a risk. It is for an amount of person-time, so it can be compared with other studies whose follow-up was longer or shorter.",
+    viva: [
+      { question: "What is the difference between a rate and a risk?", answer: "Risk is the share of patients who had the event in a stated period. A rate divides events by person-time, so it allows for patients who were followed for different lengths of time." },
+      { question: "Why use an exact Poisson interval?", answer: "Events are counts and are often few. The exact interval is right even with a handful of events, and gives a sensible upper limit when there are none." },
     ],
   },
   poisson: {
@@ -387,6 +410,20 @@ export const LESSONS = {
   },
 } satisfies Record<string, Lesson>;
 
+/** Said when the plan chose the factors of a model by their P value. */
+export const SCREENING: Pick<Lesson, "caution" | "viva"> = {
+  caution: "The factors in this model were chosen by their univariable P value. This is common but weak practice. It can leave out a real confounder that looks unimportant alone, and because the same data chose the factors and tested them, the remaining P values look smaller than they should.",
+  viva: [{ question: "Is it right to choose factors by their univariable P value?", answer: "It is common, but not recommended. A factor can matter only after adjustment, and testing what the data themselves picked makes the results look too good. It is better to choose factors in advance from what is known about the disease, and to say so." }],
+};
+/** Said when a fitted model is tested as a marker. */
+export const BORDERLINE: Pick<Lesson, "viva"> = {
+  viva: [{ question: "Another test gives a different answer. Why not report that one?", answer: "Because the test was fixed by a rule before the result was seen. Choosing the test that gives the P value you want makes false positives far more common. I report the test the rule chose, show the others, and call the finding borderline." }],
+};
+export const APPARENT: Pick<Lesson, "caution" | "viva"> = {
+  caution: "The AUC of a model here is its apparent performance: it was tested on the patients it was built from, which flatters it. Expect a lower AUC in new patients.",
+  viva: [{ question: "Was the model validated?", answer: "No. The AUC shown is apparent performance, on the same patients that built the model. To know how it does in new patients it needs cross-validation or bootstrapping, or better, a separate group of patients." }],
+};
+
 export type LessonId = keyof typeof LESSONS;
 
 /** Engine method names → lesson. */
@@ -395,7 +432,7 @@ const ALIASES: Record<string, LessonId> = {
   chi_square_yates: "chi_square", mcnemar_exact: "mcnemar", weighted_kappa: "kappa", fleiss_kappa: "kappa",
   kaplan_meier: "survival", log_rank: "survival", logrank: "survival", km: "survival",
   delong_compare: "roc", kruskal_wallis: "kruskal", mixed_model: "lmm", linear_mixed_model: "lmm",
-  linear_regression: "linear", logistic_regression: "logistic", firth_logistic: "logistic",
+  linear_regression: "linear", logistic_regression: "logistic", firth_logistic: "firth", incidence_rate: "rate",
   poisson_regression: "poisson", robust_poisson: "risk_ratio", negative_binomial: "poisson",
   diagnostic_accuracy: "diagnostic", mcnemar_diagnostic: "diagnostic",
 };

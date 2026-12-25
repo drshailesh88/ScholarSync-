@@ -8,7 +8,8 @@ import { cochranQ, friedman, mcnemar, pairedT, pairwisePaired, rmAnova, wilcoxon
 import { refuse } from "../stats/support";
 import type { Column, Dataset, Level, Row, StatResult } from "../types";
 import { listText } from "../write/format";
-import { checkNormality, type NormalityCheck } from "./choose";
+import { withAlternatives, withExactness } from "./alternatives";
+import { checkNormality, type NormalityCheck, RULES } from "./choose";
 import { columnOf, isCategorical, isScore, levelOfRow, levelsOf, type KeyedResult, type SpecOf } from "./context";
 import { isNumeric, runCompare } from "./groups";
 import { unique } from "./models";
@@ -74,7 +75,7 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
       return { label: g.level ? g.label : ids.length === 2 ? "Change" : "Residuals", values };
     }), ids.length === 2 ? "Roughly normal changes" : "Roughly normal residuals");
   const normal = !score && (shape?.normal ?? false);
-  const useMixed = kind === "number" && (named === "lmm" || (named === undefined && normal && ids.length > 2 && lost > 0.1 * rows.length && rows.length >= 10));
+  const useMixed = kind === "number" && (named === "lmm" || (named === undefined && normal && ids.length > 2 && lost > RULES.MIXED_MISSING * rows.length && rows.length >= RULES.MIXED_PATIENTS));
   const used: GroupOfRows[] = useMixed ? groups : groups.map((g) => ({ ...g, rows: completeRowsOf(data, ids, g.rows) }));
 
   const out: KeyedResult[] = columns.map((c) => ({
@@ -96,7 +97,7 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
       const table = levels.map((_, i) => levels.map((__, j) => first.filter((v, r) => v === i + 1 && second[r] === j + 1).length));
       if (kind === "categories") return withFirst(mcnemar(table), ["chosen because each patient was placed in one of several categories twice"]);
       const changed = table[0][1] + table[1][0];
-      const exact = named === "mcnemar_exact" || (named !== "mcnemar" && changed < 25);
+      const exact = named === "mcnemar_exact" || (named !== "mcnemar" && changed < RULES.MCNEMAR_EXACT);
       const why = named === "mcnemar" || named === "mcnemar_exact" ? "test named in the plan" : exact ? `exact version chosen because only ${changed} patients changed` : `chosen because the same yes/no measure was recorded twice and ${changed} patients changed`;
       return withFirst(mcnemar(table, { variant: exact ? "exact" : "corrected", levels: levels.map((l) => l.label) }), [why]);
     }
@@ -107,7 +108,9 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
         : score ? "chosen because the measure is a score: ranks are compared, not means"
           : ranks ? "chosen because the changes were not normally distributed" : "chosen because the changes were roughly normally distributed";
       const pair: [string, string] = [labels[1], labels[0]];
-      const r = withFirst(ranks ? wilcoxonSignedRank(second, first, { labels: pair }) : pairedT(second, first, { labels: pair }), [why], checks);
+      const byRanks = (): StatResult => withExactness(wilcoxonSignedRank(second, first, { labels: pair }));
+      const byMeans = (): StatResult => pairedT(second, first, { labels: pair });
+      const r = withAlternatives(withFirst(ranks ? byRanks() : byMeans(), [why], checks), () => (isNumeric(columns[0]) && (!ranks || first.filter((v, i) => v !== null && second[i] !== null).length >= RULES.LEAST_FOR_MEANS) ? [ranks ? byMeans() : byRanks()] : []));
       const moved = first.filter((v, i) => v !== null && second[i] !== null && v !== second[i]).length;
       return r.status === "ok" && ranks && 2 / 2 ** moved > 0.05 ? { ...r, warnings: [...r.warnings, `With only ${moved} patients who changed, this test cannot give P below 0.05, whatever the values.`] } : r;
     }
@@ -116,16 +119,16 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
       : named ? `the plan named a two-occasion test; with ${ids.length} occasions its equivalent for several occasions was used`
         : score ? "chosen because the measure is a score: ranks are compared, not means"
           : ranks ? "chosen because the values were not normally distributed" : "chosen because the values were roughly normally distributed";
-    return withFirst(ranks ? friedman(values, { labels }) : rmAnova(values, { labels }), [why], checks);
+    return withFirst(ranks ? friedman(values, { labels }) : rmAnova(values, { labels, correction: "greenhouse_geisser" }), ranks ? [why] : [why, ALWAYS_CORRECTED], checks);
   };
   const followUp = (g: GroupOfRows, main: StatResult): StatResult | null => {
     if (ids.length < 3 || main.status !== "ok" || !((main.p ?? 1) < 0.05) || kind === "categories") return null;
     const values = ids.map((id) => coded(data, columnOf(data, id), g.rows).map((v) => (kind === "yes_no" && v !== null ? v - 1 : v)));
     const test = kind === "yes_no" ? "mcnemar_exact" : main.method === "friedman" ? "wilcoxon_signed_rank" : "paired_t";
     const why = ["run because the overall test was significant"];
-    if (kind === "yes_no") return withFirst(pairwisePaired(values, { test, labels }), why);
+    if (kind === "yes_no") return withFirst(pairwisePaired(values, { test, labels, adjust: "holm" }), why);
     // Last occasion first, so that every difference is later minus earlier; then back to reading order.
-    const r = pairwisePaired([...values].reverse(), { test, labels: [...labels].reverse() });
+    const r = pairwisePaired([...values].reverse(), { test, labels: [...labels].reverse(), adjust: "holm" });
     const pairs = r.details.comparisons;
     return withFirst({ ...r, estimates: [...r.estimates].reverse(), details: { ...r.details, ...(Array.isArray(pairs) ? { comparisons: [...pairs].reverse() } : {}) } }, why);
   };
@@ -153,13 +156,16 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
   if (ids.length > 2 && (named === "rm_anova" || (named === undefined && normal))) {
     const members = used.flatMap((g, i) => g.rows.map(() => i + 1));
     const all = used.flatMap((g) => g.rows);
-    out.push({ key: "between", result: withFirst(rmAnova(ids.map((id) => coded(data, columnOf(data, id), all)), { labels, group: members }), ["tests whether the groups changed differently over time"]) });
-  } else {
+    out.push({ key: "between", result: withFirst(rmAnova(ids.map((id) => coded(data, columnOf(data, id), all)), { labels, group: members, correction: "greenhouse_geisser" }), ["tests whether the groups changed differently over time", ALWAYS_CORRECTED]) });
+  }
+  {
     const changed = changeData(data, ids, used.flatMap((g) => g.rows));
     out.push(...runCompare({ id: spec.id, title: spec.title, type: "compare_groups", group: group.id, variables: [CHANGE], posthoc: "none", test: named === "paired_t" ? "welch_t" : named === "wilcoxon_signed_rank" ? "mann_whitney" : "auto" }, changed));
   }
   return out;
 }
+
+const ALWAYS_CORRECTED = "corrected whatever Mauchly's test shows, because with few patients that test misses unequal spread";
 
 /** The change from the first to the last occasion as a column of its own. */
 export function changeData(data: Dataset, ids: readonly string[], rows: Row[]): Dataset {
@@ -181,16 +187,23 @@ export function correlationPairs(spec: SpecOf<"correlation">): [string, string][
 }
 export const pairKey = (x: string, y: string): string => `${x}__${y}`;
 
+/** The key of a correlation inside the i-th group (from 0) of `by`. */
+export const groupKey = (key: string, i: number): string => `${key}__in_g${i + 1}`;
+
 export function runCorrelation(spec: SpecOf<"correlation">, data: Dataset): KeyedResult[] {
   const pairs = correlationPairs(spec);
   if (!pairs.length) throw new Error("A correlation needs two different variables.");
   if (pairs.length > 200) throw new Error(`${pairs.length} correlations is too many to interpret. Choose the pairs that answer the question.`);
-  return pairs.map(([x, y]) => {
+  const by = spec.by ? columnOf(data, spec.by) : null;
+  if (by && !isCategorical(by)) throw new Error(`"${by.label}" is not a set of categories, so it cannot form the groups. Divide it into ranges first.`);
+  const groups = by ? splitRows(data, by).groups : [];
+  if (groups.length > 12) throw new Error(`"${by?.label}" has ${groups.length} categories. Combine them into a few groups first.`);
+  return pairs.flatMap(([x, y]): KeyedResult[] => {
     const columns = [columnOf(data, x), columnOf(data, y)];
     const bad = columns.find((c) => !isNumeric(c) && c.kind !== "ordinal");
     const key = pairKey(x, y);
     const label = `${columns[0].label} and ${columns[1].label}`;
-    if (bad) return { key, result: refuse("correlation", label, 0, `"${bad.label}" is not a measurement or an ordered scale, so it cannot be correlated. Compare groups instead.`) };
+    if (bad) return [{ key, result: refuse("correlation", label, 0, `"${bad.label}" is not a measurement or an ordered scale, so it cannot be correlated. Compare groups instead.`) }];
     const table = complete(transpose(columns.map((c) => coded(data, c, data.rows))));
     const [a, b] = [0, 1].map((j) => table.map((r) => r[j]));
     const measured = columns.every((c) => c.kind === "continuous");
@@ -200,9 +213,16 @@ export function runCorrelation(spec: SpecOf<"correlation">, data: Dataset): Keye
     const why = !auto ? "method named in the plan"
       : !measured ? "chosen because at least one variable is an ordered scale"
         : shape.normal ? "chosen because both variables were roughly normally distributed" : "chosen because at least one variable was not normally distributed";
-    const r = method === "pearson" ? pearson(a, b) : method === "kendall" ? kendall(a, b) : spearman(a, b);
+    const run = (p: number[], q: number[]): StatResult => (method === "pearson" ? pearson(p, q) : method === "kendall" ? kendall(p, q) : spearman(p, q));
+    const r = run(a, b);
     const missing = data.rows.length - table.length;
-    return { key, result: withFirst({ ...r, details: { ...r.details, missing } }, [why, ...(missing ? [`${missing} patients without both values left out`] : [])], measured ? [shape.check] : []) };
+    const whole: KeyedResult = { key, result: withFirst({ ...r, details: { ...r.details, missing } }, [why, ...(missing ? [`${missing} patients without both values left out`] : [])], measured ? [shape.check] : []) };
+    // Inside each group the same coefficient is used, so that the groups can be read side by side.
+    return [whole, ...groups.map((g, i): KeyedResult => {
+      const inside = complete(transpose(columns.map((c) => coded(data, c, g.rows))));
+      const part = run(inside.map((row) => row[0]), inside.map((row) => row[1]));
+      return { key: groupKey(key, i), result: withFirst({ ...part, details: { ...part.details, group: g.label, missing: g.rows.length - inside.length } }, [`within ${by?.label}: ${g.label}`, "same coefficient as for all patients together"]) };
+    })];
   });
 }
 

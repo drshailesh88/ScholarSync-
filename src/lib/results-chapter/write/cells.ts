@@ -73,7 +73,7 @@ export function missingNote(items: { label: string; missing: number }[]): string
 export function testNote(tests: Map<string, string[]>, always = false): string | null {
   const entries = [...tests];
   if (entries.length === 0) return null;
-  if (entries.length === 1 && !always) return `P values are from the ${testName(entries[0][0])}.`;
+  if (entries.length === 1 && !always) return `P values are from ${theTest(entries[0][0])}.`;
   return `Tests: ${entries.map(([t, vars]) => `${testName(t)} (${vars.join(", ")})`).join("; ")}.`;
 }
 /** Labels read as names mid-sentence: "chi-square test", "Welch's t test". */
@@ -82,6 +82,9 @@ export function testName(label: string): string {
     ? label
     : label.charAt(0).toLowerCase() + label.slice(1);
 }
+
+/** "Welch's ANOVA", but "the one-way ANOVA". */
+export const theTest = (label: string): string => (/^\S+'s /.test(label) || !/(tests?|ANOVA)( \(.*\))?$/.test(label) ? testName(label) : `the ${testName(label)}`);
 
 export function table(id: string, title: string, header: TableCell[][], rows: TableCell[][], footnotes: (string | null | undefined)[]): ResultTable {
   return { id, title, header, rows, footnotes: footnotes.filter((f): f is string => !!f) };

@@ -4,6 +4,7 @@
  */
 import type { AnalysisSpec, StatResult } from "../types";
 import { summaryDetails, type CategoryGroup, type NumericGroup } from "../run/summaries";
+import { alternativesOf } from "../run/alternatives";
 import { mixedDetails, type MixedContrast } from "../write/measureTables";
 import { regressionDetails } from "../write/modelTables";
 import type { KeyedResult } from "../run/context";
@@ -22,7 +23,7 @@ export function expectedValues(output: { spec: AnalysisSpec; results: readonly K
     if (result.status !== "ok") continue;
     const id = `${output.spec.id}.${key}`;
     const add = (name: string, value: number | null | undefined): void => {
-      if (typeof value === "number" && (Number.isFinite(value) || (endless && !Number.isNaN(value)))) out.push({ id: `${id}.${name}`, value, ...tolerate(result, name) });
+      if (typeof value === "number" && (Number.isFinite(value) || (endless && !Number.isNaN(value)))) out.push({ id: `${id}.${name}`, value, ...tolerate(result, name, value) });
     };
     core(result, add);
     extras(result, add);
@@ -31,12 +32,20 @@ export function expectedValues(output: { spec: AnalysisSpec; results: readonly K
 }
 
 /** Two results that no two programs give to the last digit. */
-function tolerate(r: StatResult, name: string): { tolerance?: number } {
+function tolerate(r: StatResult, name: string, value: number): { tolerance?: number } {
   // A P value found by simulation moves by a few standard errors between runs.
   if (r.method === "fisher" && r.details.exact === false && name === "p") return { tolerance: 0.2 };
   if (/^pairwise_/.test(r.method) && r.details.simulated === true) return { tolerance: 0.2 };
   // R stops its search for these limits early (fisher.test calls uniroot with its loose default).
-  if (r.method === "fisher" && name.startsWith("e1")) return { tolerance: 1e-3 };
+  if (r.method === "fisher" && name.startsWith("e1")) return { tolerance: Math.max(1e-3, 1.3e-4 * Math.max(value, 1 / value)) };   // it searches between 0 and 1 to about 1e-4
+  // ptukey() is exact to about 1e-11, which shows in very small P values.
+  // With few, fractional degrees of freedom R's ptukey() is itself off by up to about 2e-6 (its
+  // integration grid is coarse there; a direct numerical integral sides with ours, see expected.test.ts).
+  if (r.method === "games_howell" && /^e\d+\.(p|low|high)$/.test(name)) {
+    const df = (r.details.comparisons as { df?: number }[] | undefined)?.[Number(/\d+/.exec(name)?.[0]) - 1]?.df;
+    if (df !== undefined && df < 5 && !Number.isInteger(df)) return { tolerance: 5e-4 };
+  }
+  if (/^(tukey|games_howell)$/.test(r.method) && name.endsWith(".p")) return { tolerance: 1e-5 };
   // glm() takes its standard errors from the step before the last.
   if (/^(logistic|poisson|robust_poisson)/.test(r.method)) return { tolerance: 1e-5 };
   // Degrees of freedom from numerical derivatives of the likelihood.
@@ -107,6 +116,9 @@ function extras(r: StatResult, add: Add): void {
       add(`g${i + 1}.events`, g.events);
       add(`g${i + 1}.follow_up`, g.medianFollowUp.value);
     });
+  for (const a of alternativesOf(r)) add(`alt.${a.method}.p`, a.p);
+  if (r.method === "incidence_rate")
+    (r.details.groups as { events: number; time: number }[]).forEach((g, i) => { add(`g${i + 1}.events`, g.events); add(`g${i + 1}.time`, g.time); });
   if (/^pairwise_(chi_square|chi_square_yates|fisher)$/.test(r.method))
     (r.details.comparisons as { statistic: number | null; p: number; pAdjusted: number }[]).forEach((p, i) => {
       add(`pair${i + 1}.statistic`, p.statistic);

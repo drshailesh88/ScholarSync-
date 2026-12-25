@@ -229,10 +229,41 @@ export function cases(): Case[] {
         { id: "a4", title: "Change of category", type: "paired", measures: ["reader_a", "reader_c"] },
       ]),
     },
+    {
+      name: "choices for each variable", dataset: birthwt,
+      plan: plan("What predicts low birth weight?", "cohort", [
+        { id: "a1", title: "Named for each variable", type: "compare_groups", group: "low", variables: ["age", "lwt", "race", "smoke", "ht", "ui"], test: "student_t", tests: { lwt: "mann_whitney", smoke: "chi_square_yates", ht: "chi_square", ui: "welch_t" } },
+        { id: "a2", title: "Three groups", type: "compare_groups", group: "race", variables: ["age", "lwt", "ht", "smoke"], tests: { age: "student_t", lwt: "chi_square", ht: "chi_square", smoke: "chi_square" } },
+        { id: "a3", title: "Correlation by smoking", type: "correlation", variables: ["age", "lwt"], with: ["bwt"], by: "smoke" },
+        { id: "a4", title: "Correlation by group, ranks", type: "correlation", variables: ["age", "lwt"], by: "race", method: "kendall" },
+        { id: "a5", title: "Screened model", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ht", "ui", "ptl"], keep: ["age"], select: { below: 0.05 } },
+        { id: "a6", title: "Screened linear model", type: "regression", family: "linear", outcome: "bwt", predictors: ["age", "lwt", "race", "smoke", "ftv"], select: { below: 0.1 } },
+        { id: "a7", title: "Nothing passes", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "ftv"], select: { below: 0.001 } },
+        { id: "a8", title: "Firth", type: "regression", family: "logistic", outcome: "ht", predictors: ["age", "race", "smoke"], univariable: true, multivariable: true, firth: true },
+        { id: "a9", title: "Firth, screened", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "race", "ht"], keep: ["smoke"], select: { below: 0.2 }, firth: true },
+      ]),
+    },
+    {
+      name: "rates and models", dataset: lung,
+      plan: plan("How often do patients die?", "survival", [
+        { id: "a1", title: "Rates by sex", type: "survival", time: "time", event: "status", group: "sex", timeUnit: "days", at: [365], ratePer: 1000 },
+        { id: "a2", title: "Rate overall", type: "survival", time: "time", event: "status", at: [365], ratePer: 100 },
+        { id: "a3", title: "Models as markers", type: "roc", outcome: "status", markers: ["age", "ph_karno"], models: [{ label: "Clinical model", predictors: ["age", "sex", "ph_ecog"] }, { label: "Full model", predictors: ["age", "sex", "ph_ecog", "wt_loss"] }], compare: true, cutoff: "youden", filter: [{ columnId: "ph_ecog", op: "<=", value: 2 }] },
+        { id: "a4", title: "Model alone", type: "roc", outcome: "status", markers: ["age"], models: [{ label: "Model", predictors: ["sex", "ph_karno"] }], cutoff: 65 },
+        { id: "a5", title: "Model that cannot be fitted", type: "roc", outcome: "status", markers: ["age"], models: [{ label: "Bad model", predictors: ["status"] }] },
+      ]),
+    },
+    { name: "borderline results", dataset: borderline(), plan: borderlinePlan() },
+    { name: "groups of one", dataset: smallGroups(), plan: plan("What is done with very small groups?", "cohort", [
+      { id: "a1", title: "By the rule", type: "compare_groups", group: "ward", variables: ["age", "stay", "died", "sites"] },
+      { id: "a2", title: "Means named", type: "compare_groups", group: "ward", variables: ["age", "stay", "died"], test: "welch_anova", posthoc: "holm" },
+      { id: "a3", title: "Two groups left", type: "compare_groups", group: "ward", variables: ["age", "stay"], test: "welch_t", filter: [{ columnId: "ward", op: "in", value: ["B", "C", "D"] }] },
+      { id: "a4", title: "Two groups left, ranks", type: "compare_groups", group: "ward", variables: ["late"] },
+    ]) },
     { name: "empty cells", dataset: emptyCells(), plan: plan("Do empty cells give endless limits and no nonsense?", "cohort", [
       { id: "a1", title: "By arm", type: "compare_groups", group: "arm", variables: ["event", "cured", "score"] },
       { id: "a2", title: "Fisher", type: "compare_groups", group: "arm", variables: ["event", "cured"], test: "fisher" },
-      { id: "a3", title: "Time to event", type: "survival", time: "time", event: "event", group: "arm", at: [6] },
+      { id: "a3", title: "Time to event", type: "survival", time: "time", event: "event", group: "arm", at: [6], ratePer: 100 },
       { id: "a4", title: "Accuracy", type: "diagnostic", reference: "event", tests: ["cured"] },
     ]) },
   ];
@@ -246,5 +277,53 @@ function emptyCells(): Dataset {
   const column = (id: string, label: string, kind: ColumnKind, levels?: Level[]): Column => ({ id, label, kind, levels, missing: 0, sourceIndex: -1 });
   return { name: "Empty cells", rows, columns: [
     column("arm", "Arm", "binary", words("A", "B")), column("event", "Bleeding", "binary", yes), column("cured", "Cured", "binary", yes), column("score", "Score", "continuous"), column("time", "Follow-up", "continuous"),
+  ] };
+}
+
+/** Weak effects in 40 variables of each kind, so that some fall between two tests. */
+function borderline(): Dataset {
+  let state = 20240607;
+  const next = (): number => { state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff; return (state >>> 8) / 0x7fffff; };
+  const bell = (): number => { let t = 0; for (let k = 0; k < 6; k++) t += next(); return (t - 3) * 1.4; };
+  const many = Array.from({ length: 16 }, (_, i) => i + 1);
+  const rows = Array.from({ length: 48 }, (_, i) => {
+    const arm = i % 2; const ward = i % 3;
+    const row: Record<string, number | null> = { arm, ward };
+    for (const k of many) {
+      row[`m${k}`] = Number((50 + 10 * bell() * (k % 3 === 0 && arm ? 1.7 : 1) + 5.5 * arm).toFixed(1));
+      row[`w${k}`] = Number((50 + 10 * bell() * (k % 3 === 0 && ward ? 1.8 : 1) + 4 * ward).toFixed(1));
+      row[`y${k}`] = next() < 0.3 + 0.25 * arm ? 1 : 0;
+      row[`o${k}`] = Math.min(2, Math.floor(next() * 3 + 0.5 * arm));
+      row[`p${k}`] = Number((60 + 8 * bell()).toFixed(1));
+      row[`q${k}`] = Number(((row[`p${k}`] ?? 0) - 2.8 + 7 * bell() - 2 * arm).toFixed(1));
+    }
+    return row;
+  });
+  const column = (id: string, label: string, kind: ColumnKind, levels?: Level[]): Column => ({ id, label, kind, levels, missing: 0, sourceIndex: -1 });
+  return { name: "Borderline", rows, columns: [
+    column("arm", "Arm", "binary", codes(0, "Control", "Drug")), column("ward", "Ward", "nominal", codes(0, "A", "B", "C")),
+    ...many.flatMap((k) => [column(`m${k}`, `Marker ${k}`, "continuous"), column(`w${k}`, `Level ${k}`, "continuous"), column(`y${k}`, `Sign ${k}`, "binary", yes),
+      column(`o${k}`, `Sites ${k}`, "nominal", codes(0, "0", "1", "2")), column(`p${k}`, `Before ${k}`, "continuous"), column(`q${k}`, `After ${k}`, "continuous")]),
+  ] };
+}
+function borderlinePlan(): AnalysisPlan {
+  const ids = (letter: string): string[] => Array.from({ length: 16 }, (_, i) => `${letter}${i + 1}`);
+  return plan("Which answers depend on the test?", "cohort", [
+    { id: "a1", title: "Two groups", type: "compare_groups", group: "arm", variables: [...ids("m"), ...ids("y"), ...ids("o")] },
+    { id: "a2", title: "Three groups", type: "compare_groups", group: "ward", variables: [...ids("w"), ...ids("y"), ...ids("o")] },
+    { id: "a3", title: "Ranks named", type: "compare_groups", group: "arm", variables: ids("m"), test: "mann_whitney" },
+    ...ids("p").map((p, i): AnalysisSpec => ({ id: `b${i + 1}`, title: `Pair ${i + 1}`, type: "paired", measures: [p, `q${i + 1}`], ...(i % 2 ? { group: "arm" } : {}) })),
+  ]);
+}
+
+/** Wards of 14, 12, 9 and 1; the last ward has no value of "late". */
+function smallGroups(): Dataset {
+  const rows = Array.from({ length: 36 }, (_, i) => {
+    const ward = i < 14 ? "A" : i < 26 ? "B" : i < 35 ? "C" : "D";
+    return { ward, age: 40 + ((i * 17) % 31) + (ward === "B" ? 6 : 0), stay: 2 + ((i * 11) % 13) / 2 + (ward === "C" ? 4 : 0), died: (i * 5) % 7 < 2 ? 1 : 0, sites: (i * 4) % 3, late: ward === "A" || ward === "B" ? (i * 13) % 29 : null };
+  });
+  const column = (id: string, label: string, kind: ColumnKind, levels?: Level[]): Column => ({ id, label, kind, levels, missing: rows.filter((r) => (r as Record<string, unknown>)[id] === null).length, sourceIndex: -1 });
+  return { name: "Small groups", rows, columns: [
+    column("ward", "Ward", "nominal", words("A", "B", "C", "D")), column("age", "Age", "continuous"), column("stay", "Stay", "continuous"), column("died", "Death", "binary", yes), column("sites", "Sites", "nominal", codes(0, "0", "1", "2")), column("late", "Late reading", "continuous"),
   ] };
 }

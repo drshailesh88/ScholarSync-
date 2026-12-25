@@ -8,11 +8,12 @@ import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, Dataset, ResultFigure,
 import { analysisCode } from "../r/generate";
 import { buildFigures } from "../write/buildFigures";
 import { buildTables } from "../write/tables";
-import type { Finished, KeyedResult } from "./context";
+import type { Finished, KeyedResult, SpecOf } from "./context";
 import { runCompare, runDescribe } from "./groups";
 import { runAgreement, runCorrelation, runPaired } from "./measures";
 import { runDiagnostic, runRegression, runRoc, runSurvival } from "./models";
 import { applyFilters, columnsOf, describeFilters, prepare, type Prepared } from "./prepare";
+import { withRocModels } from "./rocModels";
 import { patientNamer, readableResult, type RowOrigins } from "./wording";
 
 export const REFUSED_KEY = "analysis";
@@ -67,6 +68,7 @@ function runOne(prepared: Prepared, spec: AnalysisSpec, primary?: string, rowOri
 /** Tables, figures and R code for finished results. Each can fail alone without losing the numbers. */
 export function assemble(finished: Finished, whole: Dataset): AnalysisOutput {
   const { spec, results } = finished;
+  if (spec.type === "roc") finished = withRocModels(finished as Finished<SpecOf<"roc">>);
   return {
     spec, results,
     tables: attempt<ResultTable[]>(() => buildTables(finished), []),

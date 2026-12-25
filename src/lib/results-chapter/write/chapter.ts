@@ -5,12 +5,13 @@
  * `formatNumber`.
  */
 import type { AnalysisOutput, AnalysisPlan, ChapterBlock, CleanResult, Dataset, ResultsChapter } from "../types";
-import type { Finished } from "../run/context";
-import { applyFilters, prepare } from "../run/prepare";
+import type { Finished, SpecOf } from "../run/context";
+import { applyFilters, columnsOf, prepare, scaleWarning } from "../run/prepare";
+import { withRocModels } from "../run/rocModels";
 import { generateRScript } from "../r/generate";
 import { formatNumber, inSentence, listText } from "./format";
 import { methodsText } from "./methods";
-import { capital, figureRef, filterSentence, nameOf, narrate, refusalSentences, sampleOf, tableRef } from "./narrative";
+import { capital, figureRef, filterSentence, nameOf, narrate, notReported, refusalSentences, sampleOf, tableRef } from "./narrative";
 import { teachingNotes } from "./teaching";
 
 export const CHAPTER_TITLE = "Results";
@@ -21,7 +22,7 @@ const MANY_TESTS = 20;
 export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: readonly AnalysisOutput[], clean?: Pick<CleanResult, "changes">): ResultsChapter {
   const prepared = prepare(dataset, plan);
   const whole = prepared.dataset;
-  const finished = outputs.map((output) => ({ output, f: finish(output, whole) }));
+  const finished = outputs.map((output) => ({ output, f: finish(output, whole, plan.primaryOutcome) }));
   const blocks: ChapterBlock[] = [
     { type: "heading", level: 1, text: "Study participants" },
     ...participants(whole, outputs, clean).map((text): ChapterBlock => ({ type: "paragraph", text })),
@@ -42,16 +43,17 @@ export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: read
     methodsParagraph: methodsText(outputs),
     teaching: teachingNotes(outputs, whole),
     rScript: generateRScript(dataset, plan, outputs),
-    warnings: warnings(finished, prepared.warnings, clean),
+    warnings: warnings(finished, [...prepared.warnings, ...scales(whole, outputs)], clean),
   };
 }
 
-function finish(output: AnalysisOutput, whole: Dataset): Finished {
+function finish(output: AnalysisOutput, whole: Dataset, primary?: string): Finished {
   const { spec, results } = output;
   try {
-    return { spec, results, data: applyFilters(whole, spec.filter) };
+    const f: Finished = { spec, results, primary, data: applyFilters(whole, spec.filter) };
+    return spec.type === "roc" ? withRocModels(f as Finished<SpecOf<"roc">>) : f;
   } catch {
-    return { spec, results, data: whole };   // the analysis was refused for the same reason
+    return { spec, results, primary, data: whole };   // the analysis was refused for the same reason
   }
 }
 
@@ -133,6 +135,9 @@ function figureSentence(output: AnalysisOutput): string {
   return refs.length === 1 ? `${refs[0]} shows ${inSentence(output.figures[0].title).replace(/^(?=ROC curve|Bland-Altman plot)/, "the ")}.` : `These results are also shown in ${listText(refs)}.`;
 }
 
+const scales = (whole: Dataset, outputs: readonly AnalysisOutput[]): string[] =>
+  [...new Set(outputs.flatMap((o) => columnsOf(o.spec)))].flatMap((id) => { const c = whole.columns.find((x) => x.id === id); const w = c ? scaleWarning(c, whole.rows) : null; return w ? [w] : []; });
+
 // ── Warnings ───────────────────────────────────────────────────────────────
 function warnings(parts: readonly Part[], fromColumns: readonly string[], clean?: Pick<CleanResult, "changes">): string[] {
   const out: string[] = [...fromColumns];
@@ -142,7 +147,7 @@ function warnings(parts: readonly Part[], fromColumns: readonly string[], clean?
   for (const { output, f } of parts) {
     const said = new Map<string, string[]>();
     for (const { key, result } of output.results) {
-      if (result.status === "refused") { out.push(`${output.spec.title}: ${nameOf(f, key) === `"${output.spec.title}"` ? "" : `${nameOf(f, key)} is not reported. `}${result.refusal ?? ""}`.trim()); continue; }
+      if (result.status === "refused") { out.push(`${output.spec.title}: ${nameOf(f, key) === `"${output.spec.title}"` ? "" : `${notReported(nameOf(f, key))} `}${result.refusal ?? ""}`.trim()); continue; }
       if (result.p !== undefined) tests++;
       for (const w of result.warnings) said.set(w, [...(said.get(w) ?? []), nameOf(f, key)]);
     }

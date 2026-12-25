@@ -1,10 +1,11 @@
 /** Tables for Kaplan-Meier and diagnostic accuracy analyses. */
 import type { DiagnosticAccuracy } from "../stats/diagnostic";
+import type { RateGroup } from "../run/models";
 import type { KaplanMeierCurve, SurvivalAt, SurvivalQuantile } from "../stats/survival";
 import type { Dataset, Level, ResultTable, StatResult, TableCell } from "../types";
 import { columnOf, levelsOf, okResult, type Finished, type SpecOf } from "../run/context";
 import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, statisticText, table, testName } from "./cells";
-import { effectDigits, formatNumber, limitsText, inSentence, pText } from "./format";
+import { ciText, effectDigits, formatNumber, limitsText, inSentence, pText } from "./format";
 
 export interface SurvivalGroup {
   level: Level | null;
@@ -39,6 +40,13 @@ const probabilityCell = (a: SurvivalAt): TableCell =>
         { align: "center" },
       );
 
+export const ratesOf = (r: StatResult): { per: number; groups: RateGroup[] } => r.details as unknown as { per: number; groups: RateGroup[] };
+/** "person-years" from "years"; the clinical phrase when the unit is unknown. */
+export const personTime = (unit: string): string => (unit ? `person-${/s$/i.test(unit) ? unit : `${unit}s`}` : "units of person-time");
+/** Decimals for a rate, so that small ones keep two figures. */
+export const rateDigits = (v: number): number => (v >= 100 ? 0 : v >= 1 || v === 0 ? 1 : v >= 0.1 ? 2 : 3);
+const capital = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
+
 export function survivalTables({ spec, data, results }: Finished<SpecOf<"survival">>): ResultTable[] {
   const km = okResult(results, "km");
   if (!km) return [];
@@ -65,6 +73,7 @@ export function survivalTables({ spec, data, results }: Finished<SpecOf<"surviva
       ]),
       [
         abbreviations("CI"),
+        "The confidence intervals of the median and of the survival percentages use the log-log method.",
         `Kaplan-Meier estimates. Event: ${columnOf(data, spec.event).label} = ${eventName(data, spec.event, km)}.`,
         groups.some((g) => g.median.value === null) ? "Not reached: more than half the patients were still free of the event when follow-up ended." : null,
         test ? `P value from the ${testName(test.label)}: ${statisticText(test)}.` : null,
@@ -73,6 +82,23 @@ export function survivalTables({ spec, data, results }: Finished<SpecOf<"surviva
       ],
     ),
   ];
+  const rates = okResult(results, "rates");
+  if (rates) {
+    const { per, groups: lines } = ratesOf(rates);
+    out.push(
+      table(
+        `${spec.id}_rates`, `Rate of the event${column ? ` by ${inSentence(column.label)}` : ""}`,
+        [[head(column?.label ?? "", { align: "left" }), head("Patients"), head("Events"), head(capital(personTime(unit))), head(`Rate per ${formatNumber(per, "count")} ${personTime(unit)} (95% CI)`)]],
+        lines.map((g, i) => {
+          const e = rates.estimates[i];
+          const d = rateDigits(e.value);
+          return [rowLabel(g.label), numberCell(g.n, "count"), numberCell(g.events, "count"), cell(formatNumber(g.time, "decimal", Number.isInteger(g.time) ? 0 : 1), [g.time], { align: "center" }),
+            cell(`${formatNumber(e.value, "decimal", d)}${e.ci ? ` (${ciText(e.ci, d)})` : ""}`, [e.value, e.ci?.low, e.ci?.high], { align: "center" })];
+        }),
+        [abbreviations("CI"), `Rate, events divided by ${personTime(unit)}, which is the follow-up time of all patients added together. Exact Poisson confidence intervals.`],
+      ),
+    );
+  }
   const pairs = (test?.details.pairwise ?? []) as PairwiseLogRank[];
   if (pairs.length > 1)
     out.push(

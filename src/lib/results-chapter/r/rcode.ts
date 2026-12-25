@@ -3,6 +3,7 @@ import type { AnalysisSpec, Column, Dataset, Filter, Level } from "../types";
 import { columnOf, isCategorical, isScore, levelsOf } from "../run/context";
 import { rString } from "../run/expression";
 export { rString };
+import { settle, trustedDecimals } from "../stats/support";
 import { describeFilters, matchLevel } from "../run/prepare";
 
 const RESERVED = new Set(["if", "else", "repeat", "while", "function", "for", "next", "break", "in"]);
@@ -24,6 +25,15 @@ export function note(s: string): string {
   }
   out.push(at);
   return out.join("\n");
+}
+
+/**
+ * Numbers a spreadsheet calculated carry noise (0.30000000000000004), which would
+ * stop equal values from sharing a rank. Rounds them in R as the engine does.
+ */
+export function settled(at: string, values: readonly number[]): string {
+  const places = trustedDecimals(values);
+  return values.some((v) => settle([v], places)[0] !== v) ? `round(${at}, ${places})` : at;
 }
 
 /** Factor labels must be unique, or R would merge two categories. */

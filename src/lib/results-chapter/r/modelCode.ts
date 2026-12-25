@@ -1,8 +1,9 @@
 /** R for regression, survival, ROC and diagnostic accuracy. */
 import type { Dataset, Level, StatResult } from "../types";
-import { columnOf, isCategorical, isScore, levelsOf, type Finished, type SpecOf } from "../run/context";
+import { columnOf, isCategorical, isScore, levelsOf, predictorsOf, type Finished, type Selection, type SpecOf } from "../run/context";
 import { regressionDetails, rocDetails } from "../write/modelTables";
-import { accuracyDetails, survivalGroups } from "../write/survivalTables";
+import { rocModel } from "../run/rocModels";
+import { accuracyDetails, personTime, ratesOf, survivalGroups, timeUnitOf } from "../write/survivalTables";
 import { frameName, note, rLabel, rName, rNumeric, rString, rVector, ref, report } from "./rcode";
 
 const names = (ids: readonly string[]): string => `c(${ids.map(rString).join(", ")})`;
@@ -30,11 +31,12 @@ export function regressionCode({ spec, data, results }: Finished<SpecOf<"regress
       out.push(note(`${key === "multi" ? "The model with all predictors" : `The model for ${columnOf(data, key.slice(4)).label}`} was not run: ${result.refusal ?? ""}`));
       continue;
     }
-    const predictors = key === "multi" || key === "hr" ? [...new Set(spec.predictors)] : [key.slice(4)];
+    const selection = result.details.selection as Selection | undefined;
+    const predictors = selection ? selection.entered.map((e) => e.id) : key === "multi" || key === "hr" ? predictorsOf(spec) : [key.slice(4)];
     const outcome = columnOf(data, spec.outcome);
     const d = regressionDetails(result);
     const lines = [
-      note(key === "multi" ? "All predictors in one model. Only patients with every value recorded are used." : `One predictor: ${columnOf(data, predictors[0]).label}`),
+      note(key === "multi" ? `${selection ? `Predictors whose univariable P value above was below ${selection.below}${selection.entered.some((e) => e.kept) ? ", and those the plan always keeps," : ""}` : "All predictors"} in one model. Only patients with every value recorded are used.` : `One predictor: ${columnOf(data, predictors[0]).label}`),
       `used <- droplevels(na.omit(${frame}[, ${names([spec.outcome, ...(spec.time ? [spec.time] : []), ...predictors])}]))`,
     ];
     d.terms.forEach((t) => {
@@ -48,11 +50,13 @@ export function regressionCode({ spec, data, results }: Finished<SpecOf<"regress
     switch (result.method) {
       case "linear_regression": lines.push(`fit <- lm(.outcome ~ ${right}, data = used)`); break;
       case "logistic_regression": lines.push(`fit <- glm(.event ~ ${right}, data = used, family = binomial, epsilon = 1e-12)`); break;
+      case "firth_logistic": lines.push(`design <- model.matrix(~ ${right}, data = used)`); break;
       case "poisson_regression": lines.push(`fit <- glm(.outcome ~ ${right}, data = used, family = poisson, epsilon = 1e-12)`); break;
       case "robust_poisson": lines.push(`fit <- glm(.event ~ ${right}, data = used, family = poisson, epsilon = 1e-12)`); break;
       case "cox": lines.push(`fit <- coxph(Surv(${rName(spec.time ?? "")}, .event) ~ ${right}, data = used, ties = "efron", eps = 1e-12)`); break;
     }
-    lines.push(`report_model(${rString(id)}, fit${result.method === "robust_poisson" ? ", robust = TRUE" : ""})`);
+    if (result.method === "firth_logistic") lines.push(note("Firth's penalised likelihood, worked out step by step. The logistf package gives the same answers."), `report_firth(${rString(id)}, design, used$.event)`);
+    else lines.push(`report_model(${rString(id)}, fit${result.method === "robust_poisson" ? ", robust = TRUE" : ""})`);
     d.terms.forEach((t, i) => {
       if (t.levels) lines.push(`report_levels(${rString(`${id}.term${i + 1}`)}, factor(${ref("used", t.id)}, levels = c(${t.levels.map((l) => rLabel(data, columnOf(data, t.id), l.value)).join(", ")}))${d.terms.some((x) => x.levels?.some((l) => l.events !== undefined)) ? `, ${event ? "used$.event" : "used$.outcome"}` : ""})`);
     });
@@ -100,6 +104,21 @@ export function survivalCode({ spec, data, results }: Finished<SpecOf<"survival"
     }
     out.push(lines.join("\n"));
   });
+  const rates = results.find((r) => r.key === "rates")?.result;
+  if (rates?.status === "refused") out.push(note(`Event rates were not calculated. ${rates.refusal ?? ""}`));
+  if (rates?.status === "ok") {
+    const { per, groups: lines } = ratesOf(rates);
+    const own = survivalGroups(km);
+    out.push([
+      note(`Event rate per ${per} ${personTime(timeUnitOf(km))}, with exact Poisson confidence intervals`),
+      report(`${spec.id}.rates.n`, "nrow(used)", "Patients"),
+      ...lines.map((g, i) => {
+        const level = i < own.length ? own[i].level : null;
+        const rows = level && spec.group ? `used[${ref("used", spec.group)} == ${rLabel(data, columnOf(data, spec.group), level.value)}, ]` : "used";
+        return `report_rate(${rString(`${spec.id}.rates`)}, ${i + 1}, ${rows}, ${per}, ${rString(g.label)})`;
+      }),
+    ].join("\n"));
+  }
   const test = results.find((r) => r.key === "logrank")?.result;
   if (test?.status === "ok" && spec.group) {
     const g = rName(spec.group);
@@ -134,9 +153,24 @@ export function rocCode({ spec, data, results }: Finished<SpecOf<"roc">>): strin
     `roc(${isEvent(data, used, spec.outcome, event)}, ${higher ? "" : "-"}${rNumeric(data, used, columnOf(data, marker))}, levels = c(0, 1), direction = "<", quiet = TRUE)`;
   const curve = (used: string, marker: string, event: Level, higher: boolean): string =>
     `roc(${isEvent(data, used, spec.outcome, event)}, ${rNumeric(data, used, columnOf(data, marker))}, levels = c(0, 1), direction = "${higher ? "<" : ">"}", quiet = TRUE)`;
+  const fits = results.flatMap(({ key, result }) => { const m = rocModel(result); return m && result.status === "ok" ? [{ key, m, event: eventLevel(data, spec.outcome, result) }] : []; });
+  for (const { key, m, event } of fits) {
+    const scores = m.predictors.filter((id) => isCategorical(columnOf(data, id)) && isScore(columnOf(data, id)));
+    out.push([
+      note(`${m.label}: the risk of the outcome predicted by a logistic regression model, for patients with every value recorded`),
+      `rows <- complete.cases(${frame}[, ${names([spec.outcome, ...m.predictors])}])`,
+      `used <- droplevels(${frame}[rows, ])`,
+      ...scores.map((id) => `${ref("used", id)} <- ${rNumeric(data, "used", columnOf(data, id))}`),
+      `used$.event <- ${isEvent(data, "used", spec.outcome, event)}   # 1 = ${event.label}`,
+      ...m.predictors.filter((id) => { const c = columnOf(data, id); return isCategorical(c) && !isScore(c); }).map((id) => `${ref("used", id)} <- factor(${ref("used", id)}, ordered = FALSE)`),
+      `fit <- glm(.event ~ ${m.predictors.map(rName).join(" + ")}, data = used, family = binomial, epsilon = 1e-12)`,
+      `${ref(frame, key)} <- NA_real_`,
+      `${ref(frame, key)}[rows] <- round(fitted(fit), 12)`,
+    ].join("\n"));
+  }
   for (const { key, result } of results) {
     const id = `${spec.id}.${key}`;
-    if (result.status === "refused") { out.push(note(`${key}: not run. ${result.refusal ?? ""}`)); continue; }
+    if (result.status === "refused") { out.push(note(`${columnOf(data, key).label}: not run. ${result.refusal ?? ""}`)); continue; }
     if (key === "compare") {
       const markers = result.details.markers as { id: string; label: string; direction: string }[];
       const pairs = result.details.pairs as { a: string; b: string }[];
@@ -195,7 +229,7 @@ export function rocCode({ spec, data, results }: Finished<SpecOf<"roc">>): strin
       lines.push("z <- (as.numeric(auc(curve)) - 0.5) / se", report(`${id}.statistic`, "z", "z"), report(`${id}.p`, "2 * pnorm(-abs(z))", "P value against 0.5"), report(`${id}.e1.p`, "2 * pnorm(-abs(z))", "P value against 0.5"));
     if (d.cutoff) {
       lines.push(
-        typeof spec.cutoff === "number"
+        typeof spec.cutoff === "number" && !rocModel(result)
           ? `cut <- ${spec.cutoff}`
           : `best <- coords(curve, "all", ret = c("threshold", "sensitivity", "specificity"), transpose = FALSE)
 best$youden <- best$sensitivity + best$specificity

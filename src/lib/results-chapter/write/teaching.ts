@@ -5,12 +5,17 @@
  */
 import type { AnalysisOutput, Dataset, Estimate, StatResult, TeachingNote } from "../types";
 import type { CoefficientRow } from "../stats/regression";
+import { predictorsOf } from "../run/context";
+import { rocModel } from "../run/rocModels";
 import { ciName, ciText, effectDigits, formatNumber, inSentence, intervalDigits, isSignificant, listText, pText } from "./format";
-import { sampleOf } from "./narrative";
-import { lessonFor, type Lesson } from "./lessons";
+import { groupPhrase, sampleOf } from "./narrative";
+import { personTime, rateDigits } from "./survivalTables";
+import { alternativesOf } from "../run/alternatives";
+import { theTest } from "./cells";
+import { APPARENT, BORDERLINE, lessonFor, SCREENING, type Lesson } from "./lessons";
 
 type Keyed = AnalysisOutput["results"][number];
-const SUPPORT = /_(summary|posthoc|risk)$|^posthoc$|^g\d+_posthoc$/;
+const SUPPORT = /_(summary|posthoc|risk)$|^posthoc$|^g\d+_posthoc$|__in_g\d+$/;
 
 /** `data` holds the column labels, new columns included. */
 export function teachingNote(output: AnalysisOutput, data?: Dataset): TeachingNote | null {
@@ -27,12 +32,16 @@ export function teachingNote(output: AnalysisOutput, data?: Dataset): TeachingNo
   }
   if (!lessons.length) return null;
   const several = lessons.length > 1;
+  const extra = [
+    ...(ok.some((r) => r.result.details.selection) ? [SCREENING] : []),
+    ...(ok.some((r) => rocModel(r.result)) ? [APPARENT] : []),
+  ];
   return {
     analysisId: output.spec.id,
     what: lessons.map((l) => `${several ? `${l.name}: ` : ""}${l.what} What it assumes: ${l.assumes.charAt(0).toLowerCase()}${l.assumes.slice(1)}`).join(" "),
     why: whyText(output, lessons, users, data),
-    howToRead: [readText(output, lessons, users), missingText(output)].filter(Boolean).join(" "),
-    viva: vivaFor(lessons),
+    howToRead: [readText(output, lessons, users, data), dependsText(output, main), ...extra.map((e) => e.caution), missingText(output)].filter(Boolean).join(" "),
+    viva: [...(main.some((r) => alternativesOf(r.result).length) ? BORDERLINE.viva : []), ...extra.flatMap((e) => e.viva), ...vivaFor(lessons)].slice(0, 5),
   };
 }
 
@@ -80,9 +89,10 @@ function whyText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, K
     const reasons = new Map<string, string[]>();
     for (const { key, result } of list) {
       const named = result.choices.find((c) => /named in the plan$|^the plan named/.test(c));
-      const said = named ?? result.choices.find((c) => /\bchosen because\b/.test(c));
+      const chosen = result.choices.find((c) => /\bchosen because\b/.test(c));
+      const said = named ?? chosen;
       if (!said) continue;
-      const reason = named ? (said.startsWith("the plan") ? said : "your plan asked for it") : said.replace(/^.*?\bchosen because /, "").replace(/ \(smallest [^)]*\)/, "");
+      const reason = named && !named.startsWith("the plan") ? "your plan asked for it" : [named, chosen?.replace(/^.*?\bchosen because /, "").replace(/ \(smallest [^)]*\)/, "")].filter(Boolean).join(", but ");
       reasons.set(reason, [...(reasons.get(reason) ?? []), about(output, key)].filter(Boolean));
     }
     if (told && !reasons.size) out.push(`${lesson.name} ${verb} used for the same reason.`);
@@ -110,16 +120,17 @@ function design(output: AnalysisOutput, list: Keyed[], data?: Dataset): string {
     case "correlation": return "the question is how closely two measurements move together in the same patients";
     case "regression": {
       const outcome = called(spec.outcome);
-      const together = list.some((r) => r.key === "multi") && spec.predictors.length > 1
+      const together = list.some((r) => r.key === "multi") && predictorsOf(spec).length > 1
         ? "several factors were studied together, each allowing for the others"
-        : spec.predictors.length > 1 ? "several factors were studied, one at a time" : "the question is how one factor relates to it";
+        : predictorsOf(spec).length > 1 ? "several factors were studied, one at a time" : "the question is how one factor relates to it";
       if (method === "linear_regression") return `the outcome${outcome} is a measurement and ${together}`;
       if (method === "cox") return `the outcome${outcome} is an event that takes time to happen, patients were followed for different lengths of time, and ${together}`;
       if (method === "robust_poisson") return `the outcome${outcome} has two possible values, a risk ratio was wanted instead of an odds ratio, and ${together}`;
       if (method === "poisson_regression" || method === "negative_binomial") return `the outcome${outcome} is a count and ${together}`;
-      return `the outcome${outcome} has two possible values and ${together}`;
+      return `the outcome${outcome} has two possible values and ${together}${method === "firth_logistic" ? ", and Firth's correction was asked for, which protects the odds ratios when events are few" : ""}`;
     }
     case "survival":
+      if (method === "incidence_rate") return "patients were followed for different lengths of time, and a rate allows for that and can be compared with other studies";
       if (method === "cox") return "the log-rank test says whether the curves differ but not by how much, and the hazard ratio gives the size of the difference";
       return `the question is how long patients went without the event${called(spec.event).replace(/,$/, "")}, and some had not had it when their follow-up ended`;
     case "roc": return `the marker is a measurement and the outcome${called(spec.outcome)} has two categories, and the curve shows how well every possible cut-off separates them`;
@@ -137,6 +148,17 @@ function separateGroups(method: string): string {
   return `${groups} of patients were compared on a measurement or score`;
 }
 
+/** The other tests that would have led to the other conclusion. */
+function dependsText(output: AnalysisOutput, main: Keyed[]): string {
+  const list = main.filter((r) => alternativesOf(r.result).length);
+  if (!list.length) return "";
+  const each = list.slice(0, 3).map(({ key, result }) => {
+    const name = about(output, key);
+    return `${name ? `for ${name}, ` : ""}${theTest(result.label)} gave ${pText(result.p ?? 1)}, but ${listText(alternativesOf(result).map((a) => `${theTest(a.label)} gives ${pText(a.p)}`))}`;
+  });
+  return `The answer depends on the test: ${each.join("; ")}. Keep the test that was chosen before the result was seen, show the others, and call the finding borderline.`;
+}
+
 /** Said once for the whole analysis: missing values are never the reason for a method. */
 function missingText(output: AnalysisOutput): string {
   const missing = sampleOf(output)?.missing ?? [];
@@ -146,14 +168,20 @@ function missingText(output: AnalysisOutput): string {
   return `Missing values: some patients had no value for ${listText(missing.length > shown.length ? [...shown, "some other variables"] : shown)}. ${kept ? "The mixed model used whatever measurements each patient had." : "They were left out only where the missing value was needed, so the number of patients can differ from one result to the next."}`;
 }
 
-function readText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, Keyed[]>): string {
+function readText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, Keyed[]>, data?: Dataset): string {
   const out: string[] = [];
+  const group = output.spec.type === "compare_groups" ? data?.columns.find((c) => c.id === (output.spec as { group: string }).group) : undefined;
+  // "Yes − No" says little; "patients with asthma minus patients without asthma" does.
+  const direction = (label: string): string => {
+    const ends = label.split(" − ");
+    return data && group && ends.length === 2 ? ends.map((end) => groupPhrase(data, group, end)).join(" minus ") : label;
+  };
   for (const lesson of lessons.slice(0, 3)) {
     const list = users.get(lesson) ?? [];
     // One worked example for each method: the clearest result.
     const example = [...list].sort((a, b) => (b.key === "multi" ? 1 : 0) - (a.key === "multi" ? 1 : 0) || (a.result.p ?? 2) - (b.result.p ?? 2))[0];
     // The meaning of a P value is explained once, then only the verdict is given.
-    if (example) out.push(explain(example.result, about(output, example.key)).replace(LONG, (said) => (out.some((t) => LONG.test(t)) ? (said.startsWith("If") ? "It is statistically significant." : "It is not statistically significant.") : said)));
+    if (example) out.push(explain(example.result, about(output, example.key), direction).replace(LONG, (said) => (out.some((t) => LONG.test(t)) ? (said.startsWith("If") ? "It is statistically significant." : "It is not statistically significant.") : said)));
     out.push(lesson.caution);
   }
   return [...new Set(out)].filter(Boolean).join(" ");
@@ -167,7 +195,7 @@ const percent = (v: number): string => `${formatNumber(v, "proportion")}%`;
 const find = (r: StatResult, name: string): Estimate | undefined => r.estimates.find((e) => e.name === name);
 
 /** "For age, …": the result in words a tired resident can repeat. */
-function explain(r: StatResult, name: string): string {
+function explain(r: StatResult, name: string, direction: (label: string) => string): string {
   const lead = name ? `Take ${name}: ` : "";
   const say = (s: string): string => (lead ? `${lead}${s}` : s.charAt(0).toUpperCase() + s.slice(1));
   switch (lessonKind(r.method)) {
@@ -205,13 +233,19 @@ function explain(r: StatResult, name: string): string {
       return say(`${r.method === "bland_altman" ? "the mean difference" : r.method === "icc" ? "the ICC" : r.method === "cronbach" ? "alpha" : "kappa"} was ${plain(e, r.method === "icc" || r.method === "cronbach" ? 3 : 2)}.${r.method === "bland_altman" && r.estimates[2] ? ` For a new patient, the two readings would be expected to differ by between ${formatNumber(r.estimates[1].value, "decimal")} and ${formatNumber(r.estimates[2].value, "decimal")} in 95 of 100 cases. Ask whether that is small enough for clinical use.` : ""}`);
     }
     case "survival": {
+      if (r.method === "incidence_rate") {
+        const e = r.estimates[r.estimates.length - 1];
+        const { per, timeUnit } = r.details as { per: number; timeUnit: string };
+        const d = rateDigits(e.value);
+        return `The rate was ${formatNumber(e.value, "decimal", d)}${e.ci ? ` (95% CI ${ciText(e.ci, d)})` : ""}. That is the number of events you would expect if you followed patients for ${formatNumber(per, "count")} ${personTime(timeUnit)} in all.`;
+      }
       if (r.p === undefined) return "Each step down in the curve is an event, and each small tick is a patient whose follow-up ended without one. The median is the time at which the curve crosses 50%. If it never does, the median is \"not reached\", which is a finding and not a fault.";
       return `The log-rank test gave ${pText(r.p)}. ${pMeaning(r.p, false)}`;
     }
     case "describe": return "Read the mean and SD together: in a bell-shaped variable about two thirds of patients lie within one SD of the mean and about 95% within two. For a median, half of the patients lie inside the interquartile range.";
     default: {
       const e = r.estimates.find((x) => /^(mean_difference|hodges_lehmann|odds_ratio|proportion_change)$/.test(x.name));
-      const size = e && e.name !== "proportion_change" ? ` The estimated ${/ratio/.test(e.name) ? "odds ratio" : "difference"} was ${plain(e.value < 0 && !/ratio/.test(e.name) ? { ...e, value: -e.value, ...(e.ci ? { ci: { ...e.ci, low: -e.ci.high, high: -e.ci.low } } : {}) } : e, 2)}.` : "";
+      const size = e && e.name !== "proportion_change" ? ` The estimated ${/ratio/.test(e.name) ? "odds ratio" : "difference"} ${/ratio/.test(e.name) ? "" : `(${direction(e.label.replace(/^[^(]*\((.*)\)$/, "$1"))}) `}was ${plain(e, 2)}.` : "";
       return `${say(r.p === undefined ? "see the table." : `the test gave ${pText(r.p)}.`)} ${pMeaning(r.p, false)}${size}`;
     }
   }
@@ -235,6 +269,6 @@ function lessonKind(method: string): Kind {
   if (method === "diagnostic_accuracy") return "accuracy";
   if (/^(pearson|spearman|kendall)$/.test(method)) return "correlation";
   if (/^(kappa|weighted_kappa|fleiss_kappa|icc|bland_altman|cronbach)$/.test(method)) return "agreement";
-  if (/^(kaplan_meier|logrank)$/.test(method)) return "survival";
+  if (/^(kaplan_meier|logrank|incidence_rate)$/.test(method)) return "survival";
   return method === "describe" ? "describe" : "test";
 }

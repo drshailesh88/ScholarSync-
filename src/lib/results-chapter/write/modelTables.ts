@@ -2,7 +2,8 @@
 import type { CoefficientRow, TermRow } from "../stats/regression";
 import type { CutoffPerformance } from "../stats/roc";
 import type { ResultTable, StatResult, TableCell } from "../types";
-import { columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, predictorsOf, resultOf, selectionOf, type Finished, type SpecOf } from "../run/context";
+import { modelContents, rocModel } from "../run/rocModels";
 import {
   abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, table, type Abbreviation,
 } from "./cells";
@@ -44,7 +45,10 @@ export const rowFor = (r: StatResult | undefined, predictor: string, level?: str
 
 export function regressionTables({ spec, data, results }: Finished<SpecOf<"regression">>): ResultTable[] {
   const multi = okResult(results, "multi");
-  const unis = new Map(spec.predictors.map((p) => [p, okResult(results, `uni_${p}`)]));
+  const predictors = predictorsOf(spec);
+  const selection = selectionOf(results);
+  const entered = (id: string): boolean => !selection || selection.entered.some((e) => e.id === id);
+  const unis = new Map(predictors.map((p) => [p, okResult(results, `uni_${p}`)]));
   const anyUni = results.some((r) => r.key.startsWith("uni_"));
   const hasMulti = resultOf(results, "multi") !== undefined;
   const first = multi ?? [...unis.values()].find((r) => r !== undefined);
@@ -60,13 +64,13 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
   };
   const pair = (predictor: string, level?: string | number): TableCell[] => [
     ...(anyUni ? cells(unis.get(predictor), true, predictor, level) : []),
-    ...(hasMulti ? cells(multi, true, predictor, level) : []),
+    ...(hasMulti ? (entered(predictor) ? cells(multi, true, predictor, level) : [blank("–"), blank("–")]) : []),
   ];
 
   const rows: TableCell[][] = [];
   let measured = false;
   const width = 2 + (anyUni ? 2 : 0) + (hasMulti ? 2 : 0);
-  for (const id of spec.predictors) {
+  for (const id of predictors) {
     const column = columnOf(data, id);
     const source = unis.get(id) ?? multi;
     if (!isCategorical(column) || isScore(column)) {
@@ -88,7 +92,7 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
       const count = countsEvents && l.events !== undefined && Number.isFinite(l.n)
         ? cell(`${l.events}/${l.n}`, [l.events, l.n], { align: "center" })
         : numberCell(l.n, "count");
-      if (l.value === reference?.value) rows.push([rowLabel(l.label, 1), count, ...Array.from({ length: (width - 2) / 2 }, () => [blank("Reference"), blank("–")]).flat()]);
+      if (l.value === reference?.value) rows.push([rowLabel(l.label, 1), count, ...Array.from({ length: (width - 2) / 2 }, (_, i) => [i === 1 && !entered(id) ? blank("–") : blank("Reference"), blank("–")]).flat()]);
       else rows.push([rowLabel(l.label, 1), count, ...pair(id, l.value)]);
     }
   }
@@ -98,21 +102,23 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
         [head("", { align: "left" }), head(""), head("Univariable", { colSpan: 2 }), head("Multivariable", { colSpan: 2 })],
         [head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(effectHead), head("P value"), head(`Adjusted ${effectHead}`), head("P value")],
       ]
-    : [[head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(hasMulti && spec.predictors.length > 1 ? `Adjusted ${effectHead}` : effectHead), head("P value")]];
+    : [[head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(hasMulti && predictors.length > 1 ? `Adjusted ${effectHead}` : effectHead), head("P value")]];
 
   const notes: (string | null)[] = [abbreviations(effect.short, "CI")];
   if (measured) notes.push(`For measurements the ${effect.long} is for a rise of one unit.`);
   if (rows.some((r) => r[1].text === "" && r.slice(2).some((c) => c.values?.length)))
     notes.push("The P value beside a variable's name tests the variable as a whole; those beside its categories compare each with the reference.");
   if (multi) {
-    notes.push(`Multivariable model: ${multi.n} patients with complete data${countsEvents ? `, ${regressionDetails(multi).events ?? "–"} events` : ""}, all listed variables entered together.`);
+    notes.push(`Multivariable model: ${multi.n} patients with complete data${countsEvents ? `, ${regressionDetails(multi).events ?? "–"} events` : ""}, ${selection ? "" : "all listed "}variables entered together${selection ? `: ${selection.entered.map((e) => columnOf(data, e.id).label).join(", ")}` : ""}.`);
     notes.push(modelFitNote(multi));
   }
-  notes.push(modelMethodNote(spec.family, effect));
+  if (selection)
+    notes.push(`Variables were entered in the multivariable model when their univariable P value was below ${selection.below}${selection.entered.some((e) => e.kept) ? `; ${listText(selection.entered.filter((e) => e.kept).map((e) => columnOf(data, e.id).label))} ${selection.entered.filter((e) => e.kept).length === 1 ? "was" : "were"} entered whatever ${selection.entered.filter((e) => e.kept).length === 1 ? "its P value" : "their P values"}` : ""}.${selection.left.length ? " A dash marks a variable that was not entered." : ""}`);
+  notes.push(first.method === "firth_logistic" ? "Firth's penalised logistic regression; profile penalised likelihood confidence intervals and penalised likelihood ratio P values." : modelMethodNote(spec.family, effect));
   const refused = results.filter((r) => r.result.status === "refused");
   for (const r of refused)
     notes.push(`${r.key === "multi" ? "Multivariable model not shown" : `${columnOf(data, r.key.slice(4)).label}, univariable: not estimable`}. ${r.result.refusal ?? ""}`);
-  notes.push(missingNote([...new Set([spec.outcome, ...(spec.time ? [spec.time] : []), ...spec.predictors])].map((id) => columnOf(data, id))));
+  notes.push(missingNote([...new Set([spec.outcome, ...(spec.time ? [spec.time] : []), ...predictors])].map((id) => columnOf(data, id))));
   const what = effect.ratio || spec.family !== "linear" ? "Factors associated with" : "Predictors of";
   return [table(`${spec.id}_table`, spec.title || `${what} ${inSentence(outcome.label)}`, header, rows, notes)];
 }
@@ -162,6 +168,7 @@ export function rocTables({ spec, data, results }: Finished<SpecOf<"roc">>): Res
   if (!shown.length) return [];
   const outcome = columnOf(data, spec.outcome);
   const event = shown[0].d.event.label;
+  const modelled = shown.flatMap((s) => rocModel(s.r) ?? []);
   const refused = results.filter((r) => r.result.status === "refused").map((r) => `${columnOf(data, r.key).label}: ${r.result.refusal ?? "not shown"}`);
   const out = [
     table(
@@ -175,17 +182,19 @@ export function rocTables({ spec, data, results }: Finished<SpecOf<"roc">>): Res
       [
         abbreviations("AUC", "ROC", "CI"),
         `Outcome: ${outcome.label} = ${event}. P values test the AUC against 0.5; intervals by DeLong's method.`,
+        modelled.length ? `${listText(modelled.map((m) => modelContents(data, m)))}. ${modelled.length === 1 ? "This is" : "Each is"} the risk predicted by a logistic regression model with the variables named, tested on the same patients (apparent performance, not cross-validated).` : null,
         ...refused,
-        missingNote([spec.outcome, ...spec.markers].map((id) => columnOf(data, id))),
+        missingNote([spec.outcome, ...spec.markers.filter((id) => resultOf(results, id)?.status !== "refused")].map((id) => columnOf(data, id))),
       ],
     ),
   ];
+  const stated = typeof spec.cutoff === "number";
   const cuts = shown.filter((s) => s.d.cutoff !== null);
   if (cuts.length)
     out.push(
       table(
         `${spec.id}_cutoffs`,
-        `Diagnostic performance of ${listText(cuts.map((s) => inSentence(s.marker.label)))} at the ${typeof spec.cutoff === "number" ? "stated" : "best"} cut-off`,
+        `Diagnostic performance of ${listText(cuts.map((s) => inSentence(s.marker.label)))} at the ${stated ? "stated" : "best"} cut-off${stated && modelled.length ? "s" : ""}`,
         [[head("Marker", { align: "left" }), head("Cut-off"), head("Sensitivity, % (95% CI)"), head("Specificity, % (95% CI)"), head("PPV, % (95% CI)"), head("NPV, % (95% CI)"), head("Accuracy, %")]],
         cuts.map(({ marker, d }) => {
           const k = d.cutoff;
@@ -199,8 +208,8 @@ export function rocTables({ spec, data, results }: Finished<SpecOf<"roc">>): Res
         }),
         [
           abbreviations("PPV", "NPV", "CI"),
-          typeof spec.cutoff === "number"
-            ? "The cut-off was fixed in advance."
+          stated
+            ? `The cut-off was fixed in advance.${modelled.length ? " For a model it is the predicted risk with the highest Youden index." : ""}`
             : "The cut-off has the highest Youden index (sensitivity + specificity − 1) in these patients, so performance in new patients is likely to be lower.",
           "Confidence intervals by Wilson's method.",
         ],

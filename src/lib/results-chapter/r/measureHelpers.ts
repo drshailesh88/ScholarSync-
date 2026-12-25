@@ -80,7 +80,7 @@ report_friedman <- function(id, m) {
   report(paste0(id, ".e1"), as.numeric(test$statistic) / (nrow(m) * (ncol(m) - 1)), "Kendall's W")
 }`,
 
-  report_rm_anova: String.raw`# Repeated-measures ANOVA (type III), corrected when Mauchly's test shows unequal spread
+  report_rm_anova: String.raw`# Repeated-measures ANOVA (type III) with the Greenhouse-Geisser correction
 report_rm_anova <- function(id, m, group = NULL) {
   colnames(m) <- NULL
   time <- data.frame(time = factor(seq_len(ncol(m))))
@@ -90,7 +90,7 @@ report_rm_anova <- function(id, m, group = NULL) {
   u <- out$univariate.tests; eps <- 1
   if (ncol(m) > 2) {
     mauchly <- out$sphericity.tests["time", "p-value"]; gg <- out$pval.adjustments["time", "GG eps"]
-    if (mauchly < 0.05) eps <- if (gg < 0.75) gg else min(1, out$pval.adjustments["time", "HF eps"])
+    eps <- min(1, gg)
     report(paste0(id, ".mauchly.p"), mauchly, "Mauchly's test of sphericity: P value")
     report(paste0(id, ".epsilon"), gg, "Greenhouse-Geisser epsilon")
   }
@@ -113,7 +113,7 @@ report_rm_anova <- function(id, m, group = NULL) {
   }
 }`,
 
-  report_occasions: String.raw`# Every pair of occasions, P values corrected by Bonferroni's method
+  report_occasions: String.raw`# Every pair of occasions, P values corrected by Holm's method
 report_occasions <- function(id, m, method, places = NULL, exact = NULL) {
   pairs <- combn(ncol(m), 2)
   if (method != "mcnemar_exact")                # later minus earlier, in order of the later occasion
@@ -136,13 +136,14 @@ report_occasions <- function(id, m, method, places = NULL, exact = NULL) {
     }
     found[[length(found) + 1]] <- x
   }
+  corrected <- p.adjust(sapply(found, function(x) x[4]), "holm", n = ncol(pairs))
   report(paste0(id, ".n"), nrow(m), "Patients")
   for (h in seq_along(found)) {
     x <- found[[h]]; name <- paste0(id, ".e", h); low <- x[2]; high <- x[3]
     report(name, x[1], "Difference between two occasions")
     if (!is.na(x[5])) report(paste0(name, ".se"), x[5], "Standard error")
     ${LIMITS}
-    report(paste0(name, ".p"), min(1, x[4] * ncol(pairs)), "Corrected P value")
+    report(paste0(name, ".p"), corrected[h], "Corrected P value")
   }
 }`,
 
