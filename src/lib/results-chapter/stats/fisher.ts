@@ -171,7 +171,8 @@ function scatterStep(n: number): number {
  * observed probability alone: for each column, the states that lead to it times
  * the ways to fill it. Each count is the number of whole points in the ellipsoid
  * where a hypergeometric fill is still likelier than the observed table. Good
- * to a factor of about ten, which is enough to turn away hopeless tables.
+ * to a factor of about ten, mostly on the high side, which is enough to turn
+ * away hopeless tables.
  */
 function workGuess(rows: ArrayLike<number>, cols: readonly number[], logObs: number): number {
   const R = rows.length;
@@ -239,7 +240,7 @@ export function fisherNetwork(cells: readonly (readonly number[])[], maxWork: nu
   const cut = logFacts(cells.flat()) - Math.log(TIE_SLACK);
   const negligible = Math.exp(K - cut) * 1e-18;
 
-  if (workGuess(rows, cols, K - cut) > 10 * maxWork) return null;
+  if (workGuess(rows, cols, K - cut) > 3 * maxWork) return null;
 
   let p = 0;
   let work = 0;

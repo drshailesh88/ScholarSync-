@@ -483,6 +483,13 @@ function anovaTable(values: readonly number[][]): AnovaTable {
   return { ssBetween, ssWithin, dfBetween, dfWithin, msBetween, msWithin, F: msBetween / msWithin };
 }
 
+/** An effect size that estimates a share of variance, so it is not reported below 0. */
+function shareOfVariance(name: string, value: number): { value: number; choices: string[] } {
+  return value < 0
+    ? { value: 0, choices: [`${name} came out slightly negative (${value.toPrecision(2)}), as it can when groups differ less than chance would give; it is shown as 0, as is usual`] }
+    : { value, choices: [] };
+}
+
 /** One-way analysis of variance. */
 export function anova(groups: readonly Nums[], opts: ManyGroupOptions = {}): StatResult {
   const method = "anova";
@@ -501,6 +508,7 @@ export function anova(groups: readonly Nums[], opts: ManyGroupOptions = {}): Sta
     return refuse(method, label, g.n, "Every value within each group is identical, so there is no spread to test against.", details);
   }
   const total = t.ssBetween + t.ssWithin;
+  const omega = shareOfVariance("omega squared", (t.ssBetween - t.dfBetween * t.msWithin) / (total + t.msWithin));
   Object.assign(details, { ...t, ssTotal: total, residualSD: Math.sqrt(t.msWithin) });
   return finish({
     method,
@@ -513,11 +521,11 @@ export function anova(groups: readonly Nums[], opts: ManyGroupOptions = {}): Sta
       {
         name: "omega_squared",
         label: "Omega squared",
-        value: Math.max(0, (t.ssBetween - t.dfBetween * t.msWithin) / (total + t.msWithin)),
+        value: omega.value,
       },
     ],
     details,
-    choices: ["equal variances assumed"],
+    choices: ["equal variances assumed", ...omega.choices],
   });
 }
 
@@ -576,6 +584,7 @@ export function kruskalWallis(groups: readonly Nums[], opts: ManyGroupOptions = 
   const centre = (N + 1) / 2;
   const between = sum(g.values.map((v, i) => v.length * (meanRanks[i] - centre) ** 2));
   const H = ((12 / (N * (N + 1))) * between) / (1 - r.tieTerm / (N ** 3 - N));
+  const eta = shareOfVariance("eta squared (H)", N > k ? (H - k + 1) / (N - k) : NaN);
   Object.assign(details, { meanRanks, ties: r.hasTies });
   return finish({
     method,
@@ -588,11 +597,11 @@ export function kruskalWallis(groups: readonly Nums[], opts: ManyGroupOptions = 
       {
         name: "eta_squared_h",
         label: "Eta squared (H)",
-        value: N > k ? Math.max(0, (H - k + 1) / (N - k)) : NaN,
+        value: eta.value,
       },
     ],
     details,
-    choices: ["corrected for ties", "chi-square approximation"],
+    choices: ["corrected for ties", "chi-square approximation", ...eta.choices],
     warnings: g.values.some((v) => v.length < 5)
       ? ["A group has fewer than 5 values; the chi-square approximation is rough."]
       : [],

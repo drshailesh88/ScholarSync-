@@ -16,6 +16,7 @@ import {
 } from "./design";
 import { matrix, symmetricEigen, multiply, transpose } from "./matrix";
 import { pchisq, pnorm, qbeta, qnorm } from "./distributions";
+import { rank, settle } from "./support";
 
 // ── Core ───────────────────────────────────────────────────────────────────
 
@@ -342,7 +343,9 @@ export function rocAnalysis(dataset: Dataset, options: RocOptions): StatResult {
     ] as const)
       if (v) estimates.push({ name, label: `${label} at the cut-off`, value: v.value, ci: interval(v.low, v.high, level) });
 
-    const uSe = Math.sqrt((m + k + 1) / (12 * m * k));
+    // Spread of the AUC when the marker tells nothing, less what tied values take away.
+    const { tieTerm } = rank(settle([...d.cases, ...d.controls]));
+    const uSe = Math.sqrt((m + k + 1 - tieTerm / ((m + k) * (m + k - 1))) / (12 * m * k));
     return {
       method: "roc",
       label: ROC_LABEL,
@@ -370,7 +373,7 @@ export function rocAnalysis(dataset: Dataset, options: RocOptions): StatResult {
         `disease group: ${outcome.label} = ${coding.event.label}`,
         `direction: ${d.direction} values of ${marker.label} mean disease${d.auto ? " (taken from the group medians, as pROC does)" : " (as set)"}`,
         `AUC confidence interval: ${method === "delong" ? "DeLong" : "Hanley-McNeil"}, ${percent(level)}`,
-        `p-value: AUC against 0.5, z test with the ${method === "delong" ? "DeLong" : "Hanley-McNeil"} standard error (SPSS uses the rank-sum standard error under no discrimination: see pNullRankSum)`,
+        `p-value: AUC against 0.5, z test with the ${method === "delong" ? "DeLong" : "Hanley-McNeil"} standard error (SPSS uses the rank-sum standard error under no discrimination: see pNullRankSum, corrected for ties)`,
         typeof options.cutoff === "number"
           ? `cut-off: set by the user at ${options.cutoff}`
           : "cut-off: highest Youden index (sensitivity + specificity − 1); threshold is half-way between neighbouring observed values",

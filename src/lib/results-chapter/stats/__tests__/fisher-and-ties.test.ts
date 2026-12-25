@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { fisherExact } from "../categorical";
-import { mannWhitney } from "../compare";
+import { anova, kruskalWallis, mannWhitney } from "../compare";
+import { datasetFromColumns } from "../design";
 import { fisherNetwork, tableSampler } from "../fisher";
+import { rocAnalysis } from "../roc";
 import { pairwisePaired, wilcoxonSignedRank } from "../paired";
 import { settle, trustedDecimals } from "../support";
 
@@ -67,6 +69,14 @@ describe("rounding noise in computed values", () => {
     expect(mannWhitney([1, 2, 3, 5], [4, 6, 7, 8, 9]).choices.join()).toContain("exact p-value (no ties");
   });
 
+  it("corrects the null p-value of an AUC for ties", () => {
+    const cases = [3, 3, 4, 5, 5, 6, 7, 7, 8, 9];
+    const controls = [1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 7, 8];
+    const r = rocAnalysis(datasetFromColumns({ y: [...cases.map(() => 1), ...controls.map(() => 0)], x: [...cases, ...controls] }, { y: { kind: "binary" }, x: { kind: "continuous" } }), { outcome: "y", marker: "x" });
+    // R: wilcox.test(cases, controls, exact = FALSE, correct = FALSE)$p.value
+    expect(r.details.pNullRankSum as number).toBeCloseTo(0.257417344564346, 12);
+  });
+
   it("finds the decimal places in the data", () => {
     expect(trustedDecimals([120, 80, 95])).toBe(0);
     expect(trustedDecimals([1.25, 3, 7.5])).toBe(2);
@@ -87,5 +97,16 @@ describe("rounding noise in computed values", () => {
     ];
     for (const s of sets) expect(new Set(settle(s)).size).toBe(s.length);
     expect(settle([0.1 + 0.2 - 0.3, 0.5])[0]).toBe(0);
+  });
+});
+
+describe("effect sizes below zero", () => {
+  const near = [[1, 4, 6], [2, 3, 7], [1.5, 5, 5.5]];
+  const apart = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+  it.each([["eta squared (H)", kruskalWallis], ["omega squared", anova]] as const)("shows %s as 0 and says so", (name, test) => {
+    const r = test(near);
+    expect(r.estimates[1].value).toBe(0);
+    expect(r.choices.join()).toContain(`${name} came out slightly negative (-0.`);
+    expect(test(apart).choices.join()).not.toContain("negative");
   });
 });
