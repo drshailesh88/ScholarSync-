@@ -1,0 +1,373 @@
+/** R functions the script may need. Only those it calls are printed, with whatever they call in turn. */
+import { MEASURE_HELPERS } from "./measureHelpers";
+
+interface Helper { code: string }
+
+const RAW: Record<string, string> = {
+  report: String.raw`# Prints one labelled result. Every number in the chapter has a line like this.
+report <- function(id, value, what) {
+  value <- suppressWarnings(as.numeric(value))[1]
+  cat(sprintf("%-46s %-16s %s\n", id, format(value, digits = DIGITS), what))
+}`,
+
+  report_summary: String.raw`# n, mean, SD, median and quartiles in each group and in everyone
+report_summary <- function(id, x, group) {
+  one <- function(v, at) {
+    v <- v[!is.na(v)]
+    if (length(v) == 0) return(invisible())
+    name <- paste0(id, ".", at)
+    report(paste0(name, ".n"), length(v), "Number of patients")
+    report(paste0(name, ".mean"), mean(v), "Mean")
+    if (length(v) > 1) report(paste0(name, ".sd"), sd(v), "Standard deviation")
+    report(paste0(name, ".median"), median(v), "Median")
+    report(paste0(name, ".q1"), quantile(v, 0.25), "25th percentile")
+    report(paste0(name, ".q3"), quantile(v, 0.75), "75th percentile")
+    report(paste0(name, ".min"), min(v), "Lowest value")
+    report(paste0(name, ".max"), max(v), "Highest value")
+  }
+  if (nlevels(group) > 1) for (i in seq_len(nlevels(group))) one(x[group == levels(group)[i]], paste0("g", i))
+  one(x, "g_all")
+}`,
+
+  report_counts: String.raw`# Number and percentage of each category, in each group and in everyone
+report_counts <- function(id, x, group) {
+  one <- function(v, at) {
+    v <- v[!is.na(v)]
+    report(paste0(id, ".", at, ".n"), length(v), "Patients with a recorded value")
+    n <- table(v)
+    for (k in seq_along(n)) {
+      report(paste0(id, ".", at, ".count", k), n[k], paste("Number:", names(n)[k]))
+      if (length(v) > 0) report(paste0(id, ".", at, ".percent", k), 100 * n[k] / length(v), "Percentage")
+    }
+  }
+  if (nlevels(group) > 1) for (i in seq_len(nlevels(group))) one(x[group == levels(group)[i]], paste0("g", i))
+  one(x, "g_all")
+}`,
+
+  report_test: String.raw`# The n, test statistic, degrees of freedom and P value of a standard R test
+report_test <- function(id, test, n) {
+  report(paste0(id, ".n"), n, "Patients in the test")
+  report(paste0(id, ".statistic"), test$statistic, paste("Test statistic", names(test$statistic)[1]))
+  if (!is.null(test$parameter)) report(paste0(id, ".df"), test$parameter[1], "Degrees of freedom")
+  if (length(test$parameter) > 1) report(paste0(id, ".df2"), test$parameter[2], "Second degrees of freedom")
+  report(paste0(id, ".p"), test$p.value, "P value")
+}`,
+
+  noncentral: String.raw`# 95% limits for a standardised effect, from the noncentral t distribution
+noncentral <- function(t, df) {
+  limit <- function(p) uniroot(function(ncp) suppressWarnings(pt(t, df, ncp)) - p, t + c(-3, 3),
+                               extendInt = "yes", tol = 1e-12)$root
+  c(limit(0.975), limit(0.025))
+}`,
+
+  report_t: String.raw`# Two-sample t test: difference in means, Cohen's d and Hedges' g
+report_t <- function(id, a, b, equal) {
+  a <- a[!is.na(a)]; b <- b[!is.na(b)]
+  test <- t.test(a, b, var.equal = equal)
+  report_test(id, test, length(a) + length(b))
+  report(paste0(id, ".e1"), mean(a) - mean(b), "Difference in means (first group minus second)")
+  report(paste0(id, ".e1.se"), test$stderr, "Standard error")
+  report(paste0(id, ".e1.low"), test$conf.int[1], "Lower 95% limit")
+  report(paste0(id, ".e1.high"), test$conf.int[2], "Upper 95% limit")
+  df <- length(a) + length(b) - 2
+  pooled <- sqrt(((length(a) - 1) * var(a) + (length(b) - 1) * var(b)) / df)
+  scale <- sqrt(1 / length(a) + 1 / length(b))
+  d <- (mean(a) - mean(b)) / pooled
+  limits <- noncentral(d / scale, df) * scale
+  small <- exp(lgamma(df / 2) - lgamma((df - 1) / 2) - 0.5 * log(df / 2))   # Hedges' correction
+  for (k in 1:2) {
+    f <- c(1, small)[k]
+    name <- paste0(id, ".e", k + 1)
+    report(name, d * f, c("Cohen's d", "Hedges' g")[k])
+    report(paste0(name, ".low"), limits[1] * f, "Lower 95% limit")
+    report(paste0(name, ".high"), limits[2] * f, "Upper 95% limit")
+  }
+}`,
+
+  report_rank: String.raw`# Mann-Whitney U test with the median of all differences between the groups
+report_rank <- function(id, a, b, exact) {
+  a <- a[!is.na(a)]; b <- b[!is.na(b)]
+  test <- suppressWarnings(wilcox.test(a, b, exact = exact, conf.int = TRUE, tol.root = 1e-10))
+  n1 <- length(a); n2 <- length(b); N <- n1 + n2
+  report(paste0(id, ".n"), N, "Patients in the test")
+  report(paste0(id, ".statistic"), test$statistic, "U for the first group (R calls it W)")
+  report(paste0(id, ".p"), test$p.value, "P value")
+  report(paste0(id, ".e1"), median(outer(a, b, "-")), "Median of differences (Hodges-Lehmann)")
+  report(paste0(id, ".e1.low"), test$conf.int[1], "Lower 95% limit")
+  report(paste0(id, ".e1.high"), test$conf.int[2], "Upper 95% limit")
+  share <- as.numeric(test$statistic) / (n1 * n2)
+  rb <- 2 * share - 1
+  half <- qnorm(0.975) * sqrt((N + 1) / (3 * n1 * n2))
+  report(paste0(id, ".e2"), rb, "Rank-biserial correlation")
+  if (abs(rb) < 1) {   # no interval when the groups do not overlap at all
+    report(paste0(id, ".e2.low"), tanh(atanh(rb) - half), "Lower 95% limit")
+    report(paste0(id, ".e2.high"), tanh(atanh(rb) + half), "Upper 95% limit")
+  }
+  ties <- table(c(a, b))
+  sigma <- sqrt(n1 * n2 / 12 * (N + 1 - sum(ties^3 - ties) / (N * (N - 1))))
+  report(paste0(id, ".e3"), abs(as.numeric(test$statistic) - n1 * n2 / 2) / sigma / sqrt(N), "Effect size r")
+  report(paste0(id, ".e4"), share, "Chance that a value from group 1 exceeds one from group 2")
+}`,
+
+  report_anova: String.raw`# One-way ANOVA (equal = TRUE) or Welch's ANOVA (equal = FALSE)
+report_anova <- function(id, x, group, equal) {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  report_test(id, oneway.test(x ~ group, var.equal = equal), length(x))
+  ss <- summary(aov(x ~ group))[[1]]
+  between <- ss[1, "Sum Sq"]; within <- ss[2, "Sum Sq"]
+  report(paste0(id, ".e1"), between / (between + within), "Eta squared")
+  if (equal) {
+    ms <- ss[2, "Mean Sq"]
+    report(paste0(id, ".e2"), max(0, (between - ss[1, "Df"] * ms) / (between + within + ms)), "Omega squared")
+  }
+}`,
+
+  report_kruskal: String.raw`# Kruskal-Wallis test
+report_kruskal <- function(id, x, group) {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  test <- kruskal.test(x, group)
+  report_test(id, test, length(x))
+  H <- as.numeric(test$statistic); N <- length(x); k <- nlevels(group)
+  report(paste0(id, ".e1"), H / (N - 1), "Epsilon squared")
+  report(paste0(id, ".e2"), max(0, (H - k + 1) / (N - k)), "Eta squared (H)")
+}`,
+
+  report_pairs: String.raw`# Every pair of groups after an overall test
+report_pairs <- function(id, x, group, method, adjust = "bonferroni") {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  k <- nlevels(group); N <- length(x)
+  n <- tapply(x, group, length); m <- tapply(x, group, mean); v <- tapply(x, group, var)
+  mse <- sum((n - 1) * v) / (N - k)
+  pairs <- combn(k, 2)
+  i <- pairs[1, ]; j <- pairs[2, ]
+  if (method == "dunn") {                       # compares mean ranks
+    r <- rank(x); m <- tapply(r, group, mean); ties <- table(x)
+    difference <- m[i] - m[j]
+    se <- sqrt((N * (N + 1) / 12 - sum(ties^3 - ties) / (12 * (N - 1))) * (1 / n[i] + 1 / n[j]))
+    p <- p.adjust(2 * pnorm(-abs(difference / se)), adjust)
+    half <- NA
+  } else {
+    difference <- m[i] - m[j]
+    if (method == "games_howell") {             # each pair uses its own spread
+      a <- v[i] / n[i]; b <- v[j] / n[j]
+      se <- sqrt(a + b); df <- (a + b)^2 / (a^2 / (n[i] - 1) + b^2 / (n[j] - 1))
+    } else {
+      se <- sqrt(mse * (1 / n[i] + 1 / n[j])); df <- rep(N - k, length(i))
+    }
+    t <- abs(difference / se)
+    if (method %in% c("tukey", "games_howell")) {
+      p <- ptukey(t * sqrt(2), k, df, lower.tail = FALSE)
+      half <- qtukey(0.95, k, df) / sqrt(2) * se
+    } else {
+      p <- p.adjust(2 * pt(-t, df), method)
+      half <- qt(1 - 0.025 / (if (method == "bonferroni") length(i) else 1), df) * se
+    }
+  }
+  report(paste0(id, ".n"), N, "Patients")
+  for (h in seq_along(i)) {
+    at <- paste0(id, ".e", h)
+    report(at, difference[h], paste("Difference:", levels(group)[i[h]], "minus", levels(group)[j[h]]))
+    report(paste0(at, ".se"), se[h], "Standard error")
+    if (!is.na(half[1])) {
+      report(paste0(at, ".low"), difference[h] - half[h], "Lower 95% limit")
+      report(paste0(at, ".high"), difference[h] + half[h], "Upper 95% limit")
+    }
+    report(paste0(at, ".p"), p[h], "Adjusted P value")
+  }
+}`,
+
+  report_chisq: String.raw`# Chi-square test on a table of counts
+report_chisq <- function(id, counts, yates) {
+  test <- suppressWarnings(chisq.test(counts, correct = yates))
+  report_test(id, test, sum(counts))
+  plain <- as.numeric(suppressWarnings(chisq.test(counts, correct = FALSE))$statistic)
+  V <- sqrt(plain / (sum(counts) * (min(dim(counts)) - 1)))
+  report(paste0(id, ".e1"), V, "Cramer's V")
+  if (all(dim(counts) == 2)) report(paste0(id, ".e2"), V * sign(counts[1, 1] * counts[2, 2] - counts[1, 2] * counts[2, 1]), "Phi")
+}`,
+
+  report_fisher: String.raw`# Fisher's exact test
+report_fisher <- function(id, counts, simulate = FALSE) {
+  test <- if (simulate) { set.seed(1); fisher.test(counts, simulate.p.value = TRUE, B = 100000) }
+          else fisher.test(counts, workspace = 2e7)
+  report(paste0(id, ".n"), sum(counts), "Patients in the test")
+  report(paste0(id, ".p"), test$p.value, "P value")
+  if (all(dim(counts) == 2)) {
+    report(paste0(id, ".e1"), test$estimate, "Odds ratio (conditional estimate)")
+    report(paste0(id, ".e1.low"), test$conf.int[1], "Lower 95% limit")
+    report(paste0(id, ".e1.high"), test$conf.int[2], "Upper 95% limit")
+  }
+}`,
+
+  report_category_pairs: String.raw`# The same test on every pair of groups. counts: categories in rows, groups in columns
+report_category_pairs <- function(id, counts, test, adjust, simulate = FALSE) {
+  pairs <- combn(ncol(counts), 2)
+  statistic <- p <- rep(NA, ncol(pairs))
+  for (h in seq_len(ncol(pairs))) {
+    two <- counts[, pairs[, h]]
+    two <- two[rowSums(two) > 0, , drop = FALSE]        # leave out categories that neither group has
+    if (nrow(two) < 2) { p[h] <- 1; next }
+    if (test == "fisher") {
+      if (simulate) set.seed(1)
+      p[h] <- (if (simulate) fisher.test(two, simulate.p.value = TRUE, B = 100000) else fisher.test(two, workspace = 2e7))$p.value
+    } else {
+      result <- suppressWarnings(chisq.test(two, correct = test == "chi_square_yates"))
+      statistic[h] <- result$statistic
+      p[h] <- result$p.value
+    }
+  }
+  adjusted <- p.adjust(p, adjust)
+  report(paste0(id, ".n"), sum(counts), "Patients")
+  for (h in seq_len(ncol(pairs))) {
+    names <- paste(colnames(counts)[pairs[, h]], collapse = " and ")
+    if (!is.na(statistic[h])) report(paste0(id, ".pair", h, ".statistic"), statistic[h], paste("Chi-square:", names))
+    report(paste0(id, ".pair", h, ".raw"), p[h], paste("P value before correction:", names))
+    report(paste0(id, ".pair", h, ".p"), adjusted[h], paste("Adjusted P value:", names))
+  }
+}`,
+
+  report_risk: String.raw`# Odds ratio, risk ratio and risk difference. counts: rows no/yes, columns unexposed/exposed
+report_risk <- function(id, counts) {
+  a <- counts[2, 2]; b <- counts[1, 2]; c <- counts[2, 1]; d <- counts[1, 1]
+  report(paste0(id, ".n"), sum(counts), "Patients")
+  k <- if (min(a, b, c, d) == 0) 0.5 else 0     # 0.5 is added when a cell is empty
+  A <- a + k; B <- b + k; C <- c + k; D <- d + k
+  report_ratio(paste0(id, ".e1"), A * D / (B * C), sqrt(1/A + 1/B + 1/C + 1/D), "Odds ratio")
+  report_ratio(paste0(id, ".e2"), (A / (A + B)) / (C / (C + D)), sqrt(1/A - 1/(A + B) + 1/C - 1/(C + D)), "Risk ratio")
+  p1 <- a / (a + b); p2 <- c / (c + d)
+  se <- sqrt(p1 * (1 - p1) / (a + b) + p2 * (1 - p2) / (c + d))
+  report(paste0(id, ".e3"), p1 - p2, "Risk difference")
+  report(paste0(id, ".e3.se"), se, "Standard error")
+  report(paste0(id, ".e3.low"), p1 - p2 - qnorm(0.975) * se, "Lower 95% limit")
+  report(paste0(id, ".e3.high"), p1 - p2 + qnorm(0.975) * se, "Upper 95% limit")
+}`,
+
+  report_ratio: String.raw`# A ratio with its 95% interval, worked out on the log scale
+report_ratio <- function(id, value, se, what, p = TRUE) {
+  report(id, value, what)
+  report(paste0(id, ".se"), se, "Standard error of the log")
+  report(paste0(id, ".low"), value * exp(-qnorm(0.975) * se), "Lower 95% limit")
+  report(paste0(id, ".high"), value * exp(qnorm(0.975) * se), "Upper 95% limit")
+  if (p) report(paste0(id, ".p"), 2 * pnorm(-abs(log(value) / se)), "P value (Wald)")
+}`,
+
+  report_proportion: String.raw`# A proportion with its 95% interval: Wilson, or exact (Clopper-Pearson)
+report_proportion <- function(id, x, n, what, exact = FALSE) {
+  if (n == 0) return(invisible())
+  test <- if (exact) binom.test(x, n) else suppressWarnings(prop.test(x, n, correct = FALSE))
+  report(id, x / n, what)
+  report(paste0(id, ".low"), test$conf.int[1], "Lower 95% limit")
+  report(paste0(id, ".high"), test$conf.int[2], "Upper 95% limit")
+}`,
+
+  compare_pairs: String.raw`# Two tests on the same patients: difference in the proportion correct, exact McNemar test
+compare_pairs <- function(id, first, second, what, ci) {
+  m <- length(first); b <- sum(first & !second); c <- sum(!first & second)
+  difference <- (b - c) / m
+  se <- sqrt(b + c - (b - c)^2 / m) / m
+  report(id, difference, what)
+  report(paste0(id, ".se"), se, "Standard error")
+  if (ci) {
+    report(paste0(id, ".low"), difference - qnorm(0.975) * se, "Lower 95% limit")
+    report(paste0(id, ".high"), difference + qnorm(0.975) * se, "Upper 95% limit")
+  }
+  report(paste0(id, ".p"), if (b + c == 0) 1 else binom.test(b, b + c)$p.value, "P value")
+}`,
+
+  report_levels: String.raw`# Patients (and events) in each category of a predictor
+report_levels <- function(id, x, event = NULL) {
+  for (k in seq_len(nlevels(x))) {
+    inside <- x == levels(x)[k]
+    report(paste0(id, ".level", k, ".n"), sum(inside), paste("Patients:", levels(x)[k]))
+    if (!is.null(event)) report(paste0(id, ".level", k, ".events"), sum(event[inside]), "Events")
+  }
+}`,
+
+  report_model: String.raw`# Everything the chapter quotes from a regression model
+report_model <- function(id, fit, robust = FALSE) {
+  cox <- inherits(fit, "coxph"); linear <- class(fit)[1] == "lm"
+  binary <- !cox && !linear && fit$family$family == "binomial"
+  b <- coef(fit); V <- vcov(fit)
+  if (robust) {                                 # sandwich standard errors (HC0)
+    X <- model.matrix(fit); u <- residuals(fit, "response")
+    bread <- solve(crossprod(X * sqrt(fitted(fit))))
+    V <- bread %*% crossprod(X * u) %*% bread
+  }
+  slope <- setdiff(names(b)[!is.na(b)], "(Intercept)")
+  se <- sqrt(diag(V))[slope]; b <- b[slope]
+  crit <- if (linear) qt(0.975, df.residual(fit)) else qnorm(0.975)
+  p <- if (linear) 2 * pt(-abs(b / se), df.residual(fit)) else 2 * pnorm(-abs(b / se))
+  show <- if (linear) identity else exp
+  report(paste0(id, ".n"), if (cox) fit$n else nobs(fit), "Patients in the model")
+  for (k in seq_along(b)) {
+    at <- paste0(id, ".e", k)
+    report(at, show(b[k]), paste(if (linear) "Coefficient:" else "Ratio:", slope[k]))
+    report(paste0(at, ".se"), se[k], "Standard error of the coefficient")
+    report(paste0(at, ".low"), show(b[k] - crit * se[k]), "Lower 95% limit")
+    report(paste0(at, ".high"), show(b[k] + crit * se[k]), "Upper 95% limit")
+    report(paste0(at, ".p"), p[k], "P value")
+  }
+  # Test of the whole model
+  if (linear) {
+    f <- summary(fit)$fstatistic
+    report(paste0(id, ".statistic"), f[1], "F for the whole model")
+    report(paste0(id, ".df"), f[2], "Degrees of freedom"); report(paste0(id, ".df2"), f[3], "Second degrees of freedom")
+    report(paste0(id, ".p"), pf(f[1], f[2], f[3], lower.tail = FALSE), "P value for the whole model")
+    report(paste0(id, ".r2"), summary(fit)$r.squared, "R squared")
+    report(paste0(id, ".adjusted_r2"), summary(fit)$adj.r.squared, "Adjusted R squared")
+  } else {
+    chi <- if (robust) as.numeric(t(b) %*% solve(V[slope, slope]) %*% b)
+           else if (cox) 2 * diff(fit$loglik) else fit$null.deviance - fit$deviance
+    report(paste0(id, ".statistic"), chi, "Chi-square for the whole model")
+    report(paste0(id, ".df"), length(b), "Degrees of freedom")
+    report(paste0(id, ".p"), pchisq(chi, length(b), lower.tail = FALSE), "P value for the whole model")
+  }
+  # Test of each predictor as a whole
+  terms <- attr(terms(fit), "term.labels")
+  if (robust) {
+    owner <- attr(model.matrix(fit), "assign")[match(slope, colnames(model.matrix(fit)))]
+    for (k in seq_along(terms)) {
+      s <- slope[owner == k]
+      report(paste0(id, ".term", k, ".p"), pchisq(as.numeric(t(b[s]) %*% solve(V[s, s]) %*% b[s]), length(s), lower.tail = FALSE), paste("Whole variable:", terms[k]))
+    }
+  } else {
+    each <- drop1(fit, test = if (linear) "F" else "Chisq")
+    last <- each[[ncol(each)]]
+    for (k in seq_along(terms)) report(paste0(id, ".term", k, ".p"), last[k + 1], paste("Whole variable:", terms[k]))
+  }
+  if (binary) {
+    n <- nobs(fit); y <- fit$y; f <- fitted(fit)
+    report(paste0(id, ".nagelkerke_r2"), (1 - exp((fit$deviance - fit$null.deviance) / n)) / (1 - exp(-fit$null.deviance / n)), "Nagelkerke R squared")
+    r <- rank(round(f, 12)); n1 <- sum(y)
+    report(paste0(id, ".model_auc"), (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * (n - n1)), "Area under the ROC curve of the model")
+    # Hosmer-Lemeshow test: observed and expected events in tenths of predicted risk
+    q <- quantile(f, 0:10 / 10); q <- q[c(TRUE, diff(q) > 1e-12)]
+    if (length(q) > 3) {
+      part <- pmin(findInterval(f, q + 1e-12, left.open = TRUE) , length(q) - 1); part[part == 0] <- 1
+      O <- tapply(y, part, sum); E <- tapply(f, part, sum); size <- tapply(f, part, length)
+      hl <- sum((O - E)^2 / E + (O - E)^2 / (size - E))
+      report(paste0(id, ".hosmer_lemeshow"), hl, "Hosmer-Lemeshow chi-square")
+      report(paste0(id, ".hosmer_lemeshow.p"), pchisq(hl, length(q) - 3, lower.tail = FALSE), "Hosmer-Lemeshow P value")
+    }
+  }
+  if (cox) {
+    report(paste0(id, ".proportional_hazards.p"), cox.zph(fit)$table["GLOBAL", "p"], "Proportional hazards check")
+    report(paste0(id, ".concordance"), concordance(fit)$concordance, "Concordance")
+  }
+}`,
+};
+export const HELPERS: Record<string, Helper> = Object.fromEntries(Object.entries({ ...RAW, ...MEASURE_HELPERS }).map(([k, code]) => [k, { code }]));
+
+/** Helper functions called in `body`, each once, dependencies first. */
+export function helpersFor(body: string): string {
+  const calls = (code: string): string[] => Object.keys(HELPERS).filter((n) => new RegExp(`(^|[^A-Za-z0-9_.])${n}\\(`).test(code));
+  const done: string[] = [];
+  const visit = (name: string, path: string[]): void => {
+    if (done.includes(name) || path.includes(name)) return;
+    for (const d of calls(HELPERS[name].code.replace(`${name} <- function(`, ""))) if (d !== name) visit(d, [...path, name]);
+    done.push(name);
+  };
+  visit("report", []);
+  calls(body).forEach((n) => visit(n, []));
+  return done.map((n) => HELPERS[n].code).join("\n\n");
+}

@@ -1,0 +1,554 @@
+"use client";
+
+/**
+ * Master Chart → results chapter, on one screen. The sheet is read, cleaned and
+ * tested in this browser; `adapters` are the only way out (see adapters.ts).
+ */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowUUpLeft, ArrowUUpRight, LockSimple } from "@phosphor-icons/react";
+import { chapterToTiptap } from "@/lib/results-chapter/docx";
+import { addCorrection, IngestError, LIMITS, profileDataset, type Correction, type IngestResult, type Overrides } from "@/lib/results-chapter/ingest";
+import { toContext } from "@/lib/results-chapter/plan/context";
+import { outputsForPolish } from "@/lib/results-chapter/plan/polish";
+import { reviewPlan } from "@/lib/results-chapter/plan/schema";
+import type { AnalysisPlan, CleaningChange, CleaningQuestion, ResultsChapter as Chapter } from "@/lib/results-chapter/types";
+import type { ChapterRecord, RecordSummary, ResultsChapterAdapters } from "./adapters";
+import { ChapterStep } from "./chapter-step";
+import { CleanStep } from "./clean-step";
+import { createEngine, type Engine, type FinishedRun, type OpenedBook, type Progress } from "./engine";
+import { ExportStep, type ExportItem } from "./export-step";
+import { changeLogFile, csvFile, rFile, wordFile } from "./files";
+import { record, redo, startHistory, undo, type History } from "./history";
+import { labelOf, planColumns } from "./plan-words";
+import { PlanStep } from "./plan-step";
+import { answerBasicPlan, choosePlan, type MadePlan } from "./planning";
+import { NEW_STUDY, type Problem, type Study } from "./study";
+import { Trail, type StepId, type TrailStep } from "./trail";
+import { Button, IconButton, plural } from "./ui";
+import { UploadStep } from "./upload-step";
+import "./results-chapter.css";
+
+export type { ResultsChapterAdapters } from "./adapters";
+
+interface Opened {
+  book: OpenedBook;
+  size: number;
+  isSample: boolean;
+}
+
+/** What is being worked on: shown on the button that started it and read out. */
+interface Busy {
+  what: "file" | "clean" | "plan" | "run" | "words";
+  text: string;
+  progress?: Progress;
+}
+
+const message = (error: unknown) => (error instanceof Error && error.message ? error.message : "Something unexpected happened. Please try again.");
+const runKey = (study: Study) => JSON.stringify([study.overrides, study.plan]);
+
+function fileProblem(error: unknown): Problem {
+  if (!(error instanceof IngestError)) return { title: "This file could not be read", message: message(error) };
+  const titles: Record<IngestError["code"], string> = {
+    too_large: "This file is too large",
+    too_many_rows: "This sheet has too many rows",
+    too_many_columns: "This sheet has too many columns",
+    unsupported: "This is not a spreadsheet",
+    password: "This file has a password",
+    damaged: "This file is damaged",
+    empty: "There is nothing in this file",
+  };
+  return { title: titles[error.code], message: error.message };
+}
+
+function withWording(chapter: Chapter, paragraphs: string[] | null): Chapter {
+  if (!paragraphs) return chapter;
+  let at = 0;
+  return { ...chapter, blocks: chapter.blocks.map((b) => (b.type === "paragraph" ? { ...b, text: paragraphs[at++] ?? b.text } : b)) };
+}
+
+export interface ResultsChapterProps {
+  adapters: ResultsChapterAdapters;
+  /** Open with the sample sheet loaded. */
+  startWithSample?: boolean;
+}
+
+export function ResultsChapter({ adapters, startWithSample = false }: ResultsChapterProps) {
+  const [history, setHistory] = useState<History<Study>>(() => startHistory(NEW_STUDY));
+  const [step, setStep] = useState<StepId>("upload");
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const [cleaned, setCleaned] = useState<{ key: string; result: IngestResult } | null>(null);
+  const [finished, setFinished] = useState<{ key: string; run: FinishedRun } | null>(null);
+  const [saved, setSaved] = useState<ChapterRecord | null>(null);
+  const [busy, setBusy] = useState<Busy | null>(null);
+  const [problem, setProblem] = useState<{ step: StepId; problem: Problem } | null>(null);
+  const [kept, setKept] = useState<RecordSummary[] | null>(null);
+  const [keptKey, setKeptKey] = useState<string | null>(null);
+  const [news, setNews] = useState("");
+  const study = history.present;
+
+  const root = useRef<HTMLDivElement>(null);
+  const engine = useRef<Promise<Engine> | null>(null);
+  const cleanCache = useRef(new Map<string, IngestResult>());
+  /** The task whose result still matters; starting another makes it stale. */
+  const task = useRef(0);
+  const planner = useRef<AbortController | null>(null);
+  const moved = useRef(false);
+
+  const { createWorker, listKept, sample } = adapters;
+  const getEngine = useCallback(() => (engine.current ??= createEngine(createWorker)), [createWorker]);
+  useEffect(
+    () => () => {
+      void engine.current?.then((e) => e.close());
+      engine.current = null;
+      planner.current?.abort();
+    },
+    [],
+  );
+
+  // ── Room on the screen ───────────────────────────────────────────────────
+  useLayoutEffect(() => {
+    const box = root.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const width = box.clientWidth;
+      box.dataset.size = width < 700 ? "narrow" : width < 1040 ? "middle" : "wide";
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(box);
+    return () => watch.disconnect();
+  }, []);
+
+  const go = useCallback((next: StepId) => {
+    moved.current = true;
+    setStep(next);
+  }, []);
+  useEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
+    root.current?.scrollIntoView?.({ block: "start" });
+    root.current?.querySelector<HTMLElement>("[data-step-heading]")?.focus({ preventScroll: true });
+  }, [step]);
+
+  // ── Undo ─────────────────────────────────────────────────────────────────
+  const change = useCallback((patch: Partial<Study> | ((s: Study) => Partial<Study>), label: string, typing?: string) => {
+    setHistory((h) => record(h, { ...h.present, ...(typeof patch === "function" ? patch(h.present) : patch) }, label, typing));
+  }, []);
+  const back = history.past.at(-1);
+  const forward = history.future[0];
+  const stepBack = useCallback(() => {
+    if (back) setNews(`Undone: ${back.label}`);
+    setHistory(undo);
+  }, [back]);
+  const stepForward = useCallback(() => {
+    if (forward) setNews(`Done again: ${forward.label}`);
+    setHistory(redo);
+  }, [forward]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const typing = e.target instanceof HTMLElement && (e.target.matches("textarea, input:not([type=radio]):not([type=checkbox])") || e.target.isContentEditable);
+      if (typing) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) stepBack();
+      else if (key === "y" || (key === "z" && e.shiftKey)) stepForward();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [stepBack, stepForward]);
+
+  // ── Work ─────────────────────────────────────────────────────────────────
+  const clean = useCallback(
+    async (overrides: Overrides): Promise<IngestResult> => {
+      const key = JSON.stringify(overrides);
+      const known = cleanCache.current.get(key);
+      if (known) return known;
+      const result = await (await getEngine()).clean(overrides);
+      cleanCache.current.set(key, result);
+      return result;
+    },
+    [getEngine],
+  );
+
+  /** Runs one piece of work at a time and shows its progress and its failure. */
+  const work = useCallback(async (at: StepId, start: Busy, job: (still: () => boolean) => Promise<void>, explain: (error: unknown) => Problem = (e) => ({ title: "That did not work", message: message(e) })) => {
+    const mine = ++task.current;
+    const still = () => task.current === mine;
+    setBusy(start);
+    setNews(start.text);
+    setProblem(null);
+    try {
+      await job(still);
+    } catch (error) {
+      if (still()) setProblem({ step: at, problem: explain(error) });
+    } finally {
+      if (still()) setBusy(null);
+    }
+  }, []);
+
+  const open = useCallback(
+    (load: (e: Engine) => Promise<OpenedBook>, size: number, isSample: boolean, start: Partial<Study>) =>
+      work("upload", { what: "file", text: "Reading the file" }, async (still) => {
+        const book = await load(await getEngine());
+        cleanCache.current.clear();
+        const overrides = start.overrides ?? {};
+        const result = await clean(overrides);
+        if (!still()) return;
+        setOpened({ book, size, isSample });
+        setCleaned({ key: JSON.stringify(overrides), result });
+        setFinished(null);
+        setSaved(null);
+        setKeptKey(null);
+        setHistory((h) => {
+          // The sample's question goes with the sample; one the person typed stays, even if typed while the file was read.
+          const question = h.present.question === sample?.question ? "" : h.present.question;
+          return startHistory({ ...NEW_STUDY, question, design: h.present.design, methods: h.present.methods, ...start });
+        });
+        setNews(`${book.fileName} is open: ${plural(result.dataset.rows.length, "patient")}.`);
+      }, fileProblem),
+    [clean, getEngine, sample, work],
+  );
+
+  const openFile = useCallback(
+    (file: File) => {
+      if (file.size > LIMITS.fileBytes) {
+        setProblem({
+          step: "upload",
+          problem: { title: "This file is too large", message: `It is ${Math.round(file.size / 1048576)} MB and the limit is ${LIMITS.fileBytes / 1048576} MB. Remove pictures and extra sheets, then choose it again.` },
+        });
+        return;
+      }
+      void open(async (e) => e.open(file.name, await file.arrayBuffer()), file.size, false, {});
+      go("upload");
+    },
+    [go, open],
+  );
+  const openSample = useCallback(() => {
+    if (sample) void open((e) => e.adopt(sample.workbook), 0, true, { question: sample.question, design: "", methods: "", overrides: sample.overrides });
+  }, [open, sample]);
+  const started = useRef(false);
+  useEffect(() => {
+    if (!startWithSample || started.current) return;
+    started.current = true;
+    openSample();
+  }, [openSample, startWithSample]);
+  useEffect(() => {
+    listKept?.().then(setKept, () => setKept([]));
+  }, [listKept]);
+
+  // Keep the cleaned sheet in step with the corrections, whoever changed them.
+  const overridesKey = JSON.stringify(study.overrides);
+  const isOpen = opened !== null;
+  useEffect(() => {
+    if (!isOpen || cleaned?.key === overridesKey) return;
+    let stop = false;
+    clean(JSON.parse(overridesKey) as Overrides).then(
+      (result) => {
+        if (!stop) setCleaned({ key: overridesKey, result });
+      },
+      (error: unknown) => {
+        if (stop) return;
+        setProblem({ step: "clean", problem: { title: "The sheet could not be cleaned", message: message(error) } });
+      },
+    );
+    return () => {
+      stop = true;
+    };
+  }, [clean, cleaned?.key, isOpen, overridesKey]);
+
+  const makePlan = useCallback(
+    async (from: Study, result: IngestResult): Promise<MadePlan> => {
+      if (opened?.isSample && sample && from.question === sample.question && !from.plan && JSON.stringify(from.overrides) === JSON.stringify(sample.overrides)) {
+        return { plan: sample.plan, source: "sample", warnings: [] };
+      }
+      planner.current = new AbortController();
+      return choosePlan(from, result, adapters.callPlanner, planner.current.signal);
+    },
+    [adapters.callPlanner, opened?.isSample, sample],
+  );
+  const takePlan = useCallback((made: MadePlan, label: string) => change({ plan: made.plan, planSource: made.source, planWarnings: made.warnings, answers: {} }, label), [change]);
+
+  const planText = adapters.callPlanner ? "Choosing the tests" : "Making the plan";
+  const toPlan = (again = false) => {
+    if (study.plan && !again) return go("plan");
+    void work("plan", { what: "plan", text: planText }, async (still) => {
+      const made = await makePlan(study, await clean(study.overrides));
+      if (!still()) return;
+      takePlan(made, again ? "Changed the plan to match your answers" : "Made the plan");
+      setNews("The plan is ready.");
+      go("plan");
+    });
+  };
+  const useBasicPlan = () => planner.current?.abort();
+
+  const runAll = async (from: Study, plan: AnalysisPlan, still: () => boolean) => {
+    const run = await (await getEngine()).run(from.overrides, plan, (progress) => {
+      if (still()) setBusy({ what: "run", text: progress.done === progress.total ? progress.title : `${progress.title} (${progress.done + 1} of ${progress.total})`, progress });
+    });
+    if (!still()) return;
+    setFinished({ key: runKey({ ...from, plan }), run });
+    setNews("Your chapter is ready.");
+    go("chapter");
+  };
+  const toChapter = () => {
+    const { plan } = study;
+    if (plan) void work("plan", { what: "run", text: "Running the tests" }, (still) => runAll(study, plan, still));
+  };
+  const straightThrough = () =>
+    void work("upload", { what: "plan", text: planText }, async (still) => {
+      let { plan } = study;
+      if (!plan) {
+        const made = await makePlan(study, await clean(study.overrides));
+        if (!still()) return;
+        takePlan(made, "Made the plan");
+        plan = made.plan;
+      }
+      await runAll(study, plan, still);
+    });
+
+  // ── Corrections to the sheet ─────────────────────────────────────────────
+  const correct = (correction: Correction, label: string, fix?: CleaningChange) =>
+    change((s) => {
+      const undone = s.undone.filter((u) => u !== fix);
+      return {
+        overrides: addCorrection(s.overrides, correction),
+        ...(correction.type === "undo" && fix ? { undone: [...undone, fix] } : {}),
+        ...(correction.type === "redo" ? { undone } : {}),
+      };
+    }, label);
+  const answerSheet = (question: CleaningQuestion, answer: string) =>
+    change((s) => {
+      return {
+        asked: s.asked.some((q) => q.id === question.id) ? s.asked : [...s.asked, question],
+        overrides: { ...s.overrides, answers: { ...s.overrides.answers, [question.id]: answer } },
+      };
+    }, "Answered a question about the sheet");
+  const chooseSheet = (sheet: string) => change({ overrides: { sheet }, undone: [], asked: [], plan: null, planSource: null, planWarnings: [], answers: {} }, `Chose the sheet "${sheet}"`);
+
+  // ── What the steps show ──────────────────────────────────────────────────
+  const result = cleaned?.result ?? null;
+  const { plan } = study;
+  const context = useMemo(() => (result ? toContext(result.dataset) : null), [result]);
+  const profile = useMemo(() => (result ? profileDataset(result.dataset) : null), [result]);
+  const columns = useMemo(() => (result ? planColumns(result.dataset, plan?.derivations ?? []) : []), [result, plan?.derivations]);
+  const issues = useMemo(() => (plan && context ? reviewPlan(plan, context) : []), [plan, context]);
+  const key = runKey(study);
+  const stale = !saved && finished !== null && finished.key !== key;
+  const wording = finished && study.wording?.key === finished.key ? study.wording.paragraphs : null;
+  const chapter = useMemo(() => (saved ? saved.chapter : finished ? withWording(finished.run.chapter, wording) : null), [saved, finished, wording]);
+  const outputs = saved?.outputs ?? finished?.run.outputs ?? null;
+  const savedColumns = useMemo(() => new Map([...(saved?.profile.columns ?? []), ...(saved?.plan.derivations ?? [])].map((c) => [c.id, c.label])), [saved]);
+  const nameOfColumn = useCallback((id: string) => savedColumns.get(id) ?? labelOf(columns, id), [columns, savedColumns]);
+
+  const polish = adapters.polish;
+  const smooth = () =>
+    void work("chapter", { what: "words", text: "Smoothing the wording" }, async (still) => {
+      if (!finished || !polish) return;
+      const paragraphs = finished.run.chapter.blocks.flatMap((b) => (b.type === "paragraph" ? [b.text] : []));
+      planner.current = new AbortController();
+      const better = await polish(paragraphs, outputsForPolish(finished.run.outputs), planner.current.signal);
+      if (!still()) return;
+      change({ wording: { key: finished.key, paragraphs: better.map((p) => p.text) } }, "Smoothed the wording");
+      setNews(`${plural(better.filter((p) => p.changed).length, "paragraph")} improved.`);
+    });
+
+  // ── Files ────────────────────────────────────────────────────────────────
+  const { save, rasterize } = adapters;
+  const items: ExportItem[] = [];
+  if (save && chapter) {
+    items.push({ id: "word", name: "The chapter in Word", what: "A4, Times New Roman, 1.5 spacing, numbered tables and figures, as universities ask.", make: async () => save(await wordFile(chapter, { chapterNumber: study.chapterNumber, includeMethods: study.includeMethods }, rasterize)) });
+    items.push({ id: "r", name: "The R script", what: "Gives every number in the chapter again, from the clean data.", make: () => save(rFile(chapter, adapters.rScriptName)) });
+    if (result && !saved) {
+      items.push({ id: "csv", name: "The clean data", what: "One row per patient, without names or phone numbers. The R script reads this file.", make: () => save(csvFile(result.dataset)) });
+      items.push({ id: "log", name: "The change log", what: "Every correction made to the sheet, with the reason.", make: () => save(changeLogFile(result.changes, study.undone, result.dataset, plan)) });
+    }
+  }
+  const { sendToStudio, keep } = adapters;
+  const toStudio = sendToStudio && chapter
+    ? async () => {
+        const content = chapterToTiptap(chapter, { chapterNumber: study.chapterNumber, includeMethods: study.includeMethods });
+        const plainText = chapter.blocks.flatMap((b) => (b.type === "heading" || b.type === "paragraph" ? [b.text] : [])).join("\n\n");
+        await sendToStudio({ title: `Chapter ${study.chapterNumber}: ${chapter.title}`, content, plainText });
+      }
+    : null;
+  const keepIt = keep && finished && result && plan && opened && !opened.isSample && !saved
+    ? async () => {
+        await keep({
+          fileName: opened.book.fileName,
+          fileSize: opened.size,
+          profile: profileDataset(result.dataset),
+          plan,
+          outputs: outputsForPolish(finished.run.outputs).map((o, i) => ({ ...o, rCode: finished.run.outputs[i].rCode })),
+          chapter: chapter ? { ...chapter, figures: chapter.figures.map((f) => ({ ...f, svg: "" })) } : finished.run.chapter,
+        });
+        setKeptKey(finished.key);
+        if (listKept) setKept(await listKept());
+      }
+    : null;
+  const openKept = (id: number) =>
+    void work("upload", { what: "file", text: "Opening the chapter" }, async (still) => {
+      const found = await adapters.openKept?.(id);
+      if (!still() || !found) return;
+      setSaved(found);
+      go("chapter");
+    });
+
+  // Leaving loses the sheet, which was never sent anywhere.
+  const atRisk = finished !== null && opened !== null && !opened.isSample;
+  useEffect(() => {
+    if (!atRisk) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [atRisk]);
+
+  const fixes = result ? result.changes.filter((c) => c.rule !== "identifier_removed").length : 0;
+  const ready = !saved && result !== null;
+  const steps: TrailStep[] = [
+    { id: "upload", open: true, done: saved !== null || result !== null, result: saved ? saved.fileName : result ? plural(result.dataset.rows.length, "patient") : "" },
+    { id: "clean", open: ready, done: ready && (plan !== null || step === "plan"), result: ready ? `${fixes.toLocaleString("en-IN")} tidied` : "" },
+    { id: "plan", open: ready && plan !== null, done: ready && finished !== null, result: !saved && plan ? plural(plan.analyses.length, "analysis", "analyses") : "" },
+    { id: "chapter", open: chapter !== null, done: chapter !== null && !stale, result: chapter ? `${plural(chapter.tables.length, "table")}, ${plural(chapter.figures.length, "figure")}` : "" },
+    { id: "export", open: chapter !== null, done: false, result: chapter ? "Word, R, data" : "" },
+  ];
+  // Undo can take away what a step shows; fall back to the last step that still stands.
+  const allowed = steps.find((s) => s.id === step)?.open ? step : ((["chapter", "plan", "clean", "upload"] as const).find((id) => steps.find((s) => s.id === id)?.open) ?? "upload");
+  const troubleAt = (id: StepId) => (problem?.step === id ? problem.problem : null);
+  const text = busy?.text ?? null;
+
+  const leaveSaved = () => {
+    setSaved(null);
+    go("upload");
+  };
+
+  return (
+    <div className="rc" ref={root} data-size="wide">
+      <div className="rc-top">
+        <Trail
+          steps={steps}
+          current={allowed}
+          onGo={(id) => {
+            if (id === "upload" && saved) leaveSaved();
+            else go(id);
+          }}
+        />
+        <div className="rc-undo">
+          <IconButton label={back ? `Undo: ${back.label}` : "Nothing to undo"} disabled={!back || busy !== null} onClick={stepBack}>
+            <ArrowUUpLeft size={18} />
+          </IconButton>
+          <IconButton label={forward ? `Do again: ${forward.label}` : "Nothing to do again"} disabled={!forward || busy !== null} onClick={stepForward}>
+            <ArrowUUpRight size={18} />
+          </IconButton>
+        </div>
+      </div>
+      <p className="rc-hidden" role="status">
+        {news}
+      </p>
+
+      {busy && (busy.what === "plan" || busy.what === "run" || busy.what === "words") && (
+        <div className="rc-busy">
+          <div className="rc-bar" data-unknown={busy.progress ? undefined : true}>
+            <span style={busy.progress ? { inlineSize: `${Math.round((100 * busy.progress.done) / Math.max(1, busy.progress.total))}%` } : undefined} />
+          </div>
+          <p>
+            {busy.text}
+            {busy.what === "plan" && adapters.callPlanner && ". This can take a few minutes."}
+          </p>
+          {busy.what === "plan" && adapters.callPlanner && (
+            <Button small onClick={useBasicPlan}>
+              Use a basic plan now
+            </Button>
+          )}
+        </div>
+      )}
+
+      <main className="rc-main" data-step={allowed}>
+        {allowed === "upload" && (
+          <UploadStep
+            study={study}
+            book={opened?.book ?? null}
+            isSample={opened?.isSample ?? false}
+            sheetName={study.overrides.sheet ?? result?.sheets[0] ?? null}
+            busy={text}
+            problem={troubleAt("upload")}
+            sampleLabel={sample?.label}
+            kept={kept}
+            onFile={openFile}
+            onSample={openSample}
+            onStudy={(patch) => change(patch, `Edited the ${Object.keys(patch)[0]}`, Object.keys(patch)[0])}
+            onSheet={chooseSheet}
+            onNext={() => go("clean")}
+            onAll={straightThrough}
+            onOpenKept={openKept}
+          />
+        )}
+        {allowed === "clean" && result && (
+          <CleanStep study={study} cleaned={result} busy={text} problem={troubleAt("clean")?.message ?? null} onCorrect={correct} onAnswer={answerSheet} onNext={() => toPlan()} />
+        )}
+        {allowed === "plan" && plan && context && profile && (
+          <PlanStep
+            study={study}
+            plan={plan}
+            columns={columns}
+            context={context}
+            issues={issues}
+            profile={profile}
+            canAskPlanner={adapters.callPlanner !== null}
+            busy={text}
+            problem={troubleAt("plan")?.message ?? null}
+            onPlan={(next, label) => change({ plan: next }, label)}
+            onAnswer={(id, answer) =>
+              change(
+                (s) => ({
+                  answers: { ...s.answers, [id]: answer },
+                  ...(s.planSource === "auto" && s.plan && result ? { plan: answerBasicPlan(s, s.plan, result.dataset, id, answer) } : {}),
+                }),
+                "Answered a question about the plan",
+              )
+            }
+            onReplan={() => toPlan(true)}
+            onNext={toChapter}
+          />
+        )}
+        {allowed === "chapter" && chapter && outputs && (
+          <ChapterStep
+            chapter={chapter}
+            outputs={outputs}
+            chapterNumber={study.chapterNumber}
+            labelOf={nameOfColumn}
+            stale={stale}
+            busy={text}
+            problem={troubleAt("chapter")?.message ?? null}
+            onRewrite={toChapter}
+            onPolish={polish && !saved ? smooth : null}
+            onNext={() => go("export")}
+          />
+        )}
+        {allowed === "export" && chapter && (
+          <ExportStep
+            items={items}
+            chapterNumber={study.chapterNumber}
+            onChapterNumber={(chapterNumber) => change({ chapterNumber }, "Changed the chapter number", "chapterNumber")}
+            includeMethods={study.includeMethods}
+            onIncludeMethods={(includeMethods) => change({ includeMethods }, includeMethods ? "Added the methods paragraph" : "Left out the methods paragraph")}
+            sendToStudio={toStudio}
+            keep={keepIt}
+            kept={finished !== null && keptKey === finished.key}
+            stale={stale}
+            methods={chapter.methodsParagraph}
+          />
+        )}
+      </main>
+
+      <footer className="rc-foot">
+        <LockSimple size={15} aria-hidden />
+        <p>
+          Your sheet is read and tested on this computer. {adapters.callPlanner ? "Patient rows are never sent anywhere; only column names and summaries are used to choose the tests." : "Nothing in it is sent anywhere."}
+        </p>
+      </footer>
+    </div>
+  );
+}
+

@@ -7,6 +7,7 @@ import {
   ADJUST_LABEL,
   DEFAULT_LEVEL,
   MIN_COVERAGE,
+  approximationChoice,
   completeRows,
   finish,
   groupLabels,
@@ -20,10 +21,12 @@ import {
   quantileOf,
   rank,
   refuse,
+  settle,
   signSumDistribution,
   sorted,
   sum,
   tailsAt,
+  trustedDecimals,
   walshOrder,
   type AdjustMethod,
   type Nums,
@@ -123,7 +126,9 @@ export function wilcoxonSignedRank(x: Nums, y: Nums, opts: SignedRankOptions = {
   }
   const a = rows.map((r) => r[0]);
   const b = rows.map((r) => r[1]);
-  const all = a.map((v, i) => v - b[i]);
+  // Without rounding, 0.3 - 0.2 and 5.1 - 5.0 would not tie, and a change of nothing might not be zero.
+  const decimals = trustedDecimals([...a, ...b]);
+  const all = settle(a.map((v, i) => v - b[i]), decimals);
   const d = all.filter((v) => v !== 0);
   const n = d.length;
   const zeros = all.length - n;
@@ -131,6 +136,7 @@ export function wilcoxonSignedRank(x: Nums, y: Nums, opts: SignedRankOptions = {
     groups: describePair(a, b, names, opts.quartileType),
     missing,
     zeroDifferences: zeros,
+    differenceDecimals: decimals,
     positive: d.filter((v) => v > 0).length,
     negative: d.filter((v) => v < 0).length,
   };
@@ -174,7 +180,7 @@ export function wilcoxonSignedRank(x: Nums, y: Nums, opts: SignedRankOptions = {
   } else {
     // As R: widen alpha until the normal approximation can reach it.
     const zAt = (shift: number): number => {
-      const e = d.map((v) => v - shift).filter((v) => v !== 0);
+      const e = settle(d.map((v) => v - shift), decimals).filter((v) => v !== 0);
       const m = e.length;
       if (m === 0) return NaN;
       const q = rank(e.map(Math.abs));
@@ -241,10 +247,11 @@ export function wilcoxonSignedRank(x: Nums, y: Nums, opts: SignedRankOptions = {
     choices: [
       exact
         ? r.hasTies || zeros
-          ? "exact permutation p-value on mid-ranks (R wilcox.test would use the normal approximation here)"
+          ? "exact permutation p-value on mid-ranks (R 4.6 and later do this; earlier versions use the normal approximation here)"
           : "exact p-value (no ties or zero differences, fewer than 50 pairs), as R does"
-        : `normal approximation with tie correction, continuity correction: ${continuity ? "yes (R default)" : "no (as SPSS)"}`,
-      "pairs with zero difference dropped (as R and SPSS)",
+        : approximationChoice(continuity, mode === "auto" && n < 50, [...(r.hasTies ? ["equal differences"] : []), ...(zeros ? ["zero differences"] : [])]),
+      `differences rounded to ${decimals} decimal places before ranking, so that equal changes count as ties; as R's wilcox.test(round(x - y, ${decimals}))`,
+      "pairs with zero difference dropped (as SPSS and R)",
       "V is the sum of the positive ranks",
       "two-sided",
     ],
@@ -418,7 +425,8 @@ export function friedman(
   if (k < 2) return refuse(method, label, n, "Needs at least two occasions.");
   if (n < 2) return refuse(method, label, n, "Needs at least 2 people with every measurement.", { missing });
   const names = groupLabels(k, opts.labels);
-  const ranks = rows.map(rank);
+  const decimals = trustedDecimals(rows.flat());
+  const ranks = rows.map((r) => rank(settle(r, decimals)));
   const total = measures.map((_, j) => sum(ranks.map((r) => r.ranks[j])));
   const ties = ranks.reduce((s, r) => s + r.tieTerm, 0);
   const den = n * k * (k + 1) - ties / (k - 1);
@@ -769,9 +777,18 @@ export function pairwisePaired(measures: readonly Nums[], opts: PairwisePairedOp
         statistic: r.result.statistic?.value ?? null,
         p: r.result.p,
         pAdjusted: adj[i],
+        ...(opts.test === "wilcoxon_signed_rank"
+          ? { exact: r.result.details.exact, differenceDecimals: r.result.details.differenceDecimals }
+          : {}),
       })),
       notRun: results.filter((r) => r.result.p === undefined).map((r) => ({ a: r.a, b: r.b, reason: r.result.refusal })),
     },
-    choices: [ADJUST_LABEL[adjust], "confidence intervals not adjusted", "only people with every measurement are used"],
+    choices: [
+      ADJUST_LABEL[adjust],
+      // How each p-value was found, and the rounding of the differences.
+      ...(opts.test === "wilcoxon_signed_rank" ? new Set(usable.flatMap((r) => r.result.choices.slice(0, 2))) : []),
+      "confidence intervals not adjusted",
+      "only people with every measurement are used",
+    ],
   });
 }

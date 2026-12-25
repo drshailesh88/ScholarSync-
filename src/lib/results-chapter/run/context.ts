@@ -1,0 +1,90 @@
+/** What every builder (tables, figures, prose, teaching, R) needs about one finished analysis. */
+import type { AnalysisSpec, Column, Dataset, Level, Row, StatResult } from "../types";
+import { isBlank, matchLevel } from "./prepare";
+
+export interface KeyedResult {
+  key: string;
+  result: StatResult;
+}
+export interface Finished<S extends AnalysisSpec = AnalysisSpec> {
+  spec: S;
+  /** Derived columns added, filter applied. */
+  data: Dataset;
+  results: KeyedResult[];
+  /** The study's main outcome, when the plan names one. */
+  primary?: string;
+}
+/** The plan's own order with the main outcome first: what to show is never picked by its result. */
+export function mainFirst(ids: readonly string[], primary: string | undefined): string[] {
+  return [...ids.filter((id) => id === primary), ...ids.filter((id) => id !== primary)];
+}
+export type SpecOf<T extends AnalysisSpec["type"]> = Extract<AnalysisSpec, { type: T }>;
+
+export function columnOf(data: Dataset, id: string): Column {
+  return data.columns.find((c) => c.id === id) ?? { id, label: id, kind: "text", missing: 0, sourceIndex: -1 };
+}
+export const resultOf = (results: readonly KeyedResult[], key: string): StatResult | undefined => results.find((r) => r.key === key)?.result;
+export const okResult = (results: readonly KeyedResult[], key: string): StatResult | undefined => {
+  const r = resultOf(results, key);
+  return r?.status === "ok" ? r : undefined;
+};
+
+export const isCategorical = (c: Column): boolean => c.kind === "binary" || c.kind === "nominal" || c.kind === "ordinal";
+
+/** Levels in stored order; the distinct values when the column has none. */
+export function levelsOf(data: Dataset, column: Column): Level[] {
+  if (column.levels?.length) return column.levels;
+  const seen = [...new Set(data.rows.map((r) => r[column.id]).filter((v): v is string | number => !isBlank(v)))];
+  const numeric = seen.every((v) => Number.isFinite(Number(v)));
+  return seen
+    .sort((a, b) => (numeric ? Number(a) - Number(b) : String(a) < String(b) ? -1 : 1))
+    .map((value) => ({ value, label: String(value) }));
+}
+export function levelOfRow(levels: readonly Level[], row: Row, id: string): Level | undefined {
+  const v = row[id];
+  return isBlank(v) ? undefined : matchLevel(levels, v);
+}
+/** Finite numbers of a column, optionally only for some rows. */
+export function numbersOf(rows: readonly Row[], id: string): number[] {
+  return rows.flatMap((r) => {
+    const v = r[id];
+    if (isBlank(v)) return [];
+    const x = Number(v);
+    return Number.isFinite(x) ? [x] : [];
+  });
+}
+
+/**
+ * Long numeric scales (pain 0 to 10, Apgar, SOFA) arrive as ordinal columns
+ * with a level per number. They are analysed as scores, not as eleven groups.
+ */
+export function isScore(c: Column): boolean {
+  if (c.kind !== "ordinal") return false;
+  return !c.levels?.length || (c.levels.length > 6 && c.levels.every((l) => typeof l.value === "number"));
+}
+/** The dataset with scores marked as measurements, so the engine treats them as numbers. */
+export function scoresAsNumbers(data: Dataset): Dataset {
+  if (!data.columns.some(isScore)) return data;
+  return { ...data, columns: data.columns.map((c) => (isScore(c) ? { ...c, kind: "continuous", levels: undefined } : c)) };
+}
+
+/** "Age (years)". */
+export function labelWithUnit(c: Column): string {
+  if (!c.unit || c.label.toLowerCase().includes(`(${c.unit.toLowerCase()})`)) return c.label;
+  return `${c.label} (${c.unit})`;
+}
+
+const YES = /^(yes|y|present|positive|\+|\+ve|true|done|abnormal|event|died|dead|death)$/i;
+const NO = /^(no|n|absent|negative|-|-ve|false|not done|normal|no event|none|nil|alive|survived)$/i;
+/** Yes/no variables take one table row (the event); Male/Female take two. */
+export function isYesNo(levels: readonly Level[]): boolean {
+  return levels.length === 2 && NO.test(levels[0].label.trim()) && YES.test(levels[1].label.trim());
+}
+/** Column heading for a group: "Diabetes: No" where "No" alone would say nothing. */
+export function groupHeading(column: Column, label: string): string {
+  return YES.test(label.trim()) || NO.test(label.trim()) || /^\d+$/.test(label.trim()) ? `${column.label}: ${label}` : label;
+}
+/** "Diabetes" for yes; "Outcome: died" when the word carries meaning. */
+export function eventLabel(column: Column, level: Level): string {
+  return /^(yes|y|true|present|done|1)$/i.test(level.label.trim()) ? column.label : `${column.label}: ${level.label}`;
+}

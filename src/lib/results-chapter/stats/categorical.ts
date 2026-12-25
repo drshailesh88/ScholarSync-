@@ -1,6 +1,7 @@
 /** Counts and proportions: association tests, risk measures, balance measures. */
 import type { Estimate, StatResult } from "../types";
-import { brent, lchoose, lgamma, pchisq, pnorm, qnorm } from "./distributions";
+import { brent, lchoose, pchisq, pnorm, qnorm } from "./distributions";
+import { TIE_SLACK, fisherNetwork, fisherSimulate } from "./fisher";
 import {
   DEFAULT_LEVEL,
   clean,
@@ -276,8 +277,8 @@ export interface FisherOptions extends TableOptions {
   seed?: number;
 }
 
-/** Relative slack when deciding that a table is "as likely" as the observed one (R's value). */
-const TIE_SLACK = 1 + 1e-7;
+/** Steps allowed for an exact r x c p-value before it is simulated instead. */
+const FISHER_WORK = 1.5e7;
 
 export function fisherExact(table: Counts, opts: FisherOptions = {}): StatResult {
   const method = "fisher";
@@ -314,7 +315,7 @@ export function fisherExact(table: Counts, opts: FisherOptions = {}): StatResult
       warnings,
     });
   }
-  const exact = fisherNetwork(t, opts.maxWork ?? 2e7);
+  const exact = fisherNetwork(t.cells, opts.maxWork ?? FISHER_WORK);
   if (exact !== null) {
     return finish({
       method,
@@ -328,12 +329,11 @@ export function fisherExact(table: Counts, opts: FisherOptions = {}): StatResult
     });
   }
   const seed = opts.seed ?? 20240101;
-  const B = opts.simulations ?? Math.max(10000, Math.min(100000, Math.floor(5e7 / t.n)));
-  const hits = fisherSimulate(t, B, seed);
-  const p = (hits + 1) / (B + 1);
-  const half = qnorm(0.995) * Math.sqrt((p * (1 - p)) / B);
+  const { p, tables, margin } = fisherSimulate(t.cells, seed, opts.simulations);
+  const pLow = Math.max(0, p - margin);
+  const pHigh = Math.min(1, p + margin);
   warnings.push(
-    `The table is too large to enumerate, so the p-value is a simulation of ${B} tables (99% range ${Math.max(0, p - half).toPrecision(3)} to ${Math.min(1, p + half).toPrecision(3)}).`,
+    `The table is too large to enumerate, so the p-value is a simulation of ${tables} tables (99% range ${pLow.toPrecision(3)} to ${pHigh.toPrecision(3)}).`,
   );
   return finish({
     method,
@@ -341,8 +341,8 @@ export function fisherExact(table: Counts, opts: FisherOptions = {}): StatResult
     n: t.n,
     p,
     estimates: [],
-    details: { ...base, exact: false, simulations: B, seed, pLow: Math.max(0, p - half), pHigh: Math.min(1, p + half) },
-    choices: [`Monte Carlo p-value: ${B} simulated tables, seed ${seed}`],
+    details: { ...base, exact: false, simulations: tables, seed, pLow, pHigh },
+    choices: [`Monte Carlo p-value: ${tables} simulated tables, seed ${seed}, 99% error margin ±${margin.toPrecision(1)}`],
     warnings,
   });
 }
@@ -398,167 +398,6 @@ function fisher2x2(c: number[][], level: number): Fisher2x2 {
   const high =
     x === hi ? Infinity : solve((b) => sum(probs(b).filter((_, i) => support[i] <= x)) - alpha);
   return { p, or, low, high };
-}
-
-/**
- * Exact p for an r x c table, in the spirit of Mehta and Patel's network
- * algorithm. The table is filled column by column, cell by cell. The total
- * probability of every way to finish a part-filled table is known in closed
- * form (a hypergeometric product), so as soon as that total is no larger than
- * the observed table's probability, all of its completions count and are added
- * in one step. Columns are joined through nodes: the multiset of row totals
- * still to fill, with the distinct values of sum(log x!) that lead there.
- * Returns null when the work limit is reached.
- */
-function fisherNetwork(t: Table, maxWork: number): number | null {
-  const flip = t.rows.length > t.cols.length;
-  const rows = flip ? t.cols : t.rows;
-  // Largest column last: it is fixed by the others, so it costs nothing.
-  const cols = [...(flip ? t.rows : t.cols)].sort((a, b) => a - b);
-  const R = rows.length;
-  const n = t.n;
-  const lf = new Float64Array(n + 1);
-  for (let i = 2; i <= n; i++) lf[i] = lgamma(i + 1);
-  const logFacts = (x: readonly number[]): number => sum(x.map((v) => lf[v]));
-  // log probability of a table = K - sum(log x_ij!)
-  const K = logFacts(rows) + logFacts(cols) - lf[n];
-  const logObs = K - logFacts(t.cells.flat()) + Math.log(TIE_SLACK);
-  const negligible = Math.exp(logObs) * 1e-18;
-
-  /** Distinct past costs, keyed by the rounded cost, with how many paths share each. */
-  type Past = Map<number, { cost: number; weight: number }>;
-  interface Node {
-    left: number[];
-    past: Past;
-  }
-  let layer = new Map<string, Node>();
-  const root = [...rows].sort((a, b) => a - b);
-  layer.set(root.join(","), { left: root, past: new Map([[0, { cost: 0, weight: 1 }]]) });
-
-  let p = 0;
-  let work = 0;
-  for (let stage = 0; stage < cols.length - 1; stage++) {
-    const last = stage === cols.length - 2;
-    const nextLayer = new Map<string, Node>();
-    const after = cols.slice(stage + 1);
-    const constant = lf[after.reduce((a, b) => a + b, 0)] - logFacts(after);
-    for (const { left, past } of layer.values()) {
-      const paths = [...past.values()].sort((a, b) => a.cost - b.cost);
-      const first = paths[0].cost;
-      // suffix[i] = total weight of paths i.. relative to the cheapest path.
-      const suffix = new Float64Array(paths.length + 1);
-      for (let i = paths.length - 1; i >= 0; i--) {
-        suffix[i] = suffix[i + 1] + paths[i].weight * Math.exp(first - paths[i].cost);
-      }
-      const pooled = new Array<number>(R + 1).fill(0);
-      for (let i = R - 1; i >= 0; i--) pooled[i] = pooled[i + 1] + left[i];
-      const next = new Array<number>(R).fill(0);
-      const base = K + constant - logFacts(left);
-
-      /**
-       * Fill row i of this column with `todo` still to place. `acc` is the log
-       * weight of the cells fixed so far, `cost` their sum of log x!, and
-       * paths[0..open) are those whose completions are not settled yet.
-       */
-      const fill = (i: number, todo: number, acc: number, cost: number, open: number): boolean => {
-        const lo = Math.max(0, todo - pooled[i + 1]);
-        const hi = Math.min(left[i], todo);
-        const mode = Math.min(hi, Math.max(lo, Math.floor(((todo + 1) * (left[i] + 1)) / (pooled[i] + 2))));
-        for (const dir of [1, -1]) {
-          for (let v = dir === 1 ? mode : mode - 1; v >= lo && v <= hi; v += dir) {
-            if (++work > maxWork) return false;
-            const rest = todo - v;
-            const own = acc + lf[left[i]] - lf[v] - lf[left[i] - v];
-            const S = pooled[i + 1];
-            // Log probability of everything that can follow, before the path's own cost.
-            const mass = base + own + lf[S] - lf[rest] - lf[S - rest];
-            let m = open;
-            while (m > 0 && mass - paths[m - 1].cost <= logObs) m--;
-            if (m < open) {
-              const lump = (suffix[m] - suffix[open]) * Math.exp(mass - first);
-              p += lump;
-              if (m === 0 && lump <= negligible) break;
-            }
-            if (m === 0) continue;
-            next[i] = left[i] - v;
-            if (i < R - 2) {
-              if (!fill(i + 1, rest, own, cost + lf[v], m)) return false;
-              continue;
-            }
-            // One row left, so the column is complete. If only one more column
-            // follows, the whole table is fixed and is likelier than observed.
-            if (last) continue;
-            next[R - 1] = left[R - 1] - rest;
-            const node = [...next].sort((a, b) => a - b);
-            const key = node.join(",");
-            let target = nextLayer.get(key);
-            if (!target) {
-              target = { left: node, past: new Map() };
-              nextLayer.set(key, target);
-            }
-            const added = cost + lf[v] + lf[rest];
-            work += 10 + 4 * m; // map work costs more than a loop step
-            for (let q = 0; q < m; q++) {
-              const total = paths[q].cost + added;
-              const id = Math.round(total * 1e9);
-              const same = target.past.get(id);
-              if (same) same.weight += paths[q].weight;
-              else target.past.set(id, { cost: total, weight: paths[q].weight });
-            }
-          }
-        }
-        return true;
-      };
-      if (!fill(0, cols[stage], 0, 0, paths.length)) return null;
-    }
-    layer = nextLayer;
-  }
-  return Math.min(1, p);
-}
-
-/** Small, fast, seeded generator (mulberry32); fine for shuffling. */
-export function seededRandom(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function fisherSimulate(t: Table, B: number, seed: number): number {
-  const random = seededRandom(seed);
-  const n = t.n;
-  const lf = new Float64Array(n + 1);
-  for (let i = 2; i <= n; i++) lf[i] = lgamma(i + 1);
-  const c = t.cols.length;
-  const colOf = new Int32Array(n);
-  let at = 0;
-  t.cols.forEach((v, j) => {
-    for (let i = 0; i < v; i++) colOf[at++] = j;
-  });
-  const obs = sum(t.cells.flat().map((v) => lf[v])) - Math.log(TIE_SLACK);
-  const counts = new Int32Array(t.rows.length * c);
-  let hits = 0;
-  for (let b = 0; b < B; b++) {
-    counts.fill(0);
-    let pos = 0;
-    for (let i = 0; i < t.rows.length; i++) {
-      for (let q = 0; q < t.rows[i]; q++, pos++) {
-        const j = pos + Math.floor(random() * (n - pos));
-        const tmp = colOf[j];
-        colOf[j] = colOf[pos];
-        colOf[pos] = tmp;
-        counts[i * c + tmp]++;
-      }
-    }
-    let cost = 0;
-    for (const v of counts) cost += lf[v];
-    if (cost >= obs) hits++;
-  }
-  return hits;
 }
 
 // ── Trend ──────────────────────────────────────────────────────────────────

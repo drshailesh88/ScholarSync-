@@ -1,0 +1,243 @@
+/** Tables for regression, survival and ROC analyses. */
+import type { CoefficientRow, TermRow } from "../stats/regression";
+import type { CutoffPerformance } from "../stats/roc";
+import type { ResultTable, StatResult, TableCell } from "../types";
+import { columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import {
+  abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, table, type Abbreviation,
+} from "./cells";
+import { effectDigits, formatNumber, limitsText, inSentence, listText, pText, summaryDigits } from "./format";
+
+export interface RegressionDetails {
+  coefficients: CoefficientRow[];
+  terms: TermRow[];
+  events?: number;
+  nonEvents?: number;
+}
+export const regressionDetails = (r: StatResult): RegressionDetails => r.details as unknown as RegressionDetails;
+
+export interface EffectName { name: string; short: Abbreviation; long: string; ratio: boolean }
+export function effectName(r: StatResult | undefined, family: string): EffectName {
+  const kind = r?.estimates[0]?.name ?? { linear: "coefficient", logistic: "odds_ratio", poisson: "rate_ratio", cox: "hazard_ratio" }[family] ?? "coefficient";
+  switch (kind) {
+    case "odds_ratio": return { name: kind, short: "OR", long: "odds ratio", ratio: true };
+    case "hazard_ratio": return { name: kind, short: "HR", long: "hazard ratio", ratio: true };
+    case "risk_ratio": return { name: kind, short: "RR", long: "risk ratio", ratio: true };
+    case "rate_ratio": return { name: kind, short: "IRR", long: "rate ratio", ratio: true };
+    default: return { name: "coefficient", short: "B", long: "coefficient", ratio: false };
+  }
+}
+
+/** One table line's effect: value with its interval, on the scale that is reported. */
+export function effectOf(row: CoefficientRow | undefined): { value: number; ci: CoefficientRow["ci"]; p: number; ratio: boolean } | null {
+  if (!row) return null;
+  return row.ratio !== undefined
+    ? { value: row.ratio, ci: row.ratioCi ?? row.ci, p: row.p, ratio: true }
+    : { value: row.estimate, ci: row.ci, p: row.p, ratio: false };
+}
+export function digitsForEffect(e: { value: number; ci: CoefficientRow["ci"]; ratio: boolean }): number {
+  if (e.ratio) return effectDigits(e.value, e.ci);
+  return Math.min(5, Math.max(2, summaryDigits(1, Math.abs(e.ci.high - e.ci.low))));
+}
+export const rowFor = (r: StatResult | undefined, predictor: string, level?: string | number): CoefficientRow | undefined =>
+  r ? regressionDetails(r).coefficients.find((c) => c.term === predictor && (level === undefined ? c.level === null : String(c.level?.value) === String(level))) : undefined;
+
+export function regressionTables({ spec, data, results }: Finished<SpecOf<"regression">>): ResultTable[] {
+  const multi = okResult(results, "multi");
+  const unis = new Map(spec.predictors.map((p) => [p, okResult(results, `uni_${p}`)]));
+  const anyUni = results.some((r) => r.key.startsWith("uni_"));
+  const hasMulti = resultOf(results, "multi") !== undefined;
+  const first = multi ?? [...unis.values()].find((r) => r !== undefined);
+  if (!first) return [];
+  const effect = effectName(first, spec.family);
+  const outcome = columnOf(data, spec.outcome);
+  const countsEvents = spec.family === "logistic" || spec.family === "cox" || effect.short === "RR";
+
+  const cells = (r: StatResult | undefined, tried: boolean, predictor: string, level?: string | number): TableCell[] => {
+    const e = effectOf(rowFor(r, predictor, level));
+    if (!e) return tried ? [blank("Not estimable"), blank("–")] : [blank("–"), blank("–")];
+    return [estimateCell(e.value, e.ci, digitsForEffect(e)), pCell(e.p)];
+  };
+  const pair = (predictor: string, level?: string | number): TableCell[] => [
+    ...(anyUni ? cells(unis.get(predictor), true, predictor, level) : []),
+    ...(hasMulti ? cells(multi, true, predictor, level) : []),
+  ];
+
+  const rows: TableCell[][] = [];
+  let measured = false;
+  const width = 2 + (anyUni ? 2 : 0) + (hasMulti ? 2 : 0);
+  for (const id of spec.predictors) {
+    const column = columnOf(data, id);
+    const source = unis.get(id) ?? multi;
+    if (!isCategorical(column) || isScore(column)) {
+      measured = true;
+      rows.push([rowLabel(labelWithUnit(column)), numberCell(source?.n, "count"), ...pair(id)]);
+      continue;
+    }
+    const term = source ? regressionDetails(source).terms.find((t) => t.id === id) : undefined;
+    const levels = term?.levels ?? levelsOf(data, column).map((l) => ({ ...l, n: NaN, events: undefined }));
+    const reference = term?.reference;
+    const whole = (r: StatResult | undefined) => (r ? regressionDetails(r).terms.find((t) => t.id === id) : undefined);
+    const overall = (r: StatResult | undefined): TableCell[] => {
+      const t = whole(r);
+      return [blank(), t && t.df > 1 && t.p !== null ? pCell(t.p) : blank()];
+    };
+    rows.push([rowLabel(column.label), blank(), ...(anyUni ? overall(unis.get(id)) : []), ...(hasMulti ? overall(multi) : [])]);
+    const ordered = reference ? [...levels.filter((l) => l.value === reference.value), ...levels.filter((l) => l.value !== reference.value)] : levels;
+    for (const l of ordered) {
+      const count = countsEvents && l.events !== undefined && Number.isFinite(l.n)
+        ? cell(`${l.events}/${l.n}`, [l.events, l.n], { align: "center" })
+        : numberCell(l.n, "count");
+      if (l.value === reference?.value) rows.push([rowLabel(l.label, 1), count, ...Array.from({ length: (width - 2) / 2 }, () => [blank("Reference"), blank("–")]).flat()]);
+      else rows.push([rowLabel(l.label, 1), count, ...pair(id, l.value)]);
+    }
+  }
+  const effectHead = `${effect.short} (95% CI)`;
+  const header: TableCell[][] = anyUni && hasMulti
+    ? [
+        [head("", { align: "left" }), head(""), head("Univariable", { colSpan: 2 }), head("Multivariable", { colSpan: 2 })],
+        [head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(effectHead), head("P value"), head(`Adjusted ${effectHead}`), head("P value")],
+      ]
+    : [[head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(hasMulti && spec.predictors.length > 1 ? `Adjusted ${effectHead}` : effectHead), head("P value")]];
+
+  const notes: (string | null)[] = [abbreviations(effect.short, "CI")];
+  if (measured) notes.push(`For measurements the ${effect.long} is for a rise of one unit.`);
+  if (rows.some((r) => r[1].text === "" && r.slice(2).some((c) => c.values?.length)))
+    notes.push("The P value beside a variable's name tests the variable as a whole; those beside its categories compare each with the reference.");
+  if (multi) {
+    notes.push(`Multivariable model: ${multi.n} patients with complete data${countsEvents ? `, ${regressionDetails(multi).events ?? "–"} events` : ""}, all listed variables entered together.`);
+    notes.push(modelFitNote(multi));
+  }
+  notes.push(modelMethodNote(spec.family, effect));
+  const refused = results.filter((r) => r.result.status === "refused");
+  for (const r of refused)
+    notes.push(`${r.key === "multi" ? "Multivariable model not shown" : `${columnOf(data, r.key.slice(4)).label}, univariable: not estimable`}. ${r.result.refusal ?? ""}`);
+  notes.push(missingNote([...new Set([spec.outcome, ...(spec.time ? [spec.time] : []), ...spec.predictors])].map((id) => columnOf(data, id))));
+  const what = effect.ratio || spec.family !== "linear" ? "Factors associated with" : "Predictors of";
+  return [table(`${spec.id}_table`, spec.title || `${what} ${inSentence(outcome.label)}`, header, rows, notes)];
+}
+
+function modelMethodNote(family: string, effect: EffectName): string {
+  switch (family) {
+    case "logistic": return "Logistic regression; Wald confidence intervals and P values.";
+    case "cox": return "Cox proportional hazards regression; Wald confidence intervals and P values.";
+    case "poisson": return effect.short === "RR" ? "Poisson regression with robust standard errors; Wald P values." : "Poisson regression; Wald confidence intervals and P values.";
+    default: return "Linear regression by least squares; P values from the t distribution.";
+  }
+}
+function modelFitNote(r: StatResult): string | null {
+  const d = r.details as { r2?: number; adjustedR2?: number; nagelkerkeR2?: number; auc?: number; hosmerLemeshow?: { statistic: number; df: number; p: number } | null; concordance?: number | { value: number } };
+  if (d.r2 !== undefined && d.adjustedR2 !== undefined) return `R² = ${formatNumber(d.r2, "decimal", 3)}; adjusted R² = ${formatNumber(d.adjustedR2, "decimal", 3)}.`;
+  if (d.nagelkerkeR2 !== undefined) {
+    const parts = [`Nagelkerke R² = ${formatNumber(d.nagelkerkeR2, "decimal", 3)}`];
+    if (d.auc !== undefined) parts.push(`area under the ROC curve = ${formatNumber(d.auc, "decimal", 3)}`);
+    if (d.hosmerLemeshow) parts.push(`Hosmer-Lemeshow χ² = ${formatNumber(d.hosmerLemeshow.statistic, "decimal")} (df ${d.hosmerLemeshow.df}), ${pText(d.hosmerLemeshow.p)}`);
+    return `${parts.join("; ")}.`;
+  }
+  return null;
+}
+
+// ── ROC ────────────────────────────────────────────────────────────────────
+export interface RocDetails {
+  nCases: number;
+  nControls: number;
+  auc: number;
+  direction: "higher" | "lower";
+  cutoff: CutoffPerformance | null;
+  curve: { threshold: number | null; sensitivity: number; specificity: number }[];
+  event: { label: string };
+}
+export const rocDetails = (r: StatResult): RocDetails => r.details as unknown as RocDetails;
+
+const percentCi = (v: { value: number; low: number; high: number } | null | undefined): TableCell =>
+  v
+    ? cell(`${formatNumber(v.value, "proportion")} (${limitsText(v, "proportion")})`, [v.value * 100, v.low * 100, v.high * 100], { align: "center" })
+    : blank("–");
+
+export function rocTables({ spec, data, results }: Finished<SpecOf<"roc">>): ResultTable[] {
+  const shown = spec.markers.flatMap((m) => {
+    const r = okResult(results, m);
+    return r ? [{ marker: columnOf(data, m), r, d: rocDetails(r) }] : [];
+  });
+  if (!shown.length) return [];
+  const outcome = columnOf(data, spec.outcome);
+  const event = shown[0].d.event.label;
+  const refused = results.filter((r) => r.result.status === "refused").map((r) => `${columnOf(data, r.key).label}: ${r.result.refusal ?? "not shown"}`);
+  const out = [
+    table(
+      `${spec.id}_table`,
+      spec.title || `ROC curve analysis for ${inSentence(outcome.label)}`,
+      [[head("Marker", { align: "left" }), head(`${outcome.label}: ${event}/other, n`), head("AUC (95% CI)"), head("P value")]],
+      shown.map(({ marker, r, d }) => {
+        const auc = r.estimates.find((e) => e.name === "auc");
+        return [rowLabel(labelWithUnit(marker)), cell(`${d.nCases}/${d.nControls}`, [d.nCases, d.nControls], { align: "center" }), estimateCell(auc?.value, auc?.ci, 3), pCell(auc?.p)];
+      }),
+      [
+        abbreviations("AUC", "ROC", "CI"),
+        `Outcome: ${outcome.label} = ${event}. P values test the AUC against 0.5; intervals by DeLong's method.`,
+        ...refused,
+        missingNote([spec.outcome, ...spec.markers].map((id) => columnOf(data, id))),
+      ],
+    ),
+  ];
+  const cuts = shown.filter((s) => s.d.cutoff !== null);
+  if (cuts.length)
+    out.push(
+      table(
+        `${spec.id}_cutoffs`,
+        `Diagnostic performance of ${listText(cuts.map((s) => inSentence(s.marker.label)))} at the ${typeof spec.cutoff === "number" ? "stated" : "best"} cut-off`,
+        [[head("Marker", { align: "left" }), head("Cut-off"), head("Sensitivity, % (95% CI)"), head("Specificity, % (95% CI)"), head("PPV, % (95% CI)"), head("NPV, % (95% CI)"), head("Accuracy, %")]],
+        cuts.map(({ marker, d }) => {
+          const k = d.cutoff;
+          if (!k) return [];
+          return [
+            rowLabel(labelWithUnit(marker)),
+            cell(cutText(d, k), [k.observed], { align: "center" }),
+            percentCi(k.sensitivity), percentCi(k.specificity), percentCi(k.ppv), percentCi(k.npv),
+            numberCell(k.accuracy ? k.accuracy.value * 100 : null, "percent"),
+          ];
+        }),
+        [
+          abbreviations("PPV", "NPV", "CI"),
+          typeof spec.cutoff === "number"
+            ? "The cut-off was fixed in advance."
+            : "The cut-off has the highest Youden index (sensitivity + specificity − 1) in these patients, so performance in new patients is likely to be lower.",
+          "Confidence intervals by Wilson's method.",
+        ],
+      ),
+    );
+  const compared = okResult(results, "compare");
+  if (compared) {
+    const pairs = (compared.details.pairs ?? []) as { a: string; b: string; difference: number; ci: StatResult["estimates"][number]["ci"]; z: number; p: number; pBonferroni: number }[];
+    const many = pairs.length > 1;
+    out.push(
+      table(
+        `${spec.id}_compare`,
+        "Comparison of the areas under the ROC curves",
+        [[head("Comparison", { align: "left" }), head("Difference in AUC (95% CI)"), head("z"), head("P value"), ...(many ? [head("Bonferroni P value")] : [])]],
+        pairs.map((p) => [
+          rowLabel(`${columnOf(data, p.a).label} − ${columnOf(data, p.b).label}`),
+          estimateCell(p.difference, p.ci, 3), numberCell(p.z, "decimal"), pCell(p.p), ...(many ? [pCell(p.pBonferroni)] : []),
+        ]),
+        [abbreviations("AUC", "CI"), `DeLong's test for curves from the same ${compared.n} patients.`],
+      ),
+    );
+  }
+  return out;
+}
+/**
+ * The rule for a positive result, such as "≥ 0.22". The cut-off is an observed value and is
+ * printed as recorded. A calculated one with a long tail of decimals is shortened as far as
+ * the shorter rule still sorts every patient the same way.
+ */
+export function cutText({ direction }: Pick<RocDetails, "direction">, { observed, threshold }: Pick<CutoffPerformance, "observed" | "threshold">): string {
+  const recorded = Number(observed.toPrecision(6));
+  let digits = (String(recorded).split(".")[1] ?? "").length;
+  if (digits > 3)
+    for (let d = 1; d < digits; d++) {
+      const short = Number(recorded.toFixed(d));
+      if (direction === "higher" ? short <= observed && short >= threshold : short >= observed && short <= threshold) { digits = d; break; }
+    }
+  return `${direction === "higher" ? "≥" : "≤"} ${formatNumber(recorded, "decimal", digits)}`;
+}
+export { countCell };

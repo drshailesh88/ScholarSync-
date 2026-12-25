@@ -20,6 +20,7 @@ export const SEARCH_LANDING_PATH = "/research";
 const HIDDEN_PREFIXES = [
   "/dashboard",
   "/studio",
+  "/results",
   "/latex",
   "/illustrate",
   "/poster",

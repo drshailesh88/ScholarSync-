@@ -18,6 +18,7 @@ import {
   ADJUST_LABEL,
   DEFAULT_LEVEL,
   MIN_COVERAGE,
+  approximationChoice,
   clean,
   differencesOrder,
   finish,
@@ -31,10 +32,12 @@ import {
   quantileOf,
   rank,
   refuse,
+  settle,
   sorted,
   subsetSumDistribution,
   sum,
   tailsAt,
+  trustedDecimals,
   type AdjustMethod,
   type Moments,
   type Nums,
@@ -300,7 +303,9 @@ export function mannWhitney(x: Nums, y: Nums, opts: MannWhitneyOptions = {}): St
   const details: Record<string, unknown> = { groups: g.summaries, missing: g.missing };
   const problem = groupProblem(g, 1);
   if (problem) return refuse(method, label, g.n, problem, details);
-  const [a, b] = g.values;
+  // The values may themselves be computed (a change, a ratio), so noise is rounded away first.
+  const decimals = trustedDecimals(g.values.flat());
+  const [a, b] = g.values.map((v) => settle(v, decimals));
   const n1 = a.length;
   const n2 = b.length;
   const N = n1 + n2;
@@ -413,9 +418,9 @@ export function mannWhitney(x: Nums, y: Nums, opts: MannWhitneyOptions = {}): St
     choices: [
       exact
         ? r.hasTies
-          ? "exact permutation p-value on mid-ranks (R wilcox.test would use the normal approximation here)"
+          ? "exact permutation p-value on mid-ranks (R 4.6 and later do this; earlier versions use the normal approximation here)"
           : "exact p-value (no ties, small groups), as R does"
-        : `normal approximation with tie correction, continuity correction: ${continuity ? "yes (R default)" : "no (as SPSS)"}`,
+        : approximationChoice(continuity, mode === "auto" && n1 < 50 && n2 < 50, r.hasTies ? ["equal values"] : []),
       "U is reported for the first group; SPSS prints the smaller of U1 and U2",
       "difference is the Hodges-Lehmann estimate, not the difference of the two medians",
       "two-sided",
@@ -561,7 +566,7 @@ export function kruskalWallis(groups: readonly Nums[], opts: ManyGroupOptions = 
   const details: Record<string, unknown> = { groups: g.summaries, missing: g.missing };
   const problem = groupProblem(g, 1);
   if (problem) return refuse(method, label, g.n, problem, details);
-  const r = rank(g.values.flat());
+  const r = rank(settle(g.values.flat()));
   if (r.tieSizes.length === 1) {
     return refuse(method, label, g.n, "Every value is the same, so there is nothing to rank.", details);
   }
@@ -657,7 +662,7 @@ export function postHoc(groups: readonly Nums[], opts: PostHocOptions): StatResu
   let comparisons: Comparison[];
   const choices: string[] = [];
   if (method === "dunn") {
-    const r = rank(g.values.flat());
+    const r = rank(settle(g.values.flat()));
     if (r.tieSizes.length === 1) {
       return refuse(method, label, g.n, "Every value is the same, so there is nothing to rank.", details);
     }

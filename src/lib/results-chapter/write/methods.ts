@@ -1,0 +1,162 @@
+/**
+ * The "Statistical analysis" paragraph: every test that was used, the rule that
+ * chose it, and the settings another person would need to get the same numbers.
+ * Only methods that gave a result are named.
+ */
+import type { AnalysisOutput, StatResult } from "../types";
+import { summaryDetails } from "../run/summaries";
+import { packagesUsed } from "../r/generate";
+import { listText } from "./format";
+
+const auto = (r: StatResult): boolean => r.choices.some((c) => /chosen because/.test(c));
+
+export function methodsText(outputs: readonly AnalysisOutput[]): string {
+  const used = outputs.flatMap((o) => o.results.filter((r) => r.result.status === "ok").map((r) => ({ spec: o.spec, key: r.key, r: r.result })));
+  if (!used.length) return "";
+  const of = (type: AnalysisOutput["spec"]["type"]) => used.filter((u) => u.spec.type === type);
+  const names = (list: typeof used): Set<string> => new Set(list.map((u) => u.r.method));
+  const out: string[] = [];
+
+  // Describing.
+  const summaries = used.flatMap((u) => summaryDetails(u.r) ?? []);
+  const styles = new Set(summaries.map((d) => (d.kind === "numeric" ? d.style : "count")));
+  const described = [
+    styles.has("mean_sd") ? "mean ± standard deviation (SD)" : "",
+    styles.has("mean_se") ? "mean ± standard error (SE)" : "",
+    styles.has("median_iqr") ? "median with interquartile range (IQR)" : "",
+  ].filter(Boolean);
+  const measured = described.length ? `Continuous variables were summarised as ${described.length > 1 && styles.has("mean_sd") && styles.has("median_iqr") ? "mean ± standard deviation (SD) when roughly normally distributed and as median with interquartile range (IQR) otherwise" : listText(described, "or")}` : "";
+  const counted = styles.has("count") ? "categorical variables as number and percentage" : "";
+  if (measured || counted) out.push(`${measured ? `${measured}${counted ? ", and " : ""}${counted}` : "Categorical variables were summarised as number and percentage"}.`);
+
+  // The rule, only when it was needed.
+  const looked = (word: string): boolean => used.some((u) => u.r.assumptions.some((a) => a.detail.includes(word)));
+  const chosen = used.some((u) => auto(u.r));
+  if (looked("Shapiro-Wilk") && (chosen || styles.has("median_iqr")))
+    out.push(`Normality was checked${of("compare_groups").length ? " in each group" : ""} with the Shapiro-Wilk test${looked("excess kurtosis") ? "; in groups of more than 50, a skewness within ±1 with an excess kurtosis within ±3 was also accepted" : ""}.`);
+
+  // Comparing groups.
+  const between = [...of("compare_groups"), ...used.filter((u) => u.spec.type === "paired" && u.key.startsWith("change_score"))];
+  const groups = names(between);
+  const two = [
+    groups.has("student_t") || groups.has("students_t") ? "Student's t test" : "",
+    groups.has("welch_t") ? "Welch's t test when Levene's test showed unequal variances" : "",
+    groups.has("mann_whitney") ? "the Mann-Whitney U test when the values were not normally distributed or were scores" : "",
+  ].filter(Boolean);
+  const many = [
+    groups.has("anova") ? "one-way analysis of variance (ANOVA)" : "",
+    groups.has("welch_anova") ? "Welch's ANOVA when variances were unequal" : "",
+    groups.has("kruskal_wallis") || groups.has("kruskal") ? "the Kruskal-Wallis test when the values were not normally distributed or were scores" : "",
+  ].filter(Boolean);
+  const trim = (list: string[]): string => {
+    // With a single test there is no "when": it was simply the one used, unless the rule chose it.
+    const text = list.length === 1 && !between.some((u) => auto(u.r)) ? list[0].replace(/ when .*/, "") : listText(list, "or");
+    return text;
+  };
+  if (two.length) out.push(`Two groups were compared with ${trim(two)}.`);
+  if (many.length) out.push(`Three or more groups were compared with ${trim(many)}.`);
+  const post = [
+    groups.has("tukey") ? "Tukey's test" : "", groups.has("games_howell") ? "the Games-Howell test" : "", groups.has("dunn") ? dunnText(between.find((u) => u.r.method === "dunn")?.r) : "",
+    groups.has("bonferroni") ? "t tests with Bonferroni correction" : "", groups.has("holm") ? "t tests with Holm correction" : "",
+  ].filter(Boolean);
+  const others = [...new Set(between.filter((u) => /^pairwise_/.test(u.r.method)).map((u) =>
+    `${u.r.method === "pairwise_fisher" ? "Fisher's exact tests" : u.r.method === "pairwise_chi_square_yates" ? "chi-square tests with Yates' correction" : "chi-square tests"} (categorical variables) with ${u.r.details.adjust === "bonferroni" ? "Bonferroni" : "Holm"} correction`))];
+  if (post.length + others.length) out.push(`When the overall test was significant, pairs of groups were compared with ${listText([...post, ...others], "or")}.`);
+  const exact = groups.has("fisher");
+  const chi = groups.has("chi_square") || groups.has("chi_square_yates");
+  if (chi || exact) {
+    const yates = groups.has("chi_square_yates") ? (groups.has("chi_square") ? ", with Yates' correction where stated" : " with Yates' correction") : chi ? " without continuity correction" : "";
+    const rule = between.some((u) => u.r.method === "fisher" && auto(u.r)) ? " when expected counts were too small (any below 5 in a 2 × 2 table; otherwise more than 20% below 5 or any below 1)" : "";
+    out.push(`Categorical variables were compared with ${[chi ? `Pearson's chi-square test${yates}` : "", exact ? `Fisher's exact test${rule}` : ""].filter(Boolean).join(", or ")}.`);
+  }
+  const simulated = between.find((u) => u.r.method === "fisher" && u.r.details.exact === false);
+  if (simulated) out.push("For large tables the P value of Fisher's exact test was found by simulation.");
+  if (groups.has("trend") || [...groups].some((m) => /cochran_armitage/.test(m))) out.push("Trend across ordered groups was tested with the Cochran-Armitage test.");
+  if ([...groups].some((m) => m === "risk_measures")) out.push("Odds ratios for two-by-two tables are given with 95% confidence intervals.");
+
+  // Repeated measurements.
+  const paired = names(of("paired").filter((u) => !u.key.startsWith("change_score")));
+  const twice = [
+    paired.has("paired_t") ? "the paired t test" : "", paired.has("wilcoxon_signed_rank") ? "the Wilcoxon signed-rank test" : "",
+    paired.has("mcnemar") ? "McNemar's test" : "", paired.has("mcnemar_exact") ? "the exact McNemar test" : "",
+  ].filter(Boolean);
+  if (twice.length) out.push(`Paired measurements were compared with ${listText(twice, "or")}.`);
+  const often = [
+paired.has("rm_anova") ? "repeated-measures analysis of variance" : "",
+    paired.has("friedman") ? "the Friedman test" : "", paired.has("cochran_q") ? "Cochran's Q test" : "",
+  ].filter(Boolean);
+  if (often.length) out.push(`Measurements repeated on three or more occasions were compared with ${listText(often, "or")}.`);
+  if (paired.has("rm_anova")) out.push("When Mauchly's test suggested that sphericity did not hold, the Greenhouse-Geisser correction was used if epsilon was below 0.75 and the Huynh-Feldt correction otherwise.");
+  const correction = of("paired").find((u) => /posthoc$/.test(u.key))?.r;
+  if (correction) out.push(`Pairs of occasions were then compared with ${/holm/i.test(`${correction.label} ${correction.choices.join(" ")}`) ? "Holm" : "Bonferroni"} correction.`);
+  if (paired.has("linear_mixed_model")) out.push("A linear mixed model with a random intercept for each patient was fitted by restricted maximum likelihood, with Satterthwaite degrees of freedom, so that patients with a missing measurement were kept.");
+  if (between.some((u) => u.spec.type === "paired")) out.push("The change from the first to the last measurement was compared between the groups.");
+
+  // Relations.
+  const relations = names(of("correlation"));
+  if (relations.size) out.push(`Correlation was measured with ${listText([relations.has("pearson") ? "Pearson's coefficient" : "", relations.has("spearman") ? "Spearman's rank coefficient" : "", relations.has("kendall") ? "Kendall's tau-b" : ""].filter(Boolean), "or")}.`);
+  out.push(...regressionMethods(of("regression")));
+
+  // Survival.
+  const survival = names(of("survival"));
+  if (survival.has("kaplan_meier")) out.push(`Survival was estimated by the Kaplan-Meier method with log-log confidence limits, and median follow-up by the reverse Kaplan-Meier method.${survival.has("logrank") ? " Survival curves were compared with the log-rank test." : ""}${survival.has("cox") && !names(of("regression")).has("cox") ? " Hazard ratios came from Cox regression with Efron's method for ties." : ""}`);
+
+  // Tests and raters.
+  const roc = names(of("roc"));
+  if (roc.has("roc")) {
+    const cut = of("roc").some((u) => u.r.choices.some((c) => /Youden/.test(c)));
+    out.push(`Receiver operating characteristic (ROC) curves were drawn and the area under the curve (AUC) is given with DeLong's confidence interval.${cut ? " The best cut-off was the value with the highest Youden index (sensitivity + specificity − 1)." : ""}${roc.has("delong_compare") ? " Areas were compared with DeLong's test." : ""}`);
+  }
+  const diagnostic = names(of("diagnostic"));
+  if (diagnostic.has("diagnostic_accuracy")) out.push("Sensitivity, specificity, predictive values and accuracy are given with Wilson confidence intervals.");
+  if (diagnostic.has("mcnemar_diagnostic")) out.push("Two tests done on the same patients were compared with McNemar's test.");
+  const agreement = names(of("agreement"));
+  const rated = [
+    agreement.has("kappa") ? "Cohen's kappa" : "", agreement.has("weighted_kappa") ? of("agreement").find((u) => u.r.method === "weighted_kappa")?.r.label.replace(/^W/, "w") ?? "" : "", agreement.has("fleiss_kappa") ? "Fleiss' kappa" : "",
+    agreement.has("icc") ? `the intraclass correlation coefficient${/ICC\([^)]*\): (.*)$/.exec(of("agreement").find((u) => u.r.method === "icc")?.r.label ?? "")?.slice(1).map((s) => ` (${s})`).join("") ?? ""}` : "",
+    agreement.has("bland_altman") ? "Bland-Altman limits of agreement (mean difference ± 1.96 SD)" : "",
+  ].filter(Boolean);
+  if (rated.length) out.push(`Agreement was measured with ${listText(rated)}.`);
+  if (agreement.has("cronbach")) out.push("Internal consistency was measured with Cronbach's alpha.");
+
+  // Common settings.
+  out.push("Each analysis used the patients with complete data for the variables concerned; missing values were not filled in.");
+  if (used.some((u) => u.r.p !== undefined)) out.push("All tests were two-sided and P < 0.05 was considered significant.");
+  if (used.some((u) => u.r.estimates.some((e) => e.ci))) out.push("Confidence intervals (CI) are at the 95% level.");
+  const packages = packagesUsed(outputs);
+  out.push(`The analysis was done with ScholarSync, and the accompanying script repeats every calculation in R${packages.length ? ` with the ${listText(packages)} package${packages.length > 1 ? "s" : ""}` : ""}.`);
+  return out.join(" ");
+}
+
+function dunnText(r: StatResult | undefined): string {
+  const how = /holm/i.test(r?.choices.join(" ") ?? "") ? "Holm" : /bonferroni/i.test(r?.choices.join(" ") ?? "") ? "Bonferroni" : "";
+  return `Dunn's test${how ? ` with ${how} correction` : ""}`;
+}
+
+function regressionMethods(used: { spec: AnalysisOutput["spec"]; key: string; r: StatResult }[]): string[] {
+  const out: string[] = [];
+  const methods = new Set(used.map((u) => u.r.method));
+  const models: [string, string][] = [
+    ["linear_regression", "linear regression (ordinary least squares)"],
+    ["logistic_regression", "binary logistic regression (odds ratios, OR, with Wald confidence intervals)"],
+    ["firth_logistic", "Firth's penalised logistic regression (odds ratios, OR), which copes with few events"],
+    ["cox", "Cox proportional hazards regression (hazard ratios, HR) with Efron's method for ties"],
+    ["poisson_regression", "Poisson regression (incidence rate ratios, IRR)"],
+    ["negative_binomial", "negative binomial regression (incidence rate ratios, IRR)"],
+    ["robust_poisson", "Poisson regression with robust standard errors (risk ratios, RR)"],
+  ];
+  const fitted = models.filter(([m]) => methods.has(m)).map(([, text]) => text);
+  if (fitted.length) out.push(`Factors related to the outcome were studied with ${listText(fitted)}.`);
+  const multi = used.filter((u) => u.key === "multi");
+  if (multi.length && used.some((u) => u.key.startsWith("uni_"))) out.push("Each factor was tested alone and then all factors stated in the plan were entered together; none was dropped because of its P value.");
+  const checks = [
+    used.some((u) => u.r.details.hosmerLemeshow) ? "the Hosmer-Lemeshow test" : "",
+    used.some((u) => u.r.assumptions.some((a) => /vif/i.test(`${a.name} ${a.detail}`))) ? "variance inflation factors" : "",
+    used.some((u) => Array.isArray(u.r.details.proportionalHazards) && u.r.details.proportionalHazards.length) ? "Schoenfeld residuals (proportional hazards)" : "",
+  ].filter(Boolean);
+  if (checks.length) out.push(`The models were checked with ${listText(checks)}.`);
+  return out;
+}
+
+/** Digits in the methods paragraph are settings of this file, never results. */
+export const SETTINGS = new Set(["0.05", "95", "50", "1", "3", "5", "2", "20", "1.96", "0.75"]);

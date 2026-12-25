@@ -90,6 +90,37 @@ export function isNegligible(spread: number, scale: number): boolean {
   return !(spread > 10 * 2.220446049250313e-16 * Math.abs(scale));
 }
 
+/**
+ * Decimal places to which arithmetic on these values can be trusted. When every
+ * value is a decimal number of modest length (112.4, or 250.5 lb x 0.45359237),
+ * that is the longest one's places: sums and differences have no more. Otherwise
+ * (112.4 / 18.0182) it is a grid of 1e-11 to 1e-10 of the typical size, far
+ * above rounding noise and far below any real difference.
+ */
+export function trustedDecimals(values: readonly number[]): number {
+  const sizes = values.filter((v) => v !== 0 && Number.isFinite(v)).map(Math.abs);
+  if (sizes.length === 0) return 0;
+  let most = 0;
+  for (const v of sizes) {
+    let k = 0;
+    // Noise in a stored value is about 1e-16 of its size, so finer than 1e-13 proves nothing.
+    while (Math.abs(v - Number(v.toFixed(k))) > 1e-15 * v) {
+      k++;
+      if (k > 100 || 10 ** -k < 1e-13 * v) return Math.min(100, Math.max(0, 11 - Math.ceil(Math.log10(median(sizes)))));
+    }
+    most = Math.max(most, k);
+  }
+  return most;
+}
+
+/**
+ * Rounds away floating-point noise so that equal results are equal numbers:
+ * 5.1 - 5.0 and 0.4 - 0.3 both become 0.1. Same as R's round(x, k).
+ */
+export function settle(x: readonly number[], decimals = trustedDecimals(x)): number[] {
+  return x.map((v) => Number(v.toFixed(decimals)) + 0); // + 0 turns -0 into 0
+}
+
 export interface Ranks {
   /** Mid-ranks in input order. */
   ranks: number[];
@@ -115,6 +146,16 @@ export function rank(x: readonly number[]): Ranks {
     i = j + 1;
   }
   return { ranks, tieSizes, tieTerm, hasTies: tieTerm > 0 };
+}
+
+/** How a rank test's approximate p-value was found, and why R's version matters in small samples. */
+export function approximationChoice(continuity: boolean, small: boolean, because: readonly string[]): string {
+  return (
+    `normal approximation with tie correction, continuity correction: ${continuity ? "yes (R default)" : "no (as SPSS)"}` +
+    (small && because.length
+      ? `; used in this small sample because there are ${because.join(" and ")}, as R does up to version 4.5. R 4.6 and later give an exact p-value here, which can differ a little (exact = FALSE gives this one)`
+      : "")
+  );
 }
 
 /**

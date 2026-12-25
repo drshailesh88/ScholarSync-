@@ -11,6 +11,7 @@ import {
   moments,
   rank,
   refuse,
+  settle,
   sum,
   tailsAt,
   type Nums,
@@ -162,8 +163,8 @@ export function spearman(x: Nums, y: Nums, opts: SpearmanOptions = {}): StatResu
   const { a, b, n, missing } = pairUp(x, y);
   const bad = problem(a, b, n);
   if (bad) return refuse(method, label, n, bad, { missing });
-  const ra = rank(a);
-  const rb = rank(b);
+  const ra = rank(settle(a));
+  const rb = rank(settle(b));
   const rho = pearsonR(ra.ranks, rb.ranks);
   const ties = ra.hasTies || rb.hasTies;
   const S = ((n ** 3 - n) * (1 - rho)) / 6;
@@ -220,9 +221,11 @@ export function kendall(x: Nums, y: Nums, opts: KendallOptions = {}): StatResult
   const method = "kendall";
   const label = "Kendall's tau-b";
   const level = opts.confLevel ?? DEFAULT_LEVEL;
-  const { a, b, n, missing } = pairUp(x, y);
-  const bad = problem(a, b, n);
+  const { a: rawA, b: rawB, n, missing } = pairUp(x, y);
+  const bad = problem(rawA, rawB, n);
   if (bad) return refuse(method, label, n, bad, { missing });
+  const a = settle(rawA);
+  const b = settle(rawB);
   let concordant = 0;
   let discordant = 0;
   for (let i = 1; i < n; i++) {

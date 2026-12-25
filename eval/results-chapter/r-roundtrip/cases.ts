@@ -1,0 +1,250 @@
+/** Datasets and plans that between them use every kind of analysis and every test. */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AnalysisPlan, AnalysisSpec, Column, ColumnKind, Dataset, Derivation, Level } from "@/lib/results-chapter/types";
+
+type Given = [kind: ColumnKind, label: string, extra?: Partial<Pick<Column, "unit" | "levels" | "decimals">>];
+const yes: Level[] = [{ value: 0, label: "No" }, { value: 1, label: "Yes" }];
+const words = (...labels: string[]): Level[] => labels.map((l) => ({ value: l, label: l }));
+const codes = (from: number, ...labels: string[]): Level[] => labels.map((label, i) => ({ value: from + i, label }));
+
+/** Reads one of our own simple CSV files: no quoted commas or line breaks. */
+export function load(file: string, name: string, columns: Record<string, Given>): Dataset {
+  const lines = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "data", `${file}.csv`), "utf8").trim().split("\n");
+  const cells = (line: string) => line.split(",").map((c) => c.replace(/^"|"$/g, ""));
+  const head = cells(lines[0]);
+  const rows = lines.slice(1).map((line) => {
+    const row = cells(line);
+    return Object.fromEntries(Object.entries(columns).map(([id]) => {
+      const v = row[head.indexOf(id)];
+      return [id, v === undefined || v === "" || v === "NA" ? null : Number.isNaN(Number(v)) ? v : Number(v)];
+    }));
+  });
+  return {
+    name, rows,
+    columns: Object.entries(columns).map(([id, [kind, label, extra]]) => ({ id, label, kind, ...extra, missing: rows.filter((r) => r[id] === null).length, sourceIndex: head.indexOf(id) })),
+  };
+}
+const plan = (question: string, design: AnalysisPlan["design"], analyses: AnalysisSpec[], derivations: Derivation[] = []): AnalysisPlan => ({ question, design, derivations, analyses, questions: [] });
+
+export interface Case { name: string; dataset: Dataset; plan: AnalysisPlan }
+
+export function cases(): Case[] {
+  const birthwt = load("birthwt", "Low birth weight", {
+    low: ["binary", "Low birth weight", { levels: yes }], age: ["continuous", "Age", { unit: "years" }], lwt: ["continuous", "Weight at last period", { unit: "lb" }],
+    race: ["nominal", "Ethnic group", { levels: codes(1, "White", "Black", "Other") }], smoke: ["binary", "Smoking in pregnancy", { levels: yes }], ptl: ["ordinal", "Previous preterm labours"],
+    ht: ["binary", "Hypertension", { levels: yes }], ui: ["binary", "Uterine irritability", { levels: yes }], ftv: ["ordinal", "First-trimester visits"], bwt: ["continuous", "Birth weight", { unit: "g" }],
+  });
+  const lung = load("lung", "Advanced lung cancer", {
+    time: ["continuous", "Survival time", { unit: "days" }], status: ["binary", "Death", { levels: yes }], age: ["continuous", "Age", { unit: "years" }], sex: ["binary", "Sex", { levels: codes(1, "Male", "Female") }],
+    ph_ecog: ["ordinal", "ECOG performance status", { levels: codes(0, "0", "1", "2", "3") }], ph_karno: ["ordinal", "Karnofsky score"], wt_loss: ["continuous", "Weight loss", { unit: "lb" }],
+  });
+  const veteran = load("veteran", "Lung cancer trial", {
+    trt: ["binary", "Treatment", { levels: codes(1, "Standard", "Test") }], celltype: ["nominal", "Cell type", { levels: words("squamous", "smallcell", "adeno", "large") }],
+    time: ["continuous", "Survival time", { unit: "days" }], status: ["binary", "Death", { levels: yes }], karno: ["continuous", "Karnofsky score"], age: ["continuous", "Age", { unit: "years" }], prior: ["binary", "Prior therapy", { levels: yes }],
+  });
+  const asah = load("asah", "Subarachnoid haemorrhage", {
+    outcome: ["binary", "Outcome", { levels: words("Good", "Poor") }], gender: ["binary", "Sex", { levels: words("Male", "Female") }], age: ["continuous", "Age", { unit: "years" }],
+    wfns: ["ordinal", "WFNS grade", { levels: codes(1, "1", "2", "3", "4", "5") }], s100b: ["continuous", "S100B", { unit: "µg/L", decimals: 2 }], ndka: ["continuous", "NDKA", { unit: "µg/L" }],
+  });
+  const jaw = { sex: ["binary", "Sex", { levels: words("Male", "Female") }], mm8: ["continuous", "Age 8", { unit: "mm" }], mm10: ["continuous", "Age 10", { unit: "mm" }], mm12: ["continuous", "Age 12", { unit: "mm" }], mm14: ["continuous", "Age 14", { unit: "mm" }] } satisfies Record<string, Given>;
+  const visits = ["mm8", "mm10", "mm12", "mm14"];
+  const trial = load("trial", "Pain trial", {
+    arm: ["binary", "Arm", { levels: words("Placebo", "Drug") }], base: ["ordinal", "Pain at baseline"], day1: ["ordinal", "Pain on day 1"], day7: ["ordinal", "Pain on day 7"],
+    n0: ["binary", "Nausea at baseline", { levels: words("No", "Yes") }], n1: ["binary", "Nausea on day 1", { levels: words("No", "Yes") }], n7: ["binary", "Nausea on day 7", { levels: words("No", "Yes") }],
+    stay: ["continuous", "Hospital stay", { unit: "days" }], admitted: ["date", "Date of admission"], crp: ["continuous", "CRP", { unit: "mg/L" }], grade: ["ordinal", "Grade", { levels: words("I", "II", "III") }],
+  });
+  const cars = load("mtcars", "Small sample", {
+    mpg: ["continuous", "Miles per gallon"], cyl: ["nominal", "Cylinders", { levels: codes(4, "4", "5", "6", "7", "8") }], disp: ["continuous", "Displacement"], hp: ["continuous", "Horsepower"], wt: ["continuous", "Weight"],
+    am: ["binary", "Manual gearbox", { levels: yes }], gear: ["nominal", "Gears", { levels: codes(3, "3", "4", "5") }],
+  });
+  const infert = load("infert", "Infertility", {
+    education: ["ordinal", "Education", { levels: words("0-5yrs", "6-11yrs", "12+ yrs") }], age: ["continuous", "Age", { unit: "years" }], parity: ["ordinal", "Parity"], induced: ["ordinal", "Induced abortions", { levels: codes(0, "None", "One", "Two or more") }],
+    case: ["binary", "Infertility", { levels: yes }], spontaneous: ["ordinal", "Spontaneous abortions", { levels: codes(0, "None", "One", "Two or more") }],
+  });
+  const weight = load("anorexia", "Anorexia trial", { treat: ["nominal", "Treatment", { levels: words("Cont", "CBT", "FT") }], prewt: ["continuous", "Weight before", { unit: "lb" }], postwt: ["continuous", "Weight after", { unit: "lb" }] });
+  const likert = ["a1", "a2", "a3", "a4", "a5"];
+  const graded = words("None", "Mild", "Severe");
+
+  return [
+    {
+      name: "birthwt", dataset: birthwt,
+      plan: plan("What predicts low birth weight?", "cross_sectional", [
+        { id: "a1", title: "Characteristics", type: "describe", variables: ["age", "lwt", "race", "smoke", "ptl", "weight_kg", "older"] },
+        { id: "a2", title: "By birth weight", type: "compare_groups", group: "low", variables: ["age", "lwt", "race", "smoke", "ht", "ui", "ftv", "bwt", "band"] },
+        { id: "a3", title: "By ethnic group", type: "compare_groups", group: "race", variables: ["age", "lwt", "bwt", "smoke", "ui", "ht"] },
+        { id: "a4", title: "Predictors of low birth weight", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ht"], univariable: true, multivariable: true, reference: { race: 3 } },
+        { id: "a5", title: "Predictors of birth weight", type: "regression", family: "linear", outcome: "bwt", predictors: ["age", "weight_kg", "race", "smoke"], univariable: true, multivariable: true },
+        { id: "a6", title: "Predictors of visits", type: "regression", family: "poisson", outcome: "ftv", predictors: ["age", "race", "ht"], univariable: true, multivariable: true },
+        { id: "a7", title: "Smokers only", type: "compare_groups", group: "low", variables: ["age", "race"], filter: [{ columnId: "smoke", op: "==", value: 1 }, { columnId: "age", op: ">=", value: 18 }] },
+        { id: "a8", title: "Relative risk", type: "regression", family: "poisson", outcome: "low", predictors: ["smoke", "ht"], univariable: true, multivariable: true },
+        { id: "a9", title: "Correlation", type: "correlation", variables: ["age", "weight_kg"], with: ["bwt", "ftv"] },
+      ], [
+        { id: "weight_kg", label: "Weight", kind: "continuous", unit: "kg", expression: "lwt * 0.45359237" },
+        { id: "older", label: "Age 30 or over", kind: "binary", expression: "age >= 30" },
+        { id: "band", label: "Age band", kind: "ordinal", expression: "if(age < 20, 'Under 20', if(age < 30, '20 to 29', '30 or over'))", levels: codes(1, "Under 20", "20 to 29", "30 or over") },
+        { id: "log_lwt", label: "Log weight", kind: "continuous", expression: "log(lwt) + sqrt(age) - min(age, 20) / max(age, 20)" },
+      ]),
+    },
+    {
+      name: "tests named in the plan", dataset: birthwt,
+      plan: plan("Every named test", "cohort", [
+        { id: "b1", title: "Student", type: "compare_groups", group: "low", variables: ["age", "lwt"], test: "student_t" },
+        { id: "b2", title: "Welch", type: "compare_groups", group: "low", variables: ["age", "lwt"], test: "welch_t", summary: "mean_se" },
+        { id: "b3", title: "Mann-Whitney", type: "compare_groups", group: "low", variables: ["age", "lwt", "ptl"], test: "mann_whitney" },
+        { id: "b4", title: "ANOVA", type: "compare_groups", group: "race", variables: ["age", "bwt"], test: "anova", posthoc: "tukey" },
+        { id: "b5", title: "ANOVA, Bonferroni", type: "compare_groups", group: "race", variables: ["age", "bwt"], test: "anova", posthoc: "bonferroni" },
+        { id: "b6", title: "ANOVA, Holm", type: "compare_groups", group: "race", variables: ["bwt"], test: "anova", posthoc: "holm" },
+        { id: "b7", title: "Welch ANOVA", type: "compare_groups", group: "race", variables: ["lwt", "bwt"], test: "welch_anova", posthoc: "games_howell" },
+        { id: "b8", title: "Kruskal-Wallis", type: "compare_groups", group: "race", variables: ["lwt", "bwt", "ftv"], test: "kruskal", posthoc: "dunn" },
+        { id: "b9", title: "Chi-square", type: "compare_groups", group: "low", variables: ["race", "smoke", "ht"], test: "chi_square" },
+        { id: "b10", title: "Yates", type: "compare_groups", group: "low", variables: ["smoke", "ht"], test: "chi_square_yates" },
+        { id: "b11", title: "Fisher", type: "compare_groups", group: "low", variables: ["smoke", "ht", "race"], test: "fisher" },
+      ]),
+    },
+    {
+      name: "lung", dataset: lung,
+      plan: plan("What predicts death?", "survival", [
+        { id: "a1", title: "By sex", type: "compare_groups", group: "sex", variables: ["age", "ph_ecog", "ph_karno", "wt_loss"] },
+        { id: "a2", title: "Survival by sex", type: "survival", time: "time", event: "status", group: "sex", timeUnit: "days", at: [180, 365, 730] },
+        { id: "a3", title: "Survival overall", type: "survival", time: "time", event: "status", at: [365] },
+        { id: "a4", title: "Survival by ECOG", type: "survival", time: "time", event: "status", group: "ph_ecog", filter: [{ columnId: "ph_ecog", op: "<=", value: 2 }] },
+        { id: "a5", title: "Cox", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["age", "sex", "ph_ecog", "wt_loss"], univariable: true, multivariable: true, filter: [{ columnId: "ph_ecog", op: "in", value: [0, 1, 2] }] },
+      ]),
+    },
+    {
+      name: "veteran", dataset: veteran,
+      plan: plan("Does treatment help?", "rct", [
+        { id: "a1", title: "By treatment", type: "compare_groups", group: "trt", variables: ["age", "karno", "celltype", "prior", "time"] },
+        { id: "a2", title: "Survival by cell type", type: "survival", time: "time", event: "status", group: "celltype", at: [90, 180] },
+        { id: "a3", title: "Cox", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["trt", "celltype", "karno", "age", "prior"], univariable: true, multivariable: true, reference: { celltype: "large" } },
+      ]),
+    },
+    {
+      name: "asah", dataset: asah,
+      plan: plan("Do markers predict a poor outcome?", "diagnostic", [
+        { id: "a1", title: "By outcome", type: "compare_groups", group: "outcome", variables: ["age", "gender", "wfns", "s100b", "ndka"] },
+        { id: "a2", title: "ROC", type: "roc", outcome: "outcome", markers: ["s100b", "ndka", "wfns"], compare: true, cutoff: "youden" },
+        { id: "a3", title: "Fixed cut-off", type: "roc", outcome: "outcome", markers: ["s100b"], cutoff: 0.3 },
+        { id: "a4", title: "Accuracy", type: "diagnostic", reference: "outcome", tests: ["high_s100b", "high_wfns"] },
+        { id: "a5", title: "Accuracy, exact", type: "diagnostic", reference: "outcome", tests: ["high_s100b"], ci: "clopper_pearson" },
+        { id: "a6", title: "Correlation", type: "correlation", variables: ["age", "s100b", "ndka", "wfns"] },
+        { id: "a7", title: "Kendall", type: "correlation", variables: ["s100b", "ndka"], method: "kendall" },
+        { id: "a8", title: "Pearson", type: "correlation", variables: ["s100b", "ndka"], method: "pearson" },
+      ], [
+        { id: "high_s100b", label: "S100B above 0.2", kind: "binary", expression: "s100b > 0.2" },
+        { id: "high_wfns", label: "WFNS 4 or 5", kind: "binary", expression: "wfns >= 4" },
+      ]),
+    },
+    {
+      name: "orthodont", dataset: load("orthodont", "Jaw growth", jaw),
+      plan: plan("Does the jaw grow differently in boys and girls?", "cohort", [
+        { id: "a1", title: "Growth", type: "paired", measures: visits },
+        { id: "a2", title: "Growth by sex", type: "paired", measures: visits, group: "sex", test: "rm_anova" },
+        { id: "a3", title: "Friedman", type: "paired", measures: visits, test: "friedman" },
+        { id: "a4", title: "Mixed model", type: "paired", measures: visits, group: "sex", test: "lmm" },
+        { id: "a5", title: "Two visits", type: "paired", measures: ["mm8", "mm14"], group: "sex" },
+        { id: "a6", title: "Two visits, ranks", type: "paired", measures: ["mm8", "mm10"], test: "wilcoxon_signed_rank" },
+        { id: "a7", title: "Consistency", type: "agreement", raters: visits, method: "icc" },
+      ]),
+    },
+    {
+      name: "orthodont with gaps", dataset: load("orthodont_gaps", "Jaw growth", jaw),
+      plan: plan("Does the jaw grow differently in boys and girls?", "cohort", [
+        { id: "a1", title: "Growth by sex", type: "paired", measures: visits, group: "sex" },
+        { id: "a2", title: "Growth", type: "paired", measures: visits, test: "lmm" },
+        { id: "a3", title: "Growth, complete cases", type: "paired", measures: visits, test: "rm_anova" },
+      ]),
+    },
+    {
+      name: "anorexia", dataset: weight,
+      plan: plan("Does therapy increase weight?", "rct", [
+        { id: "a1", title: "Weight", type: "paired", measures: ["prewt", "postwt"] },
+        { id: "a2", title: "Weight by treatment", type: "paired", measures: ["prewt", "postwt"], group: "treat" },
+        { id: "a3", title: "Gain", type: "compare_groups", group: "treat", variables: ["gain"], test: "anova" },
+        { id: "a4", title: "Adjusted", type: "regression", family: "linear", outcome: "postwt", predictors: ["prewt", "treat"], univariable: false, multivariable: true },
+        { id: "a5", title: "By treatment, ranks", type: "paired", measures: ["prewt", "postwt"], group: "treat", test: "wilcoxon_signed_rank" },
+      ], [{ id: "gain", label: "Gain", kind: "continuous", unit: "lb", expression: "postwt - prewt" }]),
+    },
+    {
+      name: "trial", dataset: trial,
+      plan: plan("Does the drug relieve pain?", "rct", [
+        { id: "a1", title: "Baseline", type: "compare_groups", group: "arm", variables: ["base", "stay", "crp", "grade", "n0", "late"] },
+        { id: "a2", title: "Pain over time", type: "paired", measures: ["base", "day1", "day7"], group: "arm" },
+        { id: "a3", title: "Pain, two visits", type: "paired", measures: ["base", "day1"] },
+        { id: "a4", title: "Nausea", type: "paired", measures: ["n0", "n1", "n7"] },
+        { id: "a5", title: "Nausea, two visits", type: "paired", measures: ["n0", "n7"], group: "arm" },
+        { id: "a6", title: "Nausea, McNemar", type: "paired", measures: ["n0", "n7"], test: "mcnemar" },
+        { id: "a7", title: "Stay by grade", type: "compare_groups", group: "grade", variables: ["stay", "crp", "n1"] },
+        { id: "a8", title: "CRP and stay", type: "correlation", variables: ["crp", "stay", "base"], method: "spearman" },
+        { id: "a9", title: "Kendall", type: "correlation", variables: ["crp", "stay"], method: "kendall" },
+      ], [
+        { id: "discharged_after", label: "Days since January", kind: "continuous", expression: "days_between('2024-01-01', admitted)" },
+        { id: "late", label: "Admitted after June", kind: "binary", expression: "admitted > '2024-04-30' and not (stay > 20)" },
+      ]),
+    },
+    {
+      name: "small sample", dataset: cars,
+      plan: plan("Small groups", "other", [
+        { id: "a1", title: "By gearbox", type: "compare_groups", group: "am", variables: ["mpg", "hp", "wt", "disp", "cyl", "gear"] },
+        { id: "a2", title: "By gears", type: "compare_groups", group: "gear", variables: ["mpg", "hp", "wt", "cyl", "am"] },
+        { id: "a3", title: "Correlation", type: "correlation", variables: ["mpg", "hp", "wt"] },
+        { id: "a4", title: "Mileage", type: "regression", family: "linear", outcome: "mpg", predictors: ["wt", "hp"], univariable: true, multivariable: true },
+        { id: "a5", title: "Weight", type: "roc", outcome: "am", markers: ["mpg", "wt"], compare: true },
+      ]),
+    },
+    {
+      name: "plantgrowth", dataset: load("plantgrowth", "Plant growth", { group: ["nominal", "Group", { levels: words("ctrl", "trt1", "trt2") }], weight: ["continuous", "Dry weight", { unit: "g", decimals: 2 }] }),
+      plan: plan("Do the treatments change yield?", "rct", [{ id: "a1", title: "Yield", type: "compare_groups", group: "group", variables: ["weight"] }]),
+    },
+    {
+      name: "infert", dataset: infert,
+      plan: plan("Are abortions linked to infertility?", "case_control", [
+        { id: "a1", title: "By infertility", type: "compare_groups", group: "case", variables: ["age", "education", "parity", "induced", "spontaneous"] },
+        { id: "a2", title: "Predictors", type: "regression", family: "logistic", outcome: "case", predictors: ["age", "parity", "induced", "spontaneous", "education"], univariable: true, multivariable: true },
+      ]),
+    },
+    {
+      name: "agreeableness", dataset: load("agreeableness", "Personality items", Object.fromEntries(likert.map((id, i): [string, Given] => [id, ["ordinal", `Item ${i + 1}`]]))),
+      plan: plan("Is the scale consistent?", "agreement", [{ id: "a1", title: "Alpha", type: "agreement", raters: likert, method: "cronbach" }]),
+    },
+    {
+      name: "pefr", dataset: load("pefr", "Peak flow meters", { wright: ["continuous", "Wright meter", { unit: "L/min" }], mini: ["continuous", "Mini meter", { unit: "L/min" }] }),
+      plan: plan("Do the meters agree?", "agreement", [{ id: "a1", title: "Agreement", type: "agreement", raters: ["wright", "mini"] }]),
+    },
+    {
+      name: "shrout_fleiss", dataset: load("shrout_fleiss", "Judges", { j1: ["continuous", "Judge 1"], j2: ["continuous", "Judge 2"], j3: ["continuous", "Judge 3"], j4: ["continuous", "Judge 4"] }),
+      plan: plan("Do the judges agree?", "agreement", [
+        { id: "a1", title: "ICC", type: "agreement", raters: ["j1", "j2", "j3", "j4"] },
+        { id: "a2", title: "Pairs", type: "agreement", raters: ["j1", "j2", "j3"], method: "bland_altman" },
+      ]),
+    },
+    {
+      name: "scans", dataset: load("scans", "Scan grades", { reader_a: ["ordinal", "Reader A", { levels: graded }], reader_b: ["ordinal", "Reader B", { levels: graded }], reader_c: ["ordinal", "Reader C", { levels: graded }] }),
+      plan: plan("Do the readers agree?", "agreement", [
+        { id: "a1", title: "Two readers", type: "agreement", raters: ["reader_a", "reader_b"] },
+        { id: "a2", title: "Two readers, plain", type: "agreement", raters: ["reader_a", "reader_c"], method: "kappa" },
+        { id: "a3", title: "All readers", type: "agreement", raters: ["reader_a", "reader_b", "reader_c"] },
+        { id: "a4", title: "Change of category", type: "paired", measures: ["reader_a", "reader_c"] },
+      ]),
+    },
+    { name: "empty cells", dataset: emptyCells(), plan: plan("Do empty cells give endless limits and no nonsense?", "cohort", [
+      { id: "a1", title: "By arm", type: "compare_groups", group: "arm", variables: ["event", "cured", "score"] },
+      { id: "a2", title: "Fisher", type: "compare_groups", group: "arm", variables: ["event", "cured"], test: "fisher" },
+      { id: "a3", title: "Time to event", type: "survival", time: "time", event: "event", group: "arm", at: [6] },
+      { id: "a4", title: "Accuracy", type: "diagnostic", reference: "event", tests: ["cured"] },
+    ]) },
+  ];
+}
+
+/** Two arms of 12. Nobody in the first arm has the event, everybody in the second is cured. */
+function emptyCells(): Dataset {
+  const rows = Array.from({ length: 24 }, (_, i) => ({
+    arm: i < 12 ? "A" : "B", event: i >= 12 && i < 17 ? 1 : 0, cured: i >= 12 || i % 3 === 0 ? 1 : 0, score: (i * 7) % 11, time: 1 + ((i * 5) % 12),
+  }));
+  const column = (id: string, label: string, kind: ColumnKind, levels?: Level[]): Column => ({ id, label, kind, levels, missing: 0, sourceIndex: -1 });
+  return { name: "Empty cells", rows, columns: [
+    column("arm", "Arm", "binary", words("A", "B")), column("event", "Bleeding", "binary", yes), column("cured", "Cured", "binary", yes), column("score", "Score", "continuous"), column("time", "Follow-up", "continuous"),
+  ] };
+}

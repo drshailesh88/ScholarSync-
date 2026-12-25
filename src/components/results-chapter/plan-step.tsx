@@ -1,0 +1,217 @@
+import { useState } from "react";
+import { ArrowDown, ArrowRight, ArrowUp, LockSimple, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
+import type { DatasetProfile } from "@/lib/results-chapter/ingest";
+import type { PlanContext } from "@/lib/results-chapter/plan/context";
+import { profileToText } from "@/lib/results-chapter/plan/profileText";
+import type { PlanIssue } from "@/lib/results-chapter/plan/schema";
+import type { AnalysisPlan, AnalysisSpec, AnalysisType } from "@/lib/results-chapter/types";
+import { ANALYSES, expressionInWords, filterInWords, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
+import { PlanEditor } from "./plan-editor";
+import type { Study } from "./study";
+import { Button, Dialog, IconButton, Notice, plural, Question, StepHeading } from "./ui";
+
+export interface PlanStepProps {
+  study: Study;
+  plan: AnalysisPlan;
+  columns: PlanColumns;
+  context: PlanContext;
+  issues: PlanIssue[];
+  profile: DatasetProfile;
+  canAskPlanner: boolean;
+  busy: string | null;
+  problem: string | null;
+  onPlan: (plan: AnalysisPlan, label: string) => void;
+  onAnswer: (questionId: string, answer: string) => void;
+  /** Asks the planner again with the answers given so far. */
+  onReplan: () => void;
+  onNext: () => void;
+}
+
+export function PlanStep(props: PlanStepProps) {
+  const { study, plan, columns, issues, busy, problem, onPlan } = props;
+  const [editing, setEditing] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const errorsOf = (id: string) => issues.filter((i) => i.where?.analysis === id);
+  const broken = plan.analyses.filter((a) => errorsOf(a.id).some((i) => i.severity === "error"));
+  const general = issues.filter((i) => !i.where?.analysis && !i.where?.derivation);
+  const changedAnswers = plan.questions.filter((q) => study.answers[q.id] !== undefined && study.answers[q.id] !== q.assumed);
+
+  const add = (type: AnalysisType) => {
+    const spec = newAnalysis(type, plan, columns);
+    onPlan({ ...plan, analyses: [...plan.analyses, spec] }, `Added "${spec.title}"`);
+    setAdding(false);
+    setEditing(spec.id);
+  };
+
+  return (
+    <section>
+      <StepHeading note={study.question}>{plural(plan.analyses.length, "analysis", "analyses")} to answer your question</StepHeading>
+
+      <Sent {...props} />
+      {problem && <Notice tone="bad" title="The chapter could not be written">{problem}</Notice>}
+      {study.planWarnings.length > 0 && (
+        <Notice tone="caution" title={study.planSource === "auto" ? "A basic plan, made from the column names" : "Worth knowing"}>
+          <Lines items={study.planWarnings} />
+        </Notice>
+      )}
+      {general.length > 0 && <Notice tone="caution"><Lines items={[...new Set(general.map((i) => plainMessage(i.message, columns)))].filter((m) => !study.planWarnings.includes(m))} /></Notice>}
+
+      {plan.questions.length > 0 && (
+        <div className="rc-block">
+          <h3>Settle these with your guide</h3>
+          <p className="rc-small">The plan already assumes an answer to each, so you can carry on.</p>
+          {plan.questions.map((q) => (
+            <Question key={q.id} question={q.question} options={q.options} assumed={q.assumed} value={study.answers[q.id] ?? q.assumed} onChange={(answer) => props.onAnswer(q.id, answer)} />
+          ))}
+          {changedAnswers.length > 0 && study.planSource !== "auto" && props.canAskPlanner && (
+            <Button onClick={props.onReplan} busy={busy !== null}>
+              Change the plan to match
+            </Button>
+          )}
+          {changedAnswers.length > 0 && study.planSource !== "auto" && !props.canAskPlanner && <p className="rc-field-caution">Check the analyses below against this answer, and change any that no longer fit.</p>}
+        </div>
+      )}
+
+      {plan.derivations.length > 0 && (
+        <div className="rc-block">
+          <h3>New columns worked out from yours</h3>
+          <ul className="rc-derived">
+            {plan.derivations.map((d) => {
+              const wrong = issues.filter((i) => i.where?.derivation === d.id);
+              return (
+                <li key={d.id}>
+                  <div>
+                    <strong>{d.label}</strong>
+                    <code>{expressionInWords(d.expression, columns)}</code>
+                    {wrong.map((i) => <p key={i.message} className="rc-field-error">{plainMessage(i.message, columns)}</p>)}
+                  </div>
+                  <IconButton label={`Remove ${d.label}`} onClick={() => onPlan({ ...plan, derivations: plan.derivations.filter((x) => x.id !== d.id) }, `Removed ${d.label}`)}>
+                    <Trash size={16} />
+                  </IconButton>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      <ol className="rc-plan">
+        {plan.analyses.map((spec, i) => (
+          <PlanItem
+            key={spec.id}
+            spec={spec}
+            {...props}
+            problems={errorsOf(spec.id)}
+            editing={editing === spec.id}
+            first={i === 0}
+            last={i === plan.analyses.length - 1}
+            onEdit={(open) => setEditing(open ? spec.id : null)}
+          />
+        ))}
+      </ol>
+
+      {plan.analyses.length === 0 && <Notice tone="plain" title="No analyses yet">Add the first one below.</Notice>}
+
+      <div className="rc-add">
+        <Button icon={<Plus size={16} aria-hidden />} aria-expanded={adding} onClick={() => setAdding(!adding)}>
+          Add an analysis
+        </Button>
+        {adding && (
+          <ul>
+            {(Object.keys(ANALYSES) as AnalysisType[]).map((type) => (
+              <li key={type}>
+                <button type="button" onClick={() => add(type)}>
+                  <strong>{ANALYSES[type].name}</strong>
+                  <span>{ANALYSES[type].hint}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="rc-next">
+        <Button tone="main" busy={busy !== null} disabled={plan.analyses.length === 0 || broken.length > 0} onClick={props.onNext}>
+          {busy ?? "Run the tests and write the chapter"}
+          {!busy && <ArrowRight size={16} aria-hidden />}
+        </Button>
+        {broken.length > 0 && <p className="rc-field-error">Fix or remove {plural(broken.length, "analysis", "analyses")} first: {broken.map((b) => b.title).join("; ")}.</p>}
+      </div>
+    </section>
+  );
+}
+
+const Lines = ({ items }: { items: string[] }) => (items.length === 1 ? <p>{items[0]}</p> : <ul>{items.map((i) => <li key={i}>{i}</li>)}</ul>);
+
+function PlanItem({ spec, plan, columns, context, problems, editing, first, last, onPlan, onEdit }: PlanStepProps & {
+  spec: AnalysisSpec;
+  problems: PlanIssue[];
+  editing: boolean;
+  first: boolean;
+  last: boolean;
+  onEdit: (open: boolean) => void;
+}) {
+  return (
+    <li className="rc-plan-item" data-broken={problems.some((p) => p.severity === "error") || undefined}>
+      <div className="rc-plan-head">
+        <h3>{spec.title}</h3>
+        <div className="rc-plan-tools">
+          <IconButton label={`Move "${spec.title}" up`} disabled={first} onClick={() => onPlan(moveAnalysis(plan, spec.id, -1), `Moved "${spec.title}"`)}>
+            <ArrowUp size={16} />
+          </IconButton>
+          <IconButton label={`Move "${spec.title}" down`} disabled={last} onClick={() => onPlan(moveAnalysis(plan, spec.id, 1), `Moved "${spec.title}"`)}>
+            <ArrowDown size={16} />
+          </IconButton>
+          <IconButton label={`Change "${spec.title}"`} aria-expanded={editing} onClick={() => onEdit(!editing)}>
+            <PencilSimple size={16} />
+          </IconButton>
+          <IconButton label={`Remove "${spec.title}"`} onClick={() => onPlan({ ...plan, analyses: plan.analyses.filter((a) => a.id !== spec.id) }, `Removed "${spec.title}"`)}>
+            <Trash size={16} />
+          </IconButton>
+        </div>
+      </div>
+      <p>{sentence(spec, columns)}</p>
+      {spec.filter && spec.filter.length > 0 && <p className="rc-small">Only patients where {spec.filter.map((f) => filterInWords(f, columns)).join(", and ")}.</p>}
+      <dl className="rc-why">
+        <dt>Test</dt>
+        <dd>{testInWords(spec, columns)}</dd>
+        {spec.rationale && (
+          <>
+            <dt>Why</dt>
+            <dd>{spec.rationale}</dd>
+          </>
+        )}
+      </dl>
+      {problems.map((p) => (
+        <p key={p.message} className={p.severity === "error" ? "rc-field-error" : "rc-field-caution"}>
+          {plainMessage(p.message, columns)}
+        </p>
+      ))}
+      {editing && <PlanEditor spec={spec} columns={columns} context={context} onChange={(next, label) => onPlan(replaceAnalysis(plan, next), label)} onDone={() => onEdit(false)} />}
+    </li>
+  );
+}
+
+function Sent({ profile, canAskPlanner, study }: PlanStepProps) {
+  const [open, setOpen] = useState(false);
+  const asked = canAskPlanner && (study.planSource === "model" || study.planSource === "trimmed");
+  return (
+    <div className="rc-privacy">
+      <LockSimple size={16} aria-hidden />
+      <span>
+        {asked
+          ? "Your patients’ rows never left this computer. Only your question and a summary of the columns were sent to choose the tests."
+          : canAskPlanner && study.planSource === "auto"
+            ? "Your patients’ rows never leave this computer. Only your question and a summary of the columns are ever sent."
+            : "Your patients’ rows never leave this computer. This plan was made without sending anything."}{" "}
+        <button type="button" className="rc-link" onClick={() => setOpen(true)}>
+          {asked ? "See what was sent" : "See the column summary"}
+        </button>
+      </span>
+      <Dialog title="The column summary" open={open} onClose={() => setOpen(false)}>
+        <p className="rc-small">One line per column: its name, what it holds, how many patients have it, and its range or categories. Categories with fewer than three patients are left out or shown without a count.</p>
+        <pre className="rc-code" tabIndex={0}>{profileToText(profile)}</pre>
+      </Dialog>
+    </div>
+  );
+}

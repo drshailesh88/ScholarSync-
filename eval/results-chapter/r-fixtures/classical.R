@@ -23,6 +23,9 @@ add <- function(id, fn, args, expect) {
   stopifnot(length(expect) > 0)
   cases[[length(cases) + 1]] <<- list(id = id, fn = fn, args = args, expect = expect)
 }
+# Decimal places in the data, and differences rounded to them: R's own x - y leaves 0.3 - 0.2 and 5.1 - 5.0 unequal.
+places <- function(...) { x <- c(...); k <- 0; while (k < 12 && any(abs(x - round(x, k)) > 1e-15 * abs(x))) k <- k + 1; k }
+settle <- function(x, y, k = places(x, y)) round(x - y, k)
 quiet <- function(e) suppressMessages(suppressWarnings(e))
 est <- function(name, value, ci = NULL, p = NULL) {
   r <- list(value); names(r) <- paste0("est.", name, ".value")
@@ -218,12 +221,12 @@ prs <- list(sleep = split(sleep$extra, sleep$group), iris = list(iris$Sepal.Leng
   tied5 = list(c(1, 2, 3, 4, 5), c(2, 3, 4, 6, 7)))
 for (nm in names(prs)) { x <- as.numeric(prs[[nm]][[1]]); y <- as.numeric(prs[[nm]][[2]]); r <- t.test(x, y, paired = TRUE); d <- x - y; ci <- nct_ci(r$statistic, length(d) - 1) / sqrt(length(d))
   add(nm, "pairedT", list(v(x), v(y)), c(list(statistic.value = r$statistic, p = r$p.value), est("mean_difference", mean(d), r$conf.int), est("cohens_dz", mean(d) / sd(d), if (abs(r$statistic) < 30) ci)))
-  dz <- d[d != 0]; W <- outer(dz, dz, "+") / 2; hl <- median(W[!lower.tri(W)])
-  # x - y first, as paired = TRUE does internally; tol.root tightened from 1e-4.
+  d <- settle(x, y); dz <- d[d != 0]; W <- outer(dz, dz, "+") / 2; hl <- median(W[!lower.tri(W)])
+  # The rounded difference, not paired = TRUE, so that equal changes tie; tol.root tightened from 1e-4.
   for (cc in c(TRUE, FALSE)) { r <- quiet(wilcox.test(d, conf.int = TRUE, tol.root = 1e-13, correct = cc, exact = if (cc) NULL else FALSE))
     e <- c(list(statistic.value = r$statistic, p = r$p.value), est("hodges_lehmann", hl, if (all(is.finite(r$conf.int))) r$conf.int))
     add(paste(nm, cc), "wilcoxonSignedRank", c(list(v(x), v(y)), list(if (cc) structure(list(), names = character(0)) else list(mode = "asymptotic", continuity = FALSE))), e) }
-  if (length(d) <= 60) { r <- wilcoxsign_test(x ~ y, distribution = "exact", zero.method = "Wilcoxon"); add(paste(nm, "permutation"), "wilcoxonSignedRank", list(v(x), v(y), list(mode = "exact")), list(details.pExact = pvalue(r))) }
+  if (length(d) <= 60) { r <- wilcoxsign_test(d ~ rep(0, length(d)), distribution = "exact", zero.method = "Wilcoxon"); add(paste(nm, "permutation"), "wilcoxonSignedRank", list(v(x), v(y), list(mode = "exact")), list(details.pExact = pvalue(r))) }
 }
 for (t in list(matrix(c(794, 150, 86, 570), 2, byrow = TRUE), matrix(c(10, 3, 9, 12), 2, byrow = TRUE), matrix(c(5, 0, 6, 9), 2, byrow = TRUE), matrix(c(5, 4, 4, 9), 2, byrow = TRUE))) {
   b <- t[1, 2]; cc <- t[2, 1]; bt <- binom.test(b, b + cc); n <- sum(t); id <- paste(t(t), collapse = " ")
@@ -255,8 +258,8 @@ for (nm in names(wide)) { M <- wide[[nm]]; r <- friedman.test(M); G <- g(as.data
 grp <- list(reading = c(rep(1, 6), rep(2, 9)), k6 = rep(1:3, c(8, 9, 13)), two = rep(1:2, c(5, 9)), ordinal = rep(1:2, 6))
 for (nm in names(grp)) add(paste(nm, "by group"), "rmAnova", list(g(as.data.frame(wide[[nm]])), list(group = v(grp[[nm]]))), rm_ref(wide[[nm]], factor(grp[[nm]])))
 for (te in c("paired_t", "wilcoxon_signed_rank")) { M <- wide$reading; y <- as.vector(M); f <- factor(rep(1:4, each = 15))
-  P <- if (te == "paired_t") pairwise.t.test(y, f, paired = TRUE, p.adjust.method = "holm")$p.value else quiet(pairwise.wilcox.test(y, f, paired = TRUE, p.adjust.method = "holm"))$p.value
-  e <- list(); i <- 0; for (a in 1:3) for (b in (a + 1):4) { e[[sprintf("details.comparisons.%d.pAdjusted", i)]] <- P[b - 1, a]; i <- i + 1 }
+  P <- c(); for (a in 1:3) for (b in (a + 1):4) P <- c(P, if (te == "paired_t") t.test(M[, a], M[, b], paired = TRUE)$p.value else quiet(wilcox.test(settle(M[, a], M[, b])))$p.value)
+  e <- as.list(p.adjust(P, "holm")); names(e) <- sprintf("details.comparisons.%d.pAdjusted", 0:5)
   add(te, "pairwisePaired", list(g(as.data.frame(M)), list(test = te, adjust = "holm")), e) }
 
 # ── Correlation ────────────────────────────────────────────────────────────
@@ -296,6 +299,42 @@ for (nm in names(rat)) { M <- rat[[nm]]; r <- quiet(psych::ICC(M, lmer = FALSE))
   add(nm, "cronbachAlpha", list(g(as.data.frame(M))), e)
   x <- M[, 1]; y <- M[, 2]; d <- x - y; n <- length(d); q <- qt(.975, n - 1); se <- sd(d) * sqrt(1 / n + 1.96^2 / (2 * (n - 1))); tt <- t.test(d); lo <- mean(d) - 1.96 * sd(d); mo <- summary(lm(d ~ I((x + y) / 2)))$coefficients[2, ]
   add(nm, "blandAltman", list(v(x), v(y)), c(est("bias", mean(d), tt$conf.int), est("loa_lower", lo, lo + c(-1, 1) * q * se), list(p = tt$p.value, details.proportionalBias.slope = mo[1], details.proportionalBias.p = mo[4]))) }
+
+# ── Rounding noise in differences ──────────────────────────────────────────
+# Each case repeats a few true changes, so most of them tie once noise is gone.
+set.seed(20260202)
+chg <- function(n, k, base, sd) { a <- round(rnorm(n, base, sd), k); b <- round(a + sample(c(-2, -1, -1, 0, 1, 1, 1, 2, 3, 4), n, TRUE) * 10^-k, k); list(b, a) }
+tied <- list(reported = list(c(.3, .4, 1.1, 2.3, 5.1, 7.7, 8.2, 9.9, 3.3, 4.6), c(.2, .3, 1, 2.2, 5, 7.6, 8.3, 9.7, 3, 4.2)), dp1 = chg(30, 1, 7, 2), dp1big = chg(80, 1, 140, 20),
+  dp2 = chg(25, 2, 1.1, .3), dp2big = chg(120, 2, 5, 1), offset = chg(40, 1, 1e6, 5), offset2 = chg(35, 2, 250000, 40), tiny = chg(20, 6, 2e-4, 5e-5))
+one_sample <- function(nm, x, y, d) {
+  dz <- d[d != 0]; W <- outer(dz, dz, "+") / 2; r <- quiet(wilcox.test(d, exact = FALSE, conf.int = TRUE, tol.root = 1e-13)); n <- length(dz)
+  add(nm, "wilcoxonSignedRank", list(v(x), v(y)), c(list(statistic.value = r$statistic, p = r$p.value, details.zeroDifferences = sum(d == 0)),
+    est("hodges_lehmann", median(W[!lower.tri(W)]), r$conf.int), est("rank_biserial", 4 * r$statistic / (n * (n + 1)) - 1)))
+  if (length(d) <= 40) add(paste(nm, "permutation"), "wilcoxonSignedRank", list(v(x), v(y), list(mode = "exact")), list(details.pExact = pvalue(wilcoxsign_test(d ~ rep(0, length(d)), distribution = "exact", zero.method = "Wilcoxon"))))
+}
+for (nm in names(tied)) { b <- tied[[nm]][[1]]; a <- tied[[nm]][[2]]; one_sample(nm, b, a, settle(b, a))
+  # The same data in other units must rank the same way: work out the ties before converting.
+  if (nm %in% c("reported", "dp1", "dp1big", "dp2")) { d <- settle(b, a)
+    for (u in list(list("lb to kg", function(x) x * .45359237, .45359237), list("mg/dL to mmol/L", function(x) x / 18.0182, 1 / 18.0182), list("F to C", function(x) (x - 32) * 5 / 9, 5 / 9)))
+      one_sample(paste(nm, u[[1]]), u[[2]](b), u[[2]](a), d * u[[3]]) } }
+# Changes compared between groups: noisy differences go in, properly tied ones are the reference.
+for (nm in c("dp1", "dp2", "offset")) { b <- tied[[nm]][[1]]; a <- tied[[nm]][[2]]; h <- seq_len(12); d <- settle(b, a); z <- b - a
+  r <- quiet(wilcox.test(d[h], d[-h], exact = FALSE)); add(paste(nm, "changes"), "mannWhitney", list(v(z[h]), v(z[-h])), list(statistic.value = r$statistic, p = r$p.value))
+  f <- factor(rep(1:3, length.out = length(d))); r <- kruskal.test(d, f); add(paste(nm, "changes"), "kruskalWallis", list(g(split(z, f))), list(statistic.value = r$statistic, p = r$p.value))
+  o <- seq_along(d) %% 7; r <- quiet(cor.test(d, o, method = "spearman", exact = FALSE)); add(paste(nm, "changes"), "spearman", list(v(z), v(o)), c(list(p = r$p.value), est("rho", r$estimate)))
+  r <- quiet(cor.test(d, o, method = "kendall", exact = FALSE)); add(paste(nm, "changes"), "kendall", list(v(z), v(o)), c(list(p = r$p.value), est("tau", r$estimate))) }
+M <- cbind(tied$dp1[[2]], tied$dp1[[1]], round(tied$dp1[[1]] + sample(0:2, 30, TRUE) / 10, 1))
+P <- sapply(list(c(1, 2), c(1, 3), c(2, 3)), function(i) quiet(wilcox.test(settle(M[, i[1]], M[, i[2]]), exact = FALSE))$p.value)
+add("tied changes", "pairwisePaired", list(g(as.data.frame(M)), list(test = "wilcoxon_signed_rank", adjust = "holm")), setNames(as.list(p.adjust(P, "holm")), sprintf("details.comparisons.%d.pAdjusted", 0:2)))
+
+# ── Fisher on tables of the size a patient sheet gives ─────────────────────
+set.seed(20260303)
+for (i in 1:36) {
+  dims <- list(c(2, 5), c(3, 3), c(3, 4), c(4, 4), c(2, 8), c(5, 4))[[1 + i %% 6]]; n <- c(60, 200, 400, 1000)[1 + i %% 4]
+  p <- outer(exp(runif(dims[1], 0, 4)), exp(runif(dims[2], 0, 3))); if (i %% 3 == 0) p <- p * exp(matrix(rnorm(prod(dims), 0, .5), dims[1]))
+  t <- matrix(rmultinom(1, n, p), dims[1]); t <- t[rowSums(t) > 0, colSums(t) > 0]
+  setTimeLimit(elapsed = 8, transient = TRUE); q <- tryCatch(fisher.test(t, workspace = 2e8)$p.value, error = function(e) NA); setTimeLimit()
+  if (all(dim(t) > 1) && !all(dim(t) == 2) && !is.na(q)) add(paste("sheet", i), "fisherExact", list(m(t)), list(p = q)) }
 
 dir.create(dirname(out), FALSE, TRUE)
 write_json(cases, out, auto_unbox = TRUE, digits = NA)

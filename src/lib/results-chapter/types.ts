@@ -123,6 +123,18 @@ interface SpecBase {
 
 export type SummaryStyle = "mean_sd" | "median_iqr" | "mean_se" | "auto";
 
+export type GroupTest =
+  | "auto"
+  | "student_t"
+  | "welch_t"
+  | "mann_whitney"
+  | "anova"
+  | "welch_anova"
+  | "kruskal"
+  | "chi_square"
+  | "chi_square_yates"
+  | "fisher";
+
 export type AnalysisSpec =
   | (SpecBase & {
       type: "describe";
@@ -135,17 +147,9 @@ export type AnalysisSpec =
       group: string;
       variables: string[];
       summary?: SummaryStyle;
-      test?:
-        | "auto"
-        | "student_t"
-        | "welch_t"
-        | "mann_whitney"
-        | "anova"
-        | "welch_anova"
-        | "kruskal"
-        | "chi_square"
-        | "chi_square_yates"
-        | "fisher";
+      test?: GroupTest;
+      /** Test for one variable, by column id; wins over `test`. */
+      tests?: Record<string, GroupTest>;
       posthoc?: "none" | "tukey" | "bonferroni" | "dunn" | "holm" | "games_howell";
     })
   /** Same patients measured more than once; columns in time order. */
@@ -169,6 +173,8 @@ export type AnalysisSpec =
       variables: string[];
       with?: string[];
       method?: "auto" | "pearson" | "spearman" | "kendall";
+      /** Also report the correlations inside each group of this column. */
+      by?: string;
     })
   | (SpecBase & {
       type: "regression";
@@ -181,6 +187,12 @@ export type AnalysisSpec =
       reference?: Record<string, string | number>;
       univariable?: boolean;
       multivariable?: boolean;
+      /** Always in the multivariable model, whatever `select` does. */
+      keep?: string[];
+      /** Enter only predictors whose univariable P is below this value. */
+      select?: { below: number };
+      /** Firth's penalised likelihood, for few events; logistic only. */
+      firth?: boolean;
     })
   | (SpecBase & {
       type: "survival";
@@ -190,6 +202,8 @@ export type AnalysisSpec =
       timeUnit?: string;
       /** Times at which to print survival probabilities. */
       at?: number[];
+      /** Also report events per this much person-time, e.g. 1000. */
+      ratePer?: number;
     })
   | (SpecBase & {
       type: "roc";
@@ -197,6 +211,8 @@ export type AnalysisSpec =
       markers: string[];
       compare?: boolean;
       cutoff?: "youden" | number;
+      /** Logistic models scored as markers beside the single ones. */
+      models?: { label: string; predictors: string[] }[];
     })
   | (SpecBase & {
       type: "diagnostic";
