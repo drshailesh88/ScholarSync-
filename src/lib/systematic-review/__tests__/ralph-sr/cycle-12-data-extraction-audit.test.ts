@@ -8,7 +8,7 @@
  * Stages:
  *   1. Data Extraction Zod Schemas
  *   2. Extraction Type Contracts
- *   3. Chunk Truncation Logic (MAX_CHARS budget)
+ *   3. (Removed: papers are no longer cut; see data-extraction-whole-paper.test.ts)
  *   4. Mock-Based extractDataFromPaper
  *   5. Mock-Based extractDataFromPaperWithChunks
  *   6. Mock-Based batchExtractData (progress + matrix)
@@ -58,19 +58,6 @@ const chunkedExtractionOutputSchema = z.object({
     })
   ),
 });
-
-// ---------------------------------------------------------------------------
-// Replicate chunk truncation logic (MAX_CHARS = 60000)
-// ---------------------------------------------------------------------------
-
-function truncateChunks(chunks: ChunkInfo[], maxChars: number = 60000): ChunkInfo[] {
-  let totalChars = 0;
-  return chunks.filter((c) => {
-    if (totalChars + c.text.length > maxChars) return false;
-    totalChars += c.text.length;
-    return true;
-  });
-}
 
 // ---------------------------------------------------------------------------
 // Replicate csvEscape from audit-trail.ts
@@ -260,77 +247,6 @@ describe("Cycle 12 — Stage 2: Extraction Type Contracts", () => {
       confidence: 0.2,
     };
     expect(r.value).toBeNull();
-  });
-});
-
-// =====================================================================
-// STAGE 3: Chunk Truncation Logic
-// =====================================================================
-
-describe("Cycle 12 — Stage 3: Chunk Truncation Logic", () => {
-  it("keeps all chunks when total < MAX_CHARS", () => {
-    const chunks = [makeChunk(0, 1000), makeChunk(1, 2000), makeChunk(2, 3000)];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(3);
-  });
-
-  it("truncates chunks exceeding MAX_CHARS budget", () => {
-    const chunks = [
-      makeChunk(0, 30000),
-      makeChunk(1, 20000),
-      makeChunk(2, 15000), // would exceed 60000
-    ];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(2);
-    expect(result[0].chunkIndex).toBe(0);
-    expect(result[1].chunkIndex).toBe(1);
-  });
-
-  it("includes first chunk even if it's exactly MAX_CHARS", () => {
-    const chunks = [makeChunk(0, 60000)];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(1);
-  });
-
-  it("excludes single chunk exceeding MAX_CHARS", () => {
-    const chunks = [makeChunk(0, 60001)];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(0);
-  });
-
-  it("preserves chunk order (sequential accumulation)", () => {
-    const chunks = [
-      makeChunk(0, 20000),
-      makeChunk(1, 20000),
-      makeChunk(2, 20000),
-      makeChunk(3, 20000), // exceeds
-    ];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(3);
-    expect(result.map((c) => c.chunkIndex)).toEqual([0, 1, 2]);
-  });
-
-  it("handles empty chunks array", () => {
-    expect(truncateChunks([], 60000)).toHaveLength(0);
-  });
-
-  it("handles many small chunks", () => {
-    const chunks = Array.from({ length: 100 }, (_, i) => makeChunk(i, 500));
-    // 100 * 500 = 50000 < 60000
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(100);
-  });
-
-  it("boundary: exactly at budget includes chunk", () => {
-    const chunks = [makeChunk(0, 30000), makeChunk(1, 30000)];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(2);
-  });
-
-  it("boundary: one byte over budget excludes chunk", () => {
-    const chunks = [makeChunk(0, 30000), makeChunk(1, 30001)];
-    const result = truncateChunks(chunks, 60000);
-    expect(result).toHaveLength(1);
   });
 });
 

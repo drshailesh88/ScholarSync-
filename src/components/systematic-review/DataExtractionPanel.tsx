@@ -84,6 +84,7 @@ interface ExtractedField {
   sourceQuote: string;
   confidence: number;
   sourceChunkId?: number;
+  alternatives?: Array<{ value: string | null }>;
 }
 
 interface PaperExtraction {
@@ -91,6 +92,21 @@ interface PaperExtraction {
   title: string;
   extractions: ExtractedField[];
   chunks?: ChunkInfo[];
+  coverage?: { complete: boolean; totalChars: number; readChars: number };
+  error?: string;
+}
+
+/** Message naming the papers that were not read, or not read in full. */
+function describeUnread(
+  results: Pick<PaperExtraction, "title" | "coverage" | "error">[]
+): string | null {
+  const problems = results.flatMap(({ title, coverage, error }) => {
+    if (error) return [`"${title}" was not read (${error})`];
+    if (!coverage || coverage.complete) return [];
+    const percent = Math.floor((100 * coverage.readChars) / coverage.totalChars);
+    return [`only ${percent}% of "${title}" was read, so values may be missing`];
+  });
+  return problems.length > 0 ? `Please check: ${problems.join("; ")}.` : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +473,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           const data = await res.json();
           const extractions: ExtractedField[] = data.extractions ?? [];
+          setError(describeUnread([{ title: paper.title, coverage: data.coverage }]));
           const chunks: ChunkInfo[] = data.chunks ?? [];
 
           setLiveExtractions((prev) => {
@@ -500,6 +517,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
           const data = await res.json();
           const extractions: ExtractedField[] = data.extractions ?? [];
+          setError(describeUnread([{ title: paper.title, coverage: data.coverage }]));
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -556,6 +574,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
 
     try {
       let completed = 0;
+      const allResults: PaperExtraction[] = [];
 
       // Full-text batch extraction
       if (fullTextPapers.length > 0) {
@@ -577,6 +596,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
         if (res.ok) {
           const data = await res.json();
           const results: PaperExtraction[] = data.papers ?? [];
+          allResults.push(...results);
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -623,6 +643,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
         if (res.ok) {
           const data = await res.json();
           const results: PaperExtraction[] = data.papers ?? [];
+          allResults.push(...results);
 
           setLiveExtractions((prev) => {
             const next = new Map(prev);
@@ -636,6 +657,8 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
           setBatchProgress({ done: completed, total: totalEligible });
         }
       }
+
+      setError(describeUnread(allResults));
 
       // Reload the persisted table
       await loadExtractionTable();
@@ -730,6 +753,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
       confidence?: number;
       sourceQuote?: string;
       sourceChunkId?: number;
+      alternatives?: ExtractedField["alternatives"];
     };
     type ResultRow = {
       paperId: number;
@@ -769,6 +793,7 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
           confidence: f.confidence,
           sourceQuote: f.sourceQuote,
           sourceChunkId: f.sourceChunkId,
+          alternatives: f.alternatives,
         });
       }
       rowMap.set(paperId, existing);
@@ -1323,6 +1348,11 @@ export function DataExtractionPanel({ projectId }: DataExtractionPanelProps) {
                                   </div>
                                   {cell?.confidence != null && (
                                     <ConfidenceBadge confidence={cell.confidence} />
+                                  )}
+                                  {cell?.alternatives && (
+                                    <span className="text-[10px] text-amber-500">
+                                      Also found: {cell.alternatives.map((a) => a.value).join(", ")}
+                                    </span>
                                   )}
                                 </button>
                               )}

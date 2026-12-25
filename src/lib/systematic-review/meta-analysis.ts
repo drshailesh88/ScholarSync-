@@ -13,6 +13,7 @@
 import { db } from "@/lib/db";
 import { metaAnalysisResults } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
+import { chiSquaredPValue, lgamma, normalCDF, Z_975, zToPValue } from "./distributions";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -73,44 +74,7 @@ export interface RandomEffectsOptions {
   predictionInterval?: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Normal distribution helpers
-// ---------------------------------------------------------------------------
-
-/** Standard normal CDF (Abramowitz & Stegun approximation) */
-function normalCDF(z: number): number {
-  const a1 = 0.254829592;
-  const a2 = -0.284496736;
-  const a3 = 1.421413741;
-  const a4 = -1.453152027;
-  const a5 = 1.061405429;
-  const p = 0.3275911;
-
-  const sign = z < 0 ? -1 : 1;
-  z = Math.abs(z) / Math.sqrt(2);
-  const t = 1.0 / (1.0 + p * z);
-  const y =
-    1.0 - ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t * Math.exp(-z * z);
-
-  return 0.5 * (1.0 + sign * y);
-}
-
-/** Two-tailed p-value from z-score */
-function zToPValue(z: number): number {
-  return 2 * (1 - normalCDF(Math.abs(z)));
-}
-
-/** Chi-squared CDF approximation (Wilson-Hilferty) */
-function chiSquaredPValue(x: number, df: number): number {
-  if (df <= 0) return 1;
-  if (x <= 0) return 1;
-  // Wilson-Hilferty approximation
-  const z = Math.pow(x / df, 1 / 3) - (1 - 2 / (9 * df));
-  const denom = Math.sqrt(2 / (9 * df));
-  return 1 - normalCDF(z / denom);
-}
-
-const Z_95 = 1.96; // z-value for 95% CI
+const Z_95 = Z_975; // z-value for 95% CI
 
 // ---------------------------------------------------------------------------
 // t-distribution quantile (inverse CDF)
@@ -172,14 +136,12 @@ function normalQuantile(p: number): number {
 }
 
 /**
- * Approximates the inverse CDF (quantile function) of the Student t-distribution
- * with `df` degrees of freedom at cumulative probability `p`.
+ * Inverse CDF (quantile function) of the Student t-distribution with `df`
+ * degrees of freedom at cumulative probability `p`.
  *
- * Uses the Hill (1970) algorithm for small df and falls back to the normal
- * quantile for df > 300.
- *
- * Reference: Hill, G.W. (1970). Algorithm 395: Student's t-distribution.
- * Communications of the ACM, 13(10), 617-619.
+ * Starts from the Cornish-Fisher expansion, which is too short in the tails for
+ * small df, and refines it with Newton steps on the exact CDF. Falls back to the
+ * normal quantile for df > 300.
  */
 export function tQuantile(p: number, df: number): number {
   if (df > 300) return normalQuantile(p);
@@ -201,8 +163,7 @@ export function tQuantile(p: number, df: number): number {
     return sign * alpha * Math.sqrt(2 / (1 - alpha * alpha));
   }
 
-  // General case: use normal approximation as starting point, then refine
-  // via Cornish-Fisher expansion (Abramowitz & Stegun 26.7.8)
+  // Starting point: Cornish-Fisher expansion (Abramowitz & Stegun 26.7.8)
   const z = normalQuantile(pp);
   const g1 = (z * z * z + z) / 4;
   const g2 = (5 * z * z * z * z * z + 16 * z * z * z + 3 * z) / 96;
@@ -220,14 +181,24 @@ export function tQuantile(p: number, df: number): number {
       945 * z) /
     92160;
 
-  const t0 =
+  let t =
     z +
     g1 / df +
     g2 / (df * df) +
     g3 / (df * df * df) +
     g4 / (df * df * df * df);
 
-  return sign * t0;
+  const logDensityFactor =
+    lgamma((df + 1) / 2) - lgamma(df / 2) - 0.5 * Math.log(df * Math.PI);
+  for (let i = 0; i < 4; i++) {
+    const density = Math.exp(
+      logDensityFactor - ((df + 1) / 2) * Math.log(1 + (t * t) / df)
+    );
+    // tToPValue is two-tailed, so half of it is the upper tail beyond t
+    t += (tToPValue(t, df) / 2 - (1 - pp)) / density;
+  }
+
+  return sign * t;
 }
 
 /**
@@ -300,36 +271,15 @@ function incompleteBeta(x: number, a: number, b: number): number {
   return front * f;
 }
 
-/** Log-gamma function via Lanczos approximation. */
-function lgamma(z: number): number {
-  const g = 7;
-  const p = [
-    0.99999999999980993, 676.5203681218851, -1259.1392167224028,
-    771.32342877765313, -176.61502916214059, 12.507343278686905,
-    -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
-  ];
-
-  if (z < 0.5) {
-    return Math.log(Math.PI / Math.sin(Math.PI * z)) - lgamma(1 - z);
-  }
-
-  z -= 1;
-  let x = p[0];
-  for (let i = 1; i < g + 2; i++) {
-    x += p[i] / (z + i);
-  }
-  const t = z + g + 0.5;
-  return (
-    0.5 * Math.log(2 * Math.PI) +
-    (z + 0.5) * Math.log(t) -
-    t +
-    Math.log(x)
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Effect size computation from raw data
 // ---------------------------------------------------------------------------
+
+/** Adds 0.5 to every cell of a 2x2 table if any cell is 0. */
+function correctZeroCells(a: number, b: number, c: number, d: number) {
+  const add = [a, b, c, d].includes(0) ? 0.5 : 0;
+  return { a: a + add, b: b + add, c: c + add, d: d + add };
+}
 
 export function computeEffectSize(
   type: EffectType,
@@ -350,15 +300,10 @@ export function computeEffectSize(
 ): StudyEffect | null {
   switch (type) {
     case "OR": {
-      const { a, b, c, d } = data;
-      if (a == null || b == null || c == null || d == null) return null;
-      // Add 0.5 continuity correction if any cell is 0
-      const aa = a === 0 || b === 0 || c === 0 || d === 0 ? a + 0.5 : a;
-      const bb = a === 0 || b === 0 || c === 0 || d === 0 ? b + 0.5 : b;
-      const cc = a === 0 || b === 0 || c === 0 || d === 0 ? c + 0.5 : c;
-      const dd = a === 0 || b === 0 || c === 0 || d === 0 ? d + 0.5 : d;
-      const logOR = Math.log((aa * dd) / (bb * cc));
-      const se = Math.sqrt(1 / aa + 1 / bb + 1 / cc + 1 / dd);
+      if (data.a == null || data.b == null || data.c == null || data.d == null) return null;
+      const { a, b, c, d } = correctZeroCells(data.a, data.b, data.c, data.d);
+      const logOR = Math.log((a * d) / (b * c));
+      const se = Math.sqrt(1 / a + 1 / b + 1 / c + 1 / d);
       return {
         studyId: "",
         studyLabel: "",
@@ -369,8 +314,9 @@ export function computeEffectSize(
       };
     }
     case "RR": {
-      const { a, b, c, d } = data;
-      if (a == null || b == null || c == null || d == null) return null;
+      if (data.a == null || data.b == null || data.c == null || data.d == null) return null;
+      // Without events in an arm the log is infinite: add 0.5 to every cell, as for OR
+      const { a, b, c, d } = correctZeroCells(data.a, data.b, data.c, data.d);
       const n1 = a + b;
       const n2 = c + d;
       const logRR = Math.log((a / n1) / (c / n2));
@@ -385,8 +331,10 @@ export function computeEffectSize(
       };
     }
     case "RD": {
-      const { a, b, c, d } = data;
-      if (a == null || b == null || c == null || d == null) return null;
+      if (data.a == null || data.b == null || data.c == null || data.d == null) return null;
+      let { a, b, c, d } = data as { a: number; b: number; c: number; d: number };
+      // Both arms at 0% or 100% would give a standard error of 0, i.e. infinite weight
+      if (a * b === 0 && c * d === 0) ({ a, b, c, d } = correctZeroCells(a, b, c, d));
       const n1 = a + b;
       const n2 = c + d;
       const p1 = a / n1;
@@ -482,7 +430,7 @@ export function computeFixedEffectsMeta(
 
   // tau² (DerSimonian-Laird estimator, for info even in fixed model)
   const C = totalWeight - weights.reduce((s, w) => s + (w * w) / totalWeight, 0);
-  const tau2 = Math.max(0, (Q - df) / C);
+  const tau2 = df > 0 ? Math.max(0, (Q - df) / C) : 0;
 
   const H2 = df > 0 ? Q / df : 1;
 
@@ -543,7 +491,8 @@ export function computeREML(
 
   // Step 2: Fisher scoring iterations
   const maxIter = 100;
-  const tol = 1e-5;
+  // Relative to the size of the data: tau² can be far below 1 (e.g. risk differences)
+  const tol = 1e-12 * (variances.reduce((a, b) => a + b, 0) / k);
   let converged = false;
   let iter = 0;
 
@@ -553,17 +502,16 @@ export function computeREML(
     const mu =
       w.reduce((acc, wi, i) => acc + wi * effects[i], 0) / sumW_re;
 
-    // P_i = w_i - w_i² / sum(w)
-    const P = w.map((wi) => wi - (wi * wi) / sumW_re);
-
-    // Score: s = 0.5 * [-sum(P_i) + sum(P_i² * (y_i - mu)²)]
+    // With P = W - W11'W / sum(w):
+    // score = 0.5 * [y'PPy - tr(P)], Fisher information = 0.5 * tr(PP)
+    const sumW2 = w.reduce((acc, wi) => acc + wi ** 2, 0);
+    const sumW3 = w.reduce((acc, wi) => acc + wi ** 3, 0);
     const score =
       0.5 *
-      (-P.reduce((a, b) => a + b, 0) +
-        P.reduce((acc, pi, i) => acc + pi * pi * (effects[i] - mu) ** 2, 0));
-
-    // Fisher information: I = 0.5 * sum(P_i²)
-    const info = 0.5 * P.reduce((acc, pi) => acc + pi * pi, 0);
+      (w.reduce((acc, wi, i) => acc + (wi * (effects[i] - mu)) ** 2, 0) -
+        (sumW_re - sumW2 / sumW_re));
+    const info =
+      0.5 * (sumW2 - (2 * sumW3) / sumW_re + (sumW2 / sumW_re) ** 2);
 
     if (info === 0) break;
 
@@ -748,9 +696,7 @@ export function eggerTest(
   const mse = residualSS / (n - 2);
   const seIntercept = Math.sqrt(mse * (1 / n + (xMean * xMean) / ssxx));
 
-  const tValue = intercept / seIntercept;
-  // Use normal approximation for p-value (df = n-2)
-  const pValue = zToPValue(tValue);
+  const pValue = tToPValue(intercept / seIntercept, n - 2);
 
   return { intercept, se: seIntercept, pValue };
 }
@@ -759,61 +705,53 @@ export function eggerTest(
 // Trim-and-fill for bias-adjusted pooled estimate
 // ---------------------------------------------------------------------------
 
+/**
+ * Duval & Tweedie (2000) trim-and-fill with the L0 estimator.
+ *
+ * Studies are assumed missing on the side Egger's regression points to. The most
+ * extreme studies on the other side are trimmed until the count is stable, then
+ * mirrored around the trimmed centre.
+ */
 export function trimAndFill(
   studies: StudyEffect[],
   model: ModelType = "random"
 ): { adjustedStudies: StudyEffect[]; imputedCount: number; adjustedPooled: PooledResult } {
-  // Step 1: Initial pooled estimate
-  const initial =
-    model === "fixed"
-      ? computeFixedEffectsMeta(studies)
-      : computeRandomEffectsMeta(studies);
-
-  const pooledEffect = initial.pooled.effect;
-
-  // Step 2: Rank residuals by absolute deviation
-  const residuals = studies
-    .map((s, i) => ({
-      index: i,
-      deviation: s.effect - pooledEffect,
-      absDeviation: Math.abs(s.effect - pooledEffect),
-    }))
-    .sort((a, b) => b.absDeviation - a.absDeviation);
-
-  // Step 3: Count asymmetric studies (L0 estimator)
-  // Count studies on the "light" side (positive residuals assuming missing small studies)
-  let k0 = 0;
   const n = studies.length;
+  const pool = (subset: StudyEffect[]) =>
+    (model === "fixed"
+      ? computeFixedEffectsMeta(subset)
+      : computeRandomEffectsMeta(subset)
+    ).pooled.effect;
 
-  // Rank-based estimator (R0)
-  const ranks = residuals.map((_, i) => i + 1);
-  let T = 0;
-  for (let i = 0; i < n; i++) {
-    if (residuals[i].deviation > 0) {
-      T += ranks[i];
-    }
+  // Flip signs if needed, so that the studies are always missing on the left
+  const flip = (eggerTest(studies)?.intercept ?? 0) < 0 ? -1 : 1;
+  const sorted = studies
+    .map((s) => ({ ...s, effect: flip * s.effect }))
+    .sort((a, b) => a.effect - b.effect);
+
+  let k0 = 0;
+  let center = 0;
+  for (let iter = 0; iter < 100; iter++) {
+    center = pool(sorted.slice(0, n - k0));
+    const deviations = sorted.map((s) => s.effect - center);
+    const byDistance = [...deviations].sort((a, b) => Math.abs(a) - Math.abs(b));
+    const rankSum = byDistance.reduce((sum, d, i) => (d > 0 ? sum + i + 1 : sum), 0);
+    const next = Math.max(0, Math.round((4 * rankSum - n * (n + 1)) / (2 * n - 1)));
+    if (next === k0) break;
+    k0 = Math.min(next, n - 1);
   }
-  k0 = Math.max(0, Math.round(4 * T / n - n));
-  k0 = Math.min(k0, n); // Can't impute more than existing studies
 
-  // Step 4: Impute missing studies as mirrors of the k0 most extreme
-  const imputed: StudyEffect[] = [];
-  const sortedByEffect = [...studies].sort((a, b) => a.effect - b.effect);
-
-  for (let i = 0; i < k0; i++) {
-    // Mirror around pooled effect
-    const extremeStudy =
-      sortedByEffect[sortedByEffect.length - 1 - i] || sortedByEffect[0];
-    const mirroredEffect = 2 * pooledEffect - extremeStudy.effect;
-    imputed.push({
+  const imputed = sorted.slice(n - k0).map((s, i): StudyEffect => {
+    const mirroredEffect = flip * (2 * center - s.effect);
+    return {
       studyId: `imputed_${i + 1}`,
       studyLabel: `Imputed ${i + 1}`,
       effect: mirroredEffect,
-      se: extremeStudy.se,
-      ciLower: mirroredEffect - Z_95 * extremeStudy.se,
-      ciUpper: mirroredEffect + Z_95 * extremeStudy.se,
-    });
-  }
+      se: s.se,
+      ciLower: mirroredEffect - Z_95 * s.se,
+      ciUpper: mirroredEffect + Z_95 * s.se,
+    };
+  });
 
   // Step 5: Recompute pooled with all studies
   const allStudies = [...studies, ...imputed];
@@ -836,8 +774,8 @@ export function trimAndFill(
 /**
  * Begg & Mazumdar (1994) rank correlation test.
  *
- * Tests the correlation between effect sizes and their variances
- * using Kendall's tau. Significant correlation suggests publication bias.
+ * Tests the correlation between standardized effect sizes and their
+ * variances using Kendall's tau. Significant correlation suggests publication bias.
  */
 export function beggTest(
   studies: StudyEffect[]
@@ -846,29 +784,31 @@ export function beggTest(
 
   const n = studies.length;
 
-  // Compute variance-standardized effects (Begg uses variance, not SE)
-  const variances = studies.map((s) => s.se * s.se);
+  // Standardized deviations from the fixed-effect mean
+  const pooled = computeFixedEffectsMeta(studies).pooled;
+  const points = studies.map((s) => {
+    const variance = s.se * s.se;
+    return {
+      variance,
+      deviate: (s.effect - pooled.effect) / Math.sqrt(variance - pooled.se * pooled.se),
+    };
+  });
 
-  // Sort by variance and get ranks
-  const indexed = studies
-    .map((s, i) => ({ effect: s.effect, variance: variances[i], index: i }))
-    .sort((a, b) => a.variance - b.variance);
-
-  // Compute Kendall's tau between effect and variance ranks
-  let concordant = 0;
-  let discordant = 0;
-
+  // Kendall's tau-b between deviates and variances
+  let score = 0;
+  let deviatePairs = 0;
+  let variancePairs = 0;
   for (let i = 0; i < n - 1; i++) {
     for (let j = i + 1; j < n; j++) {
-      const effectDiff = indexed[j].effect - indexed[i].effect;
-      // variance is already sorted ascending, so variance diff is always positive
-      if (effectDiff > 0) concordant++;
-      else if (effectDiff < 0) discordant++;
-      // ties are ignored
+      const deviateSign = Math.sign(points[j].deviate - points[i].deviate);
+      const varianceSign = Math.sign(points[j].variance - points[i].variance);
+      score += deviateSign * varianceSign;
+      deviatePairs += Math.abs(deviateSign);
+      variancePairs += Math.abs(varianceSign);
     }
   }
-
-  const tau = (concordant - discordant) / (n * (n - 1) / 2);
+  // All effects or all variances equal: nothing to correlate
+  const tau = score === 0 ? 0 : score / Math.sqrt(deviatePairs * variancePairs);
 
   // SE of tau under null (continuity-corrected Kendall)
   const seTau = Math.sqrt((2 * (2 * n + 5)) / (9 * n * (n - 1)));
@@ -923,8 +863,7 @@ export function harbordTest(
   const mse = residualSS / (n - 2);
   const seIntercept = Math.sqrt(mse * (1 / n + (xMean * xMean) / ssxx));
 
-  const tValue = intercept / seIntercept;
-  const pValue = zToPValue(tValue);
+  const pValue = tToPValue(intercept / seIntercept, n - 2);
 
   return { bias: intercept, se: seIntercept, pValue };
 }
@@ -1034,25 +973,17 @@ export function runSubgroupAnalysis(
       };
     });
 
-  // Test for subgroup differences (between-group heterogeneity)
-  // Q_between = Q_total - sum(Q_within)
-  const allIndices = groups.flatMap((g) => g.studyIndices);
-  const allStudiesUsed = allIndices
-    .filter((idx) => idx >= 0 && idx < studies.length)
-    .map((idx) => studies[idx]);
-
-  let QBetween = 0;
+  // Test for subgroup differences: spread of the subgroup results around their
+  // weighted mean. For the fixed-effect model this equals Q_total - sum(Q_within).
   const K = subgroups.length;
-
-  if (K >= 2 && allStudiesUsed.length >= 2) {
-    const totalResult = compute(allStudiesUsed);
-    const QTotal = totalResult.heterogeneity.Q;
-    const QWithinSum = subgroups.reduce(
-      (sum, sg) => sum + sg.heterogeneity.Q,
-      0
-    );
-    QBetween = Math.max(0, QTotal - QWithinSum);
-  }
+  const weights = subgroups.map((sg) => 1 / sg.pooled.se ** 2);
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  const mean =
+    subgroups.reduce((sum, sg, i) => sum + weights[i] * sg.pooled.effect, 0) / totalWeight;
+  const QBetween = subgroups.reduce(
+    (sum, sg, i) => sum + weights[i] * (sg.pooled.effect - mean) ** 2,
+    0
+  );
 
   const dfBetween = Math.max(0, K - 1);
   const pBetween = dfBetween > 0 ? chiSquaredPValue(QBetween, dfBetween) : 1;
@@ -1171,16 +1102,21 @@ export function runMetaRegression(
   const w0 = studies.map((s) => 1 / (s.se * s.se));
 
   // Step 3: Estimate tau² for random-effects
+  const fixedFit = wlsFit(X, y, w0);
   let tau2 = 0;
   if (modelType === "random") {
-    const fixedFit = wlsFit(X, y, w0);
     const QRes = fixedFit.QResidual;
     const dfRes = k - p - 1;
 
     if (dfRes > 0 && QRes > dfRes) {
-      const sumW = w0.reduce((a, b) => a + b, 0);
-      const sumW2 = w0.reduce((a, b) => a + b * b, 0);
-      const C = sumW - sumW2 / sumW;
+      // C = tr(W) - tr[(X'WX)^-1 X'W²X]
+      const C = X.reduce((sum, row, i) => {
+        const leverage = row.reduce(
+          (acc, xa, a) => acc + xa * row.reduce((t, xb, b) => t + fixedFit.covBeta[a][b] * xb, 0),
+          0
+        );
+        return sum + w0[i] - w0[i] ** 2 * leverage;
+      }, 0);
       tau2 = Math.max(0, (QRes - dfRes) / C);
     }
   }
@@ -1209,7 +1145,9 @@ export function runMetaRegression(
 
   // Step 8: Build coefficient results
   const dfRes = k - p - 1;
-  const QResP = dfRes > 0 ? chiSquaredPValue(fit.QResidual, dfRes) : 1;
+  // Tested with the fixed-effect weights: with tau² in the weights the
+  // heterogeneity being tested for would already be explained away.
+  const QResP = dfRes > 0 ? chiSquaredPValue(fixedFit.QResidual, dfRes) : 1;
 
   const makeCoefficientResult = (
     name: string,
@@ -1243,7 +1181,7 @@ export function runMetaRegression(
     coefficients,
     R2,
     tau2Residual: tau2,
-    QResidual: fit.QResidual,
+    QResidual: fixedFit.QResidual,
     QResidualDf: dfRes,
     QResidualP: QResP,
     QModerator,
@@ -1258,7 +1196,7 @@ function wlsFit(
   X: number[][],
   y: number[],
   w: number[]
-): { beta: number[]; seBeta: number[]; QResidual: number } {
+): { beta: number[]; seBeta: number[]; covBeta: number[][]; QResidual: number } {
   const k = X.length;
   const m = X[0].length;
 
@@ -1295,7 +1233,7 @@ function wlsFit(
     QResidual += w[i] * resid * resid;
   }
 
-  return { beta, seBeta, QResidual };
+  return { beta, seBeta, covBeta: inv, QResidual };
 }
 
 /** Gauss-Jordan matrix inversion for small symmetric matrices */

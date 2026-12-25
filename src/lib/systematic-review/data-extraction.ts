@@ -40,6 +40,8 @@ export interface ExtractionResult {
   sourceQuote: string;
   confidence: number;
   sourceChunkId?: number;
+  /** Different values found elsewhere in the paper, most confident first. */
+  alternatives?: Array<Omit<ExtractionResult, "field" | "alternatives">>;
 }
 
 export interface ChunkInfo {
@@ -55,6 +57,29 @@ export interface PaperExtraction {
   title: string;
   extractions: ExtractionResult[];
   chunks?: ChunkInfo[];
+  /** How much of the paper the model was shown. */
+  coverage?: ExtractionCoverage;
+  /** Why nothing could be extracted, when the whole paper failed. */
+  error?: string;
+}
+
+/** How much of a paper was read, and which parts were not. */
+export interface ExtractionCoverage {
+  /** True only when every character of the paper was shown to the model. */
+  complete: boolean;
+  totalChars: number;
+  readChars: number;
+  /** Number of model calls the paper was split into. */
+  windows: number;
+  failedWindows: number;
+  /** Parts not read. `start` and `end` are offsets into the chunk's text. */
+  unread: Array<{ chunkId: number; start: number; end: number; reason: string }>;
+}
+
+/** A chunk, or a slice of one, that goes into a model call. */
+export interface WindowSegment extends ChunkInfo {
+  start: number;
+  end: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -73,23 +98,238 @@ const extractionOutputSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Splitting a paper into windows the model can read, and merging the answers
+// ---------------------------------------------------------------------------
+
+/** Characters of chunked full text per model call. */
+const CHUNKED_WINDOW_CHARS = 60000;
+/** getDataExtractionPrompt() cuts its text at this length, so never send more. */
+const PLAIN_WINDOW_CHARS = 15000;
+/** Repeated between neighbouring windows so no sentence is only seen in halves. */
+const WINDOW_OVERLAP_CHARS = 2000;
+const WINDOW_CONCURRENCY = 3;
+
+/**
+ * Splits a paper into overlapping windows of at most `maxChars` characters.
+ * Every character lands in at least one window. A paper that fits gives one
+ * window holding its chunks unchanged.
+ */
+export function planExtractionWindows(
+  chunks: ChunkInfo[],
+  maxChars: number,
+  overlap: number
+): WindowSegment[][] {
+  const fullText = chunks.map((c) => c.text).join("");
+  const total = fullText.length;
+  const maxShift = Math.floor(overlap / 4);
+  const windows: WindowSegment[][] = [];
+
+  let from = 0;
+  while (from < total) {
+    let to = Math.min(from + maxChars, total);
+    if (to < total) to = nearestSpace(fullText, to, -1, maxShift);
+
+    const segments: WindowSegment[] = [];
+    let offset = 0;
+    for (const chunk of chunks) {
+      const start = Math.max(0, from - offset);
+      const end = Math.min(chunk.text.length, to - offset);
+      if (start < end) {
+        segments.push({ ...chunk, text: chunk.text.slice(start, end), start, end });
+      }
+      offset += chunk.text.length;
+    }
+    windows.push(segments);
+
+    if (to >= total) break;
+    from = nearestSpace(fullText, to - overlap, 1, maxShift);
+  }
+
+  return windows;
+}
+
+/** Moves a cut to the nearest space in one direction, or leaves it in place. */
+function nearestSpace(text: string, at: number, step: 1 | -1, maxShift: number): number {
+  for (let shift = 0; shift <= maxShift; shift++) {
+    const position = at + step * shift;
+    if (/\s/.test(text.charAt(position))) return position;
+  }
+  return at;
+}
+
+/**
+ * Shows the whole paper to the model, one window at a time, and merges the
+ * answers. A window that fails twice is reported in `coverage.unread`.
+ * Throws only if nothing at all could be read.
+ */
+async function extractFromWindows(
+  schema: ExtractionField[],
+  chunks: ChunkInfo[],
+  maxChars: number,
+  readWindow: (segments: WindowSegment[]) => Promise<ExtractionResult[]>
+): Promise<{ extractions: ExtractionResult[]; coverage: ExtractionCoverage }> {
+  const planned = planExtractionWindows(chunks, maxChars, WINDOW_OVERLAP_CHARS);
+  // An empty paper still gets one call, as it always has.
+  const windows = planned.length > 0 ? planned : [[]];
+  const answers: ExtractionResult[][] = windows.map(() => []);
+  const failures = new Map<number, unknown>();
+
+  let next = 0;
+  async function worker() {
+    while (next < windows.length) {
+      const index = next++;
+      try {
+        answers[index] = await readWindow(windows[index]).catch(() =>
+          readWindow(windows[index])
+        );
+      } catch (error) {
+        failures.set(index, error);
+      }
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(WINDOW_CONCURRENCY, windows.length) }, worker)
+  );
+
+  if (failures.size === windows.length) throw failures.get(0);
+
+  return {
+    extractions: mergeExtractions(schema, answers),
+    coverage: measureCoverage(chunks, windows, failures),
+  };
+}
+
+/**
+ * One result per field. A found value beats "not found"; among found values the
+ * most confident wins, and any different value is kept in `alternatives`.
+ */
+function mergeExtractions(
+  schema: ExtractionField[],
+  answers: ExtractionResult[][]
+): ExtractionResult[] {
+  const normalise = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+  const schemaNames = new Map(schema.map((f) => [normalise(f.field), f.field]));
+
+  const byField = new Map<string, ExtractionResult[]>();
+  for (const result of answers.flat()) {
+    const field = schemaNames.get(normalise(result.field)) ?? result.field;
+    byField.set(field, [...(byField.get(field) ?? []), { ...result, field }]);
+  }
+
+  return [...byField.values()].map((candidates) => {
+    const found = candidates.filter((c) => c.value !== null);
+    const ranked = (found.length > 0 ? found : candidates).sort(
+      (a, b) => b.confidence - a.confidence
+    );
+    const best = ranked[0];
+    const seen = new Set([normalise(best.value ?? "")]);
+    const alternatives: NonNullable<ExtractionResult["alternatives"]> = [];
+    for (const { field: _field, ...other } of found.length > 0 ? ranked : []) {
+      const key = normalise(other.value ?? "");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      alternatives.push(other);
+    }
+    return alternatives.length > 0 ? { ...best, alternatives } : best;
+  });
+}
+
+function measureCoverage(
+  chunks: ChunkInfo[],
+  windows: WindowSegment[][],
+  failures: Map<number, unknown>
+): ExtractionCoverage {
+  const unread: ExtractionCoverage["unread"] = [];
+  let totalChars = 0;
+
+  // A window's segments are in paper order, so each chunk's read ranges are too.
+  const segments = windows.flatMap((window, index) =>
+    window.map((segment) => ({ ...segment, index }))
+  );
+
+  for (const chunk of chunks) {
+    totalChars += chunk.text.length;
+    const own = segments.filter((s) => s.chunkId === chunk.chunkId);
+    const addGap = (start: number, end: number) => {
+      const failed = own.find((s) => failures.has(s.index) && s.start < end && s.end > start);
+      const error = failed && failures.get(failed.index);
+      unread.push({
+        chunkId: chunk.chunkId,
+        start,
+        end,
+        reason: error instanceof Error ? error.message : "Extraction failed",
+      });
+    };
+
+    let readTo = 0;
+    for (const segment of own) {
+      if (failures.has(segment.index)) continue;
+      if (segment.start > readTo) addGap(readTo, segment.start);
+      readTo = Math.max(readTo, segment.end);
+    }
+    if (readTo < chunk.text.length) addGap(readTo, chunk.text.length);
+  }
+
+  const unreadChars = unread.reduce((sum, gap) => sum + gap.end - gap.start, 0);
+  return {
+    complete: unread.length === 0,
+    totalChars,
+    readChars: totalChars - unreadChars,
+    windows: windows.length,
+    failedWindows: failures.size,
+    unread,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Extract data from a single paper
 // ---------------------------------------------------------------------------
 
+/** Extracts from plain text of any length and reports how much of it was read. */
+export async function extractDataFromPaperWithCoverage(
+  schema: ExtractionField[],
+  title: string,
+  textContent: string
+): Promise<{ extractions: ExtractionResult[]; coverage: ExtractionCoverage }> {
+  const wholeText: ChunkInfo = {
+    chunkId: 0,
+    chunkIndex: 0,
+    text: textContent,
+    sectionType: null,
+    pageNumber: null,
+  };
+
+  return extractFromWindows(schema, [wholeText], PLAIN_WINDOW_CHARS, async (segments) => {
+    const { object } = await generateObject({
+      model: getModel(),
+      schema: extractionOutputSchema,
+      prompt: getDataExtractionPrompt(schema, title, segments.map((s) => s.text).join("")),
+    });
+    return object.extractions;
+  });
+}
+
+/**
+ * Same, returning only the values. A bare list cannot say that part of the paper
+ * is missing, so this throws if any part was not read.
+ */
 export async function extractDataFromPaper(
   schema: ExtractionField[],
   title: string,
   textContent: string
 ): Promise<ExtractionResult[]> {
-  const prompt = getDataExtractionPrompt(schema, title, textContent);
-
-  const { object } = await generateObject({
-    model: getModel(),
-    schema: extractionOutputSchema,
-    prompt,
-  });
-
-  return object.extractions;
+  const { extractions, coverage } = await extractDataFromPaperWithCoverage(
+    schema,
+    title,
+    textContent
+  );
+  if (!coverage.complete) {
+    throw new Error(
+      `${coverage.totalChars - coverage.readChars} of ${coverage.totalChars} characters ` +
+        `of "${title}" were not read: ${coverage.unread[0].reason}`
+    );
+  }
+  return extractions;
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +376,11 @@ export async function extractDataFromPaperWithChunks(
   schema: ExtractionField[],
   title: string,
   paperId: number
-): Promise<{ extractions: ExtractionResult[]; chunks: ChunkInfo[] }> {
+): Promise<{
+  extractions: ExtractionResult[];
+  chunks: ChunkInfo[];
+  coverage: ExtractionCoverage;
+}> {
   const chunks = await getPaperChunks(paperId);
 
   if (chunks.length === 0) {
@@ -146,27 +390,21 @@ export async function extractDataFromPaperWithChunks(
     );
   }
 
-  // Budget: keep total text under ~60k chars to stay within context window
-  const MAX_CHARS = 60000;
-  let totalChars = 0;
-  const truncatedChunks = chunks.filter((c) => {
-    if (totalChars + c.text.length > MAX_CHARS) return false;
-    totalChars += c.text.length;
-    return true;
-  });
-
-  const prompt = getChunkedDataExtractionPrompt(schema, title, truncatedChunks);
-
-  const { object } = await generateObject({
-    model: getModel(),
-    schema: chunkedExtractionOutputSchema,
-    prompt,
-  });
-
-  return {
-    extractions: object.extractions,
+  const { extractions, coverage } = await extractFromWindows(
+    schema,
     chunks,
-  };
+    CHUNKED_WINDOW_CHARS,
+    async (segments) => {
+      const { object } = await generateObject({
+        model: getModel(),
+        schema: chunkedExtractionOutputSchema,
+        prompt: getChunkedDataExtractionPrompt(schema, title, segments),
+      });
+      return object.extractions;
+    }
+  );
+
+  return { extractions, chunks, coverage };
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +424,7 @@ export async function batchExtractDataWithChunks(
   for (let i = 0; i < papers.length; i++) {
     const paper = papers[i];
     try {
-      const { extractions, chunks } = await extractDataFromPaperWithChunks(
+      const { extractions, chunks, coverage } = await extractDataFromPaperWithChunks(
         schema,
         paper.title,
         paper.paperId
@@ -199,13 +437,15 @@ export async function batchExtractDataWithChunks(
         title: paper.title,
         extractions,
         chunks,
+        coverage,
       });
-    } catch {
-      // If chunk extraction fails (no chunks), skip this paper
+    } catch (error) {
+      // Carry on with the other papers, but say why this one is empty
       results.push({
         paperId: paper.paperId,
         title: paper.title,
         extractions: [],
+        error: error instanceof Error ? error.message : "Extraction failed",
       });
     }
 
@@ -316,7 +556,7 @@ export async function batchExtractData(
 
   for (let i = 0; i < papers.length; i++) {
     const paper = papers[i];
-    const extractions = await extractDataFromPaper(
+    const { extractions, coverage } = await extractDataFromPaperWithCoverage(
       schema,
       paper.title,
       paper.textContent
@@ -328,6 +568,7 @@ export async function batchExtractData(
       paperId: paper.paperId,
       title: paper.title,
       extractions,
+      coverage,
     });
 
     onProgress?.(i + 1, papers.length);
