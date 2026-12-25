@@ -17,6 +17,10 @@ export function plain(s: string): string {
     .replace(/[\u201c\u201d\u201e\u2033]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/[\u3001]/g, ",")
+    .replace(/\u2266/g, "\u2264")
+    .replace(/\u2267/g, "\u2265")
+    // The Japanese long mark or wave typed between digits is a dash.
+    .replace(/(?<=\d)\s*[\u30fc\u301c]\s*(?=\d)/g, "-")
     .replace(/[\s\u00a0\u2000-\u200a\u202f\u205f\u3000]+/g, " ")
     .trim();
 }

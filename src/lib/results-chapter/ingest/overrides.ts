@@ -1,5 +1,6 @@
 /** Replays the user's corrections on the untouched file. */
 import type { CleaningChange, ColumnKind, Level, RawWorkbook } from "../types";
+import type { KeepOne } from "./visits";
 import { cleanWorkbook, type CleanOptions, type IngestResult, type Overrides } from "./clean";
 import type { ChangeRef } from "./recorder";
 
@@ -13,6 +14,9 @@ export type Correction =
   /** Leaves a patient out, or takes the patient back in. `row` is the 1-based row of the original sheet. */
   | { type: "drop_row"; row: number }
   | { type: "keep_row"; row: number }
+  /** Keeps the first or last row of every repeated patient; "keep_all" takes that back. */
+  | ({ type: "keep_one" } & KeepOne)
+  | { type: "keep_all" }
   | { type: "undo"; change: ChangeRef }
   | { type: "redo"; change: ChangeRef }
   | { type: "answer"; questionId: string; answer: string }
@@ -25,23 +29,35 @@ export function changeRef(change: CleaningChange): ChangeRef {
 
 const sameRef = (a: ChangeRef, b: ChangeRef) => a.row === b.row && a.columnId === b.columnId && a.rule === b.rule && (a.before ?? null) === (b.before ?? null);
 
+const isCategory = (kind: ColumnKind) => kind === "binary" || kind === "nominal" || kind === "ordinal";
+const without = <T>(from: Record<string, T>, id: string): Record<string, T> => Object.fromEntries(Object.entries(from).filter(([k]) => k !== id));
+
 /** Adds one correction to those already made; a later one replaces an earlier one. */
 export function addCorrection(overrides: Overrides, c: Correction): Overrides {
   switch (c.type) {
     case "rename":
       return { ...overrides, rename: { ...overrides.rename, [c.columnId]: c.label } };
     case "kind":
-      return { ...overrides, kinds: { ...overrides.kinds, [c.columnId]: c.kind } };
+      // Amounts, dates and text have no codes to name.
+      return { ...overrides, kinds: { ...overrides.kinds, [c.columnId]: c.kind }, ...(isCategory(c.kind) || !overrides.levels ? {} : { levels: without(overrides.levels, c.columnId) }) };
     case "unit":
       return { ...overrides, units: { ...overrides.units, [c.columnId]: c.unit } };
     case "levels":
-      return { ...overrides, levels: { ...overrides.levels, [c.columnId]: c.levels } };
+      return { ...overrides, levels: { ...overrides.levels, [c.columnId]: c.levels }, ...(overrides.kinds && !isCategory(overrides.kinds[c.columnId] ?? "nominal") ? { kinds: without(overrides.kinds, c.columnId) } : {}) };
     case "value":
       return { ...overrides, setValues: [...(overrides.setValues ?? []).filter((v) => v.row !== c.row || v.columnId !== c.columnId), { row: c.row, columnId: c.columnId, value: c.value }] };
     case "drop_row":
       return { ...overrides, dropRows: [...(overrides.dropRows ?? []).filter((r) => r !== c.row), c.row] };
     case "keep_row":
       return { ...overrides, dropRows: (overrides.dropRows ?? []).filter((r) => r !== c.row) };
+    case "keep_one":
+      // A new choice starts afresh: rows kept by hand under the old one are forgotten.
+      return { ...overrides, keepOne: { by: c.by, ...(c.columnId ? { columnId: c.columnId } : {}), keep: c.keep }, undo: (overrides.undo ?? []).filter((u) => u.rule !== "copy_removed") };
+    case "keep_all": {
+      const rest = { ...overrides };
+      delete rest.keepOne;
+      return rest;
+    }
     case "undo":
       // Undoing the user's own removal takes the row back in.
       if (c.change.rule === "user_row_removed" && c.change.row !== null) return addCorrection(overrides, { type: "keep_row", row: c.change.row });

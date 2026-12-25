@@ -13,7 +13,9 @@ import type { ReadWorkbook } from "./meta";
 import { Recorder, type ChangeRef } from "./recorder";
 import { chooseTable, findKeys } from "./sheets";
 import { cellText, columnLetter, IdMaker, list, plain, quantile, squash } from "./text";
-import { asUnit, dateExists, fromExcelSerial, isoDate, ISO_DATE, parseDate, type DateOrder } from "./values";
+import { copiesToDrop, alikeRows, findVisits, identicalRows, toWide, type Copy, type KeepOne, type Visits } from "./visits";
+import { conflictOf } from "./conflicts";
+import { asUnit, dateExists, fromExcelSerial, isoDate, ISO_DATE, parseDate, parseNumber, type DateOrder } from "./values";
 
 /** What the user corrected. Plain JSON, so it can be saved and replayed. */
 export interface Overrides {
@@ -29,6 +31,8 @@ export interface Overrides {
   setValues?: { row: number; columnId: string; value: string | number | null }[];
   /** Patients the user left out. 1-based rows of the original sheet. */
   dropRows?: number[];
+  /** Keep the first or last row of each repeated patient. Never done unasked. */
+  keepOne?: KeepOne;
   undo?: ChangeRef[];
   /** Question id → chosen option. */
   answers?: Record<string, string>;
@@ -43,14 +47,27 @@ export interface CleanOptions {
 export interface IngestResult extends CleanResult {
   /** Sheets the patients came from. */
   sheets: string[];
-  /** Where each dataset row was in the file (row is 1-based). */
-  rowOrigins: { sheet: string; row: number }[];
+  /**
+   * Where each dataset row was in the file (row is 1-based). When visits were joined
+   * into one row per patient, `row` is the first of them and `rows` lists them all.
+   */
+  rowOrigins: { sheet: string; row: number; rows?: number[] }[];
+  /** Ids of columns whose categories are bare numbers and nobody has said what they mean. */
+  unexplainedCodes: string[];
 }
 
 export const STUDY_NUMBER = "study_no";
 
-
 export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): IngestResult {
+  const rule = options.overrides?.keepOne;
+  if (!rule) return run(raw, options, null).result;
+  // Copies can be told only after the cells are read, so the sheet is read twice.
+  const copies = run(raw, options, null, rule).copies;
+  return run(raw, options, copies).result;
+}
+
+/** `leave`: rows to leave out as copies, by their place in the table. `find`: only look for them. */
+function run(raw: RawWorkbook, options: CleanOptions, leave: Copy[] | null, find?: KeepOne): { result: IngestResult; copies: Copy[] } {
   const over = options.overrides ?? {};
   const undo = over.undo ?? [];
   const book: ReadWorkbook = raw;
@@ -59,6 +76,7 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
   const chosen = chooseTable(book, over.sheet, rec, (rule, row) => undo.some((u) => u.columnId === null && u.rule === rule && (u.row === null || u.row === row + 1)));
   const extra: CleaningChange[] = [];
   chosen.table = dropRows(chosen.table, over.dropRows ?? [], extra);
+  if (leave && over.keepOne) chosen.table = dropCopies(chosen.table, leave, over.keepOne, undo, extra);
   const { table } = chosen;
   for (const r of table.rows) origins.push({ sheet: r.sheet, row: r.row + 1 });
   const keys = findKeys(book, chosen);
@@ -66,12 +84,21 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
   // ── Names ────────────────────────────────────────────────────────────────
   const ids = new IdMaker();
   const series = seriesColumns(table.columns);
+  const scored = scoredColumns(table, series);
+  const short = shortLabels(table.columns);
   const seenLabels = new Map<string, number>();
+  const guessed: string[] = [];
   const inputs: ColumnInput[] = table.columns.map((c, i) => {
     const id = ids.make(tidyHeading(splitHeadingKey(withoutContacts(c.heading).replace(/_+/g, " ")).label) || c.label, `column_${columnLetter(Math.max(0, c.index))}`);
-    let label = c.label;
+    let label = short[i];
     let unit = c.unit;
+    const guess = keys[i].guessedFrom;
     let key = keys[i].key;
+    if (guess && key && !over.levels?.[id]?.length) {
+      const ok = rec.change({ rule: "key_guessed", at: null, columnId: id, before: null, after: guess, needsReview: true, reason: `No key names "${c.label}", but its codes fit the key "${guess}" (${list([...key].map(([k, v]) => `${k} = ${v}`), 6)}), so that was used. Please confirm.` });
+      if (ok) guessed.push(id);
+      else key = null;
+    }
     const said = plain(c.info?.label ?? "");
     const told = said || (/^[a-z]{1,8}[\d_.]*[a-z]?$/i.test(c.label) && !isMeasureHeading(c.label) && !isAgeHeading(c.label) ? plain(keys[i].description ?? "") : "");
     if (told) {
@@ -80,8 +107,10 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
       key ??= split.key;
       unit ??= u.unit;
       const alone = asUnit(told);
-      if (/^\(?(numeric|string|text|integer|scale|nominal|ordinal|categorical|continuous|date|variable|byte|float|double|char)\b/i.test(told)) label = c.label;
+      if (/^\(?(numeric|string|text|integer|scale|nominal|ordinal|categorical|continuous|date|variable|byte|float|double|char)\b/i.test(told)) label = short[i];
       else if (alone) unit ??= alone;
+      // "carbs0weeks" described as "0 weeks" says when, but no longer what.
+      else if (/^((week|day|month|year|visit)s? ?\d+|\d+ ?(weeks?|days?|months?|years?|hrs?|hours?))$/i.test(u.label)) label = c.label;
       else if (u.label.length >= 2 && u.label.length <= 60 && /\p{L}/u.test(u.label)) label = u.label;
     }
     const n = (seenLabels.get(label.toLowerCase()) ?? 0) + 1;
@@ -90,11 +119,23 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
       extra.push(wide("repeated_name", id, `Another column is also called "${label}", so this one was named "${label} (${n})". Please give it a clearer name.`, true, label, `${label} (${n})`));
       label = `${label} (${n})`;
     }
-    return { id, label, unit, key, info: c.info, sourceIndex: c.index, cells: table.rows.map((r) => r.cells[i] ?? null), first: i === 0, unnamed: c.unnamed, series: series.has(i), forcedKind: over.kinds?.[id] };
+    return { id, label, unit, key, info: c.info, sourceIndex: c.index, cells: table.rows.map((r) => r.cells[i] ?? null), first: i === 0, unnamed: c.unnamed, series: series.has(i), scored: scored.has(i), forcedKind: over.kinds?.[id], named: (over.levels?.[id]?.length ?? 0) > 0 };
   });
+
+  // "BMI, week 6" is the kind that "BMI" is.
+  const joined = over.answers?.[QUESTION.visits] === ANSWER.wide;
+  const later: NonNullable<Overrides["setValues"]> = [];
+  if (joined) {
+    for (const [k, kind] of Object.entries(over.kinds ?? {})) {
+      if (inputs.some((c) => c.id === k)) continue;
+      const whole = inputs.filter((c) => k.startsWith(`${c.id}_`) && !/_(systolic|diastolic)_/.test(k.slice(c.id.length))).sort((a, b) => b.id.length - a.id.length)[0];
+      if (whole && !whole.forcedKind) whole.forcedKind = kind;
+    }
+  }
 
   for (const s of over.setValues ?? []) {
     const col = inputs.find((c) => c.id === s.columnId);
+    if (!col && joined) later.push(s);
     if (col && origins.filter((o) => o.row === s.row).length > 1) {
       extra.push({ row: s.row, columnId: s.columnId, before: null, after: null, rule: "value_not_changed", reason: `Row ${s.row} was not changed, because more than one sheet has a patient on that row. Correct it in Excel and upload the file again.`, needsReview: true });
       continue;
@@ -119,6 +160,7 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
   }
 
   const ctx: Context = { rec, pending: newPending(), dateOrder: "dmy" };
+  for (const id of guessed) ctx.pending.assumed.add(id);
   const dates = dateOrderOf(stay.map((c) => c.cells));
   ctx.dateOrder = rec.answer(QUESTION.dates) === ANSWER.monthFirst ? "mdy" : rec.answer(QUESTION.dates) === ANSWER.dayFirst ? "dmy" : dates.order;
 
@@ -164,27 +206,40 @@ export function cleanWorkbook(raw: RawWorkbook, options: CleanOptions = {}): Ing
   // ── Checks across columns and rows ───────────────────────────────────────
   checkPairs(typed, ctx);
   checkDates(typed, ctx, options.today);
-  checkRepeats(typed, ctx, origins);
+  const copies = find ? copiesToDrop(typed, table.rows.length, find) : [];
+  const visits = checkRepeats(typed, ctx, origins);
+  checkOpposites(typed, ctx);
 
   // ── The user's own settings win ──────────────────────────────────────────
   for (const t of typed) settle(t, over);
 
   askPending(ctx, dates.certain);
+  // Row numbers in the log are those of the sheet, so it is written before rows are joined.
+  const log = rec.changes();
+  let rowOrigins: IngestResult["rowOrigins"] = origins;
+  if (visits && !rec.undone("one_row_per_patient", null, null, null)) {
+    const flat = joinVisits(typed, visits, origins, over, later, ctx);
+    typed = flat.typed;
+    rowOrigins = flat.origins;
+    log.push(...flat.changes);
+  }
   const columns: Column[] = typed.map((t) => ({ ...t.column, missing: t.values.reduce<number>((n, v) => n + (v === null ? 1 : 0), 0) }));
-  const rows = table.rows.map((_, at): Row => {
+  const rows = rowOrigins.map((_, at): Row => {
     const row: Row = {};
     for (const t of typed) row[t.column.id] = t.values[at];
     return row;
   });
   const dataset: Dataset = { name: raw.fileName.replace(/\.[a-z0-9]+$/i, ""), columns, rows };
-  return {
+  const result: IngestResult = {
     dataset,
-    changes: [...foldNotes(table.log), ...extra, ...rec.changes()],
+    changes: [...foldNotes(table.log), ...extra, ...log],
     removedIdentifiers: removed.map((r) => r.input.label),
     questions: rec.questions,
     sheets: chosen.used,
-    rowOrigins: origins,
+    rowOrigins,
+    unexplainedCodes: columns.filter((c) => !over.levels?.[c.id]?.length && isUnexplained(c, ctx.pending.assumed)).map((c) => c.id),
   };
+  return { result, copies };
 }
 
 const wide = (rule: string, columnId: string | null, reason: string, needsReview = false, before: Cell = null, after: Cell = null): CleaningChange => ({ row: null, columnId, before, after, rule, reason, needsReview });
@@ -206,11 +261,84 @@ function dropRows(table: Table, drop: number[], log: CleaningChange[]): Table {
   return gone.size === 0 ? table : { ...table, rows: table.rows.filter((r) => !gone.has(r.row + 1)) };
 }
 
+/** Leaves out the copies of repeated patients, one line in the log for each. */
+function dropCopies(table: Table, copies: Copy[], rule: KeepOne, undo: ChangeRef[], log: CleaningChange[]): Table {
+  const what = rule.by === "id" ? "has the same patient number as" : "is the same in every column but the number as";
+  const gone = new Set<number>();
+  for (const c of copies) {
+    const row = table.rows[c.at].row + 1;
+    if (undo.some((u) => u.rule === "copy_removed" && (u.row === null || u.row === row))) continue;
+    gone.add(c.at);
+    log.push({ row, columnId: null, before: null, after: null, rule: "copy_removed", reason: `Row ${row} ${what} row ${table.rows[c.of].row + 1}, and you asked to keep only the ${rule.keep} row of each repeated patient, so it was left out.`, needsReview: false });
+  }
+  if (copies.length === 0) log.push(wide("no_copies", null, `No row was left out: ${rule.by === "id" ? "no patient number appears" : "no patient's values appear"} on more than one row.`));
+  return gone.size === 0 ? table : { ...table, rows: table.rows.filter((_, at) => !gone.has(at)) };
+}
+
+/** One row per patient, with the user's names and values for the new columns. */
+function joinVisits(typed: TypedColumn[], visits: Visits, origins: { sheet: string; row: number }[], over: Overrides, later: NonNullable<Overrides["setValues"]>, ctx: Context): { typed: TypedColumn[]; origins: IngestResult["rowOrigins"]; changes: CleaningChange[] } {
+  const w = toWide(typed, visits);
+  const changes: CleaningChange[] = w.changes.map((c) => ({ row: null, ...c }));
+  for (const c of w.clashes) changes.push({ row: origins[c.at].row, columnId: visits.visit.column.id, before: visits.visit.values[c.at], after: null, rule: "visit_twice", reason: `Row ${origins[c.at].row} is the same visit of the same patient as row ${origins[c.of].row}, so only row ${origins[c.of].row} was used. Please check which is right.`, needsReview: true });
+  for (const at of w.undated) changes.push({ row: origins[at].row, columnId: visits.visit.column.id, before: null, after: null, rule: "visit_unknown", reason: `Row ${origins[at].row} does not say which visit it is, so its measurements were left out. Please fill in "${visits.visit.column.label}".`, needsReview: true });
+  const joined = w.rows.map((ats) => ({ sheet: origins[ats[0]].sheet, row: origins[ats[0]].row, rows: ats.map((at) => origins[at].row) }));
+  for (const t of w.typed) {
+    const source = w.from.get(t.column.id);
+    if (!source) continue;
+    if (ctx.pending.assumed.has(source)) ctx.pending.assumed.add(t.column.id);
+    for (const s of later.filter((x) => x.columnId === t.column.id)) {
+      const at = joined.findIndex((o) => o.rows.includes(s.row));
+      if (at < 0) continue;
+      const read = t.column.kind === "continuous" && typeof s.value === "string" ? (parseNumber(s.value)?.value ?? null) : s.value;
+      changes.push({ row: s.row, columnId: s.columnId, before: t.values[at], after: read, rule: "user_value", reason: "You typed a new value for this cell.", needsReview: false });
+      t.values[at] = read;
+    }
+    settle(t, over);
+  }
+  // A question about a column that is now several points at the first of them.
+  for (const q of ctx.rec.questions) {
+    if (q.columnId === null || w.typed.some((t) => t.column.id === q.columnId)) continue;
+    q.columnId = [...w.from].find(([, source]) => source === q.columnId)?.[0] ?? null;
+  }
+  return { typed: w.typed, origins: joined, changes };
+}
+
+/** A 0/1 column that is 1 where its own count is 0 does not mean 1 = Yes. */
+function checkOpposites(typed: TypedColumn[], ctx: Context): void {
+  const { rec, pending } = ctx;
+  const unnamed = new Set(pending.zeroOne.map((p) => p.id));
+  const found = pending.zeroOne.flatMap(({ id }) => {
+    const t = typed.find((x) => x.column.id === id);
+    const c = t && conflictOf(t, typed, unnamed);
+    return t && c ? [{ t, c }] : [];
+  });
+  if (found.length === 0) return;
+  pending.zeroOne = pending.zeroOne.filter((p) => !found.some((f) => f.t.column.id === p.id));
+  const { t, c } = found[0];
+  const said = `"${t.column.label}" is 1 in ${c.noneIsOne} of the ${c.none} rows where "${c.with.column.label}" is ${c.counts ? "0" : "No"}, and 0 in ${c.opposite - c.noneIsOne} of the ${c.rows - c.none} rows where it is ${c.counts ? "above 0" : "Yes"}.`;
+  const id = found.length === 1 ? `${QUESTION.opposite}:${t.column.id}` : QUESTION.opposite;
+  const others = list(found.slice(1).map((f) => `"${f.t.column.label}"`), 6);
+  const all = rec.ask({
+    id,
+    columnId: found.length === 1 ? t.column.id : null,
+    question: found.length === 1 ? `${said} So 1 may mean No here. What does it mean?` : `${said} The same is true of ${others}, each against its own column. So 1 may mean No in them. What does it mean?`,
+    options: [ANSWER.oneIsNo, ANSWER.oneIsYes, ANSWER.other],
+    assumed: 'Nothing was assumed. The tables will say "code 0" and "code 1" until you answer.',
+  });
+  for (const { t: x } of found) {
+    const reply = all ?? rec.answer(`${QUESTION.opposite}:${x.column.id}`) ?? rec.answer(QUESTION.opposite);
+    if (reply === ANSWER.oneIsNo || reply === ANSWER.oneIsYes) pending.assumed.delete(x.column.id);
+    else pending.assumed.add(x.column.id);
+    x.column.levels = reply === ANSWER.oneIsNo ? [{ value: 1, label: "No" }, { value: 0, label: "Yes" }] : [0, 1].map((v) => ({ value: v, label: reply === ANSWER.oneIsYes ? (v ? "Yes" : "No") : `code ${v}` }));
+  }
+}
+
 /** Ids travel further than labels, so a phone number or email in a heading must not get into one. */
 const withoutContacts = (s: string) => s.replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, " ").replace(/\d(?:[\s-]?\d){7,}/g, " ");
 
 const NOTE_WORDS: Record<string, string> = {
   title_row: "are titles or notes above the table",
+  row_above_table: "sit above the patient table with empty rows between",
   repeated_heading: "repeat the headings",
   summary_row: "hold averages or totals, not patients",
   note_row: "are notes, not patients",
@@ -235,6 +363,17 @@ function foldNotes(log: LayoutNote[]): CleaningChange[] {
   return out;
 }
 
+/** "Demographic data Age" is "Age": a banner that only names a part of the form says nothing about the column. */
+const PART = "(socio ?-?demographic|demographic|laboratory|lab|clinical|personal|patient|general|basic|baseline)\\s*(data|details?|profile|information|parameters|variables|investigations?|features?|examination|characteristics)";
+const BANNER = new RegExp(`^${PART}(\\s*(and|&|/)\\s*${PART})?\\s*[:-]?\\s+(?!(and|or|of|&)\\b)(?=\\S)`, "i");
+function shortLabels(columns: TableColumn[]): string[] {
+  const cut = columns.map((c) => c.label.replace(BANNER, ""));
+  const times = new Map<string, number>();
+  for (const l of cut) times.set(l.toLowerCase(), (times.get(l.toLowerCase()) ?? 0) + 1);
+  // One word such as "No" or "Type" needs its banner.
+  return columns.map((c, i) => (times.get(cut[i].toLowerCase()) === 1 && /\p{L}{2}/u.test(cut[i]) && !/^(no|number|type|other|others|score|grade|total|date|duration|yes|status|normal|abnormal|present|absent)\.?$/i.test(cut[i]) ? cut[i] : c.label));
+}
+
 /** Columns that belong to a run such as Q1, Q2, Q3, Q4. */
 function seriesColumns(columns: TableColumn[]): Set<number> {
   const stem = (c: TableColumn) => squash(c.heading || c.label).replace(/\d+/g, "#");
@@ -244,6 +383,20 @@ function seriesColumns(columns: TableColumn[]): Set<number> {
     while (j < columns.length && stem(columns[j]) === stem(columns[i])) j++;
     if (j - i >= 4 && stem(columns[i]).includes("#")) for (let k = i; k < j; k++) out.add(k);
     i = j;
+  }
+  return out;
+}
+
+/** Runs rated from 0 to 10, where a column that happens to miss a mark is still a score. */
+function scoredColumns(table: Table, series: Set<number>): Set<number> {
+  const stem = (c: TableColumn) => squash(c.heading || c.label).replace(/\d+/g, "#");
+  const groups = new Map<string, number[]>();
+  for (const i of series) groups.set(stem(table.columns[i]), [...(groups.get(stem(table.columns[i])) ?? []), i]);
+  const out = new Set<number>();
+  for (const at of groups.values()) {
+    const seen = at.map((i) => new Set(table.rows.map((r) => r.cells[i] ?? null).filter((v) => v !== null)));
+    const long = seen.every((s) => s.size >= 5 && [...s].every((v) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 10));
+    if (long && new Set(seen.flatMap((s) => [...s])).size > 9) at.forEach((i) => out.add(i));
   }
   return out;
 }
@@ -299,7 +452,8 @@ function checkPairs(typed: TypedColumn[], ctx: Context): void {
   for (const s of typed) {
     if (s.column.kind !== "continuous" || !/systolic|sbp|(^|_)sys(_|$)/.test(s.column.id)) continue;
     const d = typed.find((t) => t !== s && t.column.kind === "continuous" && /diastolic|dbp|(^|_)dia(_|$)/.test(t.column.id) && stem(t.column.id) === stem(s.column.id));
-    if (!d) continue;
+    // Below zero they are changes in pressure, which need not keep an order.
+    if (!d || [s, d].some((t) => t.values.filter((v) => typeof v === "number" && v < 0).length > 1)) continue;
     d.values.forEach((v, at) => {
       const top = s.values[at];
       if (typeof v !== "number" || typeof top !== "number" || v < top) return;
@@ -338,38 +492,43 @@ function checkDates(typed: TypedColumn[], ctx: Context, today?: string): void {
   }
 }
 
-function checkRepeats(typed: TypedColumn[], ctx: Context, origins: { row: number }[]): void {
+/** Copies, near copies and repeat visits. Returns the visits when the user wants them on one row. */
+function checkRepeats(typed: TypedColumn[], ctx: Context, origins: { row: number }[]): Visits | null {
   const { rec } = ctx;
   const n = origins.length;
   const id = typed.find((t) => t.column.kind === "id");
-  // Rows with every answer the same.
-  const facts = typed.filter((t) => t.column.kind !== "id");
-  const spread = facts.filter((t) => new Set(t.values).size >= 8).length;
-  if (spread >= 3 || facts.length >= 12) {
-    const seen = new Map<string, number>();
-    for (let at = 0; at < n; at++) {
-      const cells = facts.map((t) => t.values[at]);
-      if (cells.filter((v) => v !== null).length < Math.max(4, facts.length * 0.3)) continue;
-      const k = JSON.stringify(cells);
-      const first = seen.get(k);
-      if (first === undefined) seen.set(k, at);
-      else rec.change({ rule: "duplicate_row", at, columnId: null, before: null, after: null, needsReview: true, reason: `Row ${origins[at].row} is the same as row ${origins[first].row} in every column. Both were kept; if it is the same patient, delete one.`, many: (k2) => `${k2} rows are the same as an earlier row in every column. All were kept; if they are the same patients, delete the copies.` });
-    }
-  }
-  if (!id) return;
+  const groups = identicalRows(typed, n);
+  const pairs = groups.flatMap((g) => g.slice(1).map((at) => ({ at, of: g[0] }))).sort((a, b) => a.at - b.at);
+  const named = (rows: { at: number; of: number }[]) => list(rows.map((p) => `${origins[p.at].row} (as row ${origins[p.of].row})`), 40);
+  for (const p of pairs) rec.change({ rule: "duplicate_row", at: p.at, columnId: null, before: null, after: null, needsReview: true, reason: `Row ${origins[p.at].row} is the same as row ${origins[p.of].row} in every column. Both were kept; if it is the same patient, delete one.`, many: (k) => `${k} rows are the same as an earlier row in every column: ${named(pairs)}. All were kept; if they are the same patients, delete the copies.` });
+  const alike = alikeRows(typed, n, groups).map((a) => ({ ...a, of: a.like }));
+  for (const p of alike) rec.change({ rule: "similar_row", at: p.at, columnId: null, before: null, after: null, needsReview: true, reason: `Row ${origins[p.at].row} has the same values as row ${origins[p.of].row} in ${p.same} of ${p.compared} measured columns${id ? `, though "${id.column.label}" is different` : ""}. Both were kept; please check whether it is the same patient.`, many: (k) => `${k} rows have nearly the same measurements as an earlier row: ${named(alike)}. All were kept; please check whether they are the same patients.` });
+  if (!id) return null;
   const by = new Map<string | number, number[]>();
   id.values.forEach((v, at) => {
     if (v !== null) by.set(v, [...(by.get(v) ?? []), at]);
   });
   const twice = [...by].filter(([, at]) => at.length > 1);
-  if (twice.length === 0) return;
+  if (twice.length === 0) return null;
   // Cases 1 to 50, then controls 1 to 50: the numbering starts again.
   const part = typed.find((t) => t.column.sourceIndex === -1 && /^(section|sheet)$/.test(t.column.id));
-  const pairs = part ? new Set(id.values.map((v, at) => JSON.stringify([v, part.values[at]]))) : null;
-  const restarts = part !== undefined && pairs?.size === n && id.values.every((v) => typeof v === "number" && v <= n);
+  const numbered = part ? new Set(id.values.map((v, at) => JSON.stringify([v, part.values[at]]))) : null;
+  const restarts = part !== undefined && numbered?.size === n && id.values.every((v) => typeof v === "number" && v <= n);
   if (restarts || twice.length >= by.size * 0.3) {
-    const visits = "They are repeat visits or repeat measurements";
-    const others = "Each row is a different patient";
+    const found = findVisits(typed, id);
+    const visits = found ? ANSWER.long : "They are repeat visits or repeat measurements";
+    const others = ANSWER.strangers;
+    if (found) {
+      const reply = rec.ask({
+        id: QUESTION.visits,
+        columnId: id.column.id,
+        question: `The same "${id.column.label}" appears on more than one row for ${twice.length} of ${by.size} patients, once for each "${found.visit.column.label}" (${list(found.points.map((p) => p.label), 6)}). Most tables and tests need one row per patient. How should the rows be read?`,
+        options: [ANSWER.wide, ANSWER.long, others],
+        assumed: restarts ? `${others}, because the numbering starts again in each ${part.column.label.toLowerCase()}.` : `${ANSWER.long}. Nothing was moved, so comparisons would count each visit as a patient until you choose.`,
+      });
+      if (reply === ANSWER.wide) return found;
+      return separate(reply ?? (restarts ? others : visits));
+    }
     const reply = rec.ask({
       id: "repeat_rows",
       columnId: id.column.id,
@@ -377,14 +536,27 @@ function checkRepeats(typed: TypedColumn[], ctx: Context, origins: { row: number
       options: [visits, others],
       assumed: restarts ? `${others}, because the numbering starts again in each ${part.column.label.toLowerCase()}.` : `${visits} of the same patient.`,
     });
-    if ((reply ?? (restarts ? others : visits)) !== others) return;
-    const ok = rec.change({ rule: "id_made_unique", at: null, columnId: id.column.id, before: null, after: null, reason: `Different patients share the same "${id.column.label}", so ${restarts ? `the ${part.column.label.toLowerCase()} name` : "the row number"} was added to it.`, needsReview: true });
-    if (ok) id.values = id.values.map((v, at) => (v === null ? null : `${restarts ? part.values[at] : `row ${origins[at].row}`}: ${v}`));
-    return;
+    return separate(reply ?? (restarts ? others : visits));
   }
   for (const [v, at] of twice) {
     for (const k of at.slice(1)) rec.change({ rule: "duplicate_id", at: k, columnId: id.column.id, before: v, after: v, needsReview: true, reason: `"${id.column.label}" ${v} is also on row ${origins[at[0]].row}. Both rows were kept; please check whether it is the same patient.` });
   }
+  return null;
+
+  function separate(answer: string): null {
+    if (!id || answer !== ANSWER.strangers) return null;
+    const ok = rec.change({ rule: "id_made_unique", at: null, columnId: id.column.id, before: null, after: null, reason: `Different patients share the same "${id.column.label}", so ${restarts && part ? `the ${part.column.label.toLowerCase()} name` : "the row number"} was added to it.`, needsReview: true });
+    if (ok) id.values = id.values.map((v, at) => (v === null ? null : `${restarts && part ? part.values[at] : `row ${origins[at].row}`}: ${v}`));
+    return null;
+  }
+}
+
+/** Categories that are still numbers, or that were given names nobody confirmed. */
+function isUnexplained(column: Column, assumed: Set<string>): boolean {
+  if (column.kind !== "binary" && column.kind !== "nominal" && column.kind !== "ordinal") return false;
+  if (assumed.has(column.id)) return true;
+  const levels = column.levels ?? [];
+  return levels.length > 0 && levels.every((l) => /^(code )?-?\d+(\.\d+)?$/.test(l.label) && l.label.replace("code ", "") === String(l.value));
 }
 
 /** Applies the user's names, units, kinds and levels. */
@@ -429,7 +601,7 @@ function askPending(ctx: Context, datesCertain: boolean): void {
   const quoted = (labels: string[]) => list(labels.map((l) => `"${l}"`), 6);
   const s = (labels: string[], one: string, more: string) => (labels.length === 1 ? one : more);
   if (pending.zeroOne.length > 0) {
-    rec.ask({ id: QUESTION.zeroOne, columnId: null, question: `${quoted(pending.zeroOne)} ${s(pending.zeroOne, "uses", "use")} 0 and 1 with no key. What do they mean?`, options: [ANSWER.oneIsYes, ANSWER.oneIsNo, ANSWER.other], assumed: ANSWER.oneIsYes });
+    rec.ask({ id: QUESTION.zeroOne, columnId: null, question: `${quoted(pending.zeroOne.map((p) => p.label))} ${s(pending.zeroOne.map((p) => p.label), "uses", "use")} 0 and 1 with no key. What do they mean?`, options: [ANSWER.oneIsYes, ANSWER.oneIsNo, ANSWER.other], assumed: ANSWER.oneIsYes });
   }
   if (pending.oneTwo.length > 0) {
     rec.ask({ id: QUESTION.oneTwo, columnId: null, question: `${quoted(pending.oneTwo)} ${s(pending.oneTwo, "uses", "use")} 1 and 2 with no key. What do they mean?`, options: [ANSWER.oneYesTwoNo, ANSWER.oneNoTwoYes, ANSWER.other], assumed: "Nothing was assumed. The tables will show 1 and 2 until you answer." });

@@ -68,6 +68,8 @@ export function asUnit(text: string): string | null {
   const lower = s.toLowerCase();
   // "M" and "F" stand for the sexes far more often than for metres and °F.
   if (/^(M|F|C|S|D|H|G|U)$/.test(s)) return null;
+  // "mM" is a concentration, not a length.
+  if (/^[mnpuµμ]M$/.test(s)) return s.replace(/^[uμ]/, "µ");
   for (const [re, name] of UNIT_PATTERNS) {
     if (re.test(lower)) return name === "$&" ? s.replace(/\s*\/\s*/g, "/").replace(/\bdl\b/i, "dL").replace(/\bml\b/i, "mL").replace(/μ/g, "µ") : name;
   }
@@ -112,12 +114,16 @@ export type NumberNote =
   | "doubtful"
   | "typing_slip"
   | "compound_time"
-  | "feet_inches";
+  | "feet_inches"
+  /** "1'" or "2°": a mark that is a unit only when the heading or other cells say so. */
+  | "stray_mark";
 
 export interface ParsedNumber {
   value: number;
   unit?: string;
   note: NumberNote;
+  /** The mark of a "stray_mark". */
+  mark?: string;
 }
 
 /** "1,890", "1,20,000" (Indian) and "1.234,5" (European) against "1,5". */
@@ -150,6 +156,10 @@ export function parseNumber(raw: string, decimalComma = false): ParsedNumber | n
   }
   const whole = digits(s, decimalComma);
   if (whole) return whole;
+
+  const marked = /^([-+]?[\d][\d,.]*)\s*(['"°º^~\\|!_;:]+)$/.exec(s);
+  const alone = marked ? digits(marked[1].replace(/[,.]+$/, ""), decimalComma) : null;
+  if (marked && alone) return { value: alone.value, note: "stray_mark", mark: marked[2] };
 
   // 5'4", 5 ft 4 in, 5 feet
   const height = /^(\d)\s*(?:'|ft\.?|feet|foot)\s*(?:(\d{1,2}(?:\.\d+)?)\s*(?:"|''|in\.?|inch|inches)?)?$/i.exec(s);

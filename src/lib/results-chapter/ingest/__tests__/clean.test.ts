@@ -188,8 +188,10 @@ describe("codes", () => {
 
   it("asks which sex is which, and says nothing false about 0/1", () => {
     const one = clean(column("Sex", repeat([1, 2, 2], 5)));
-    expect(one.questions[0]).toMatchObject({ id: "sex_codes:sex", assumed: "1 = Male, 2 = Female" });
-    expect(one.labels("sex")).toEqual(["Male", "Female"]);
+    expect(one.questions[0]).toMatchObject({ id: "sex_codes:sex", options: ["1 = Male, 2 = Female", "1 = Female, 2 = Male"] });
+    expect(one.questions[0].assumed).toContain("Nothing was assumed");
+    expect(one.labels("sex")).toEqual(["code 1", "code 2"]);
+    expect(one.unexplainedCodes).toEqual(["sex"]);
     const zero = clean(column("Gender", repeat([0, 1, 1], 5)));
     expect(zero.labels("gender")).toEqual(["code 0", "code 1"]);
   });

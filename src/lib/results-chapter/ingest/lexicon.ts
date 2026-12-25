@@ -64,7 +64,7 @@ export function cannotBeNegative(label: string): boolean {
 
 const has = (label: string, re: RegExp) => re.test(` ${headingWords(label)} `);
 
-export const isSexHeading = (l: string) => has(l, / (sex|gender) /) && !has(l, / (partner|intercourse|sexual|active|first|debut|baby|child|condom|unsafe|worker) /);
+export const isSexHeading = (l: string) => has(l, / (sex|gender) /) && !has(l, / (partner|intercourse|sexual|active|first|debut|baby|child|condom|unsafe|worker|early|risk|having|had|multiple|protected|unprotected|safe|education|during|frequency|anal|oral|transactional) /);
 export const isAgeHeading = (l: string) => has(l, / age /) && !has(l, / (gestation\w*|group|category|cat|grp|range|class) /);
 export const isGroupHeading = (l: string) => has(l, / (group|groups|grp|arm|arms|randomi[sz]ation number|random\w* number|treatment|intervention|allocation|randomi[sz]ation|randomi[sz]ed|cohort|case control|cases? controls?|exposure) /) && !has(l, / (age|blood|abo|ethnic|income|support|self help|peer|past|previous|history|before|after|other|duration|delay) /);
 export const isDateHeading = (l: string) => has(l, / (date|dates|dob|doa|dod|dos|doe|doi|do admission|d o a|d o b|d o d|d o s) /) && !has(l, / (days|up ?to date|age|duration) /);
@@ -75,9 +75,14 @@ export const isPressureHeading = (l: string) => has(l, / (bp|b p|blood pressure|
 export const isMeasureHeading = (l: string) =>
   has(
     // "Drug 2-4 month" says when, not how many.
-    l.replace(/\d+\s*(?:st|nd|rd|th)?\s*-?\s*(?:days?|weeks?|months?|mon|years?|hrs?|hours?|mins?|minutes)\b/gi, " "),
+    l.replace(/\d+\s*(?:st|nd|rd|th)?\s*-?\s*(?:days?|weeks?|months?|mon|years?|hrs?|hours?|mins?|minutes)\b/gi, " ").replace(/\bnumber(?=(of)?[a-z]{4})/gi, "number "),
     / (number|numbers|no|nos|num|n|count|counts|total|sum|score|scores|scale|points|duration|time|days?|weeks?|months?|years?|hrs?|hours?|mins?|minutes|length|size|volume|dose|dosage|level|levels|rate|los|stay|interval|age|parity|gravida|gravidity|para|children|siblings|pregnancies|abortions?|miscarriages|deliveries|births|episodes?|attacks?|visits?|times|frequency|members|household|persons|people|lesions|nodes|vessels|stents|grafts|units?|transfus\w*|cigarettes|packs?|pack years|gcs|apgar|vas|nrs|pain|bmi|weight|wt|height|ht|sofa|apache|qsofa|curb|cci|charlson|mews|news|index|ratio|mg|ml|cm|mm|kg|percent|%|pct|concentration|titer|titre|hb|wbc|creatinine|urea|bilirubin|albumin|potassium|sodium|crp|tsh|t3|t4|inr|temperature|temp|pulse|sbp|dbp|spo2) /,
-  ) && !has(l, / (group|groups|grp|category|categories|cat|categorized|categorised|class|classes|classification|type|grade|stage|quartile|tertile|level of education|education level|educational level|income level|coded|recode) /);
+  ) && !has(l, / (group|groups|grp|category|categories|cat|categorized|categorised|class|classes|classification|type|grade|stage|quartile|tertile|\d ?(gr|grp|groups?|cat|categories)|level of education|education level|educational level|income level|coded|recode) /);
+
+/** Measured amounts that never run 0, 1, 2 over a whole chart, and headings that name no amount at all. */
+export const isUnclearAmount = (l: string) =>
+  / (hb|h[a]?emoglobin|wbc|tlc|platelets?|creatinine|urea|bilirubin|albumin|potassium|sodium|crp|esr|tsh|hba1c|glucose|bmi|weight|wt|height|ht|temperature|temp|pulse|sbp|dbp|spo2|concentration|levels?|titer|titre) /.test(` ${headingWords(l)} `) ||
+  (/(^| )(number|no|nos|size|level|frequency)$/.test(headingWords(l)) && !/\b(family|household|sibship|litter|children|child\w*|pregnanc\w*|parity|abortions?|visits?)\b/.test(headingWords(l)));
 
 export const isOrdinalHeading = (l: string) =>
   has(l, / (grade|grades|grading|stage|staging|performance status|nyha|asa|killip|child|child pugh|ctp|severity|ecog|kps|mrs|rankin|class|ccs|mallampati|kellgren|kl|birads|bi rads|pirads|clavien|dindo|hurley|fitzpatrick|wagner|tnm|t stage|n stage|figo|rai|binet|quartile|tertile|quintile|likert|satisfaction|agreement|education|educational|literacy|socio ?economic|ses|kuppuswamy|age group|age category|agecat|age cat|age grp|bmi category|bmi cat|bmi group|cdr|mmrc|gold) |^ (c|p|yp)?[tnm] ?(stage|status|category|classification)? $/) &&
@@ -93,8 +98,8 @@ export const isNominalHeading = (l: string) =>
 /** -1 for a "no" word, 1 for a "yes" word, 0 for anything else. */
 export function yesNo(text: string): -1 | 0 | 1 {
   const t = plain(text).toLowerCase().replace(/[.!]+$/, "").replace(/\s*\(\s*([+-])\s*\)$/, "$1");
-  if (/^(y|yes|yess|yea|ye|yes\+|\+|\+ve|\+ ve|ve\+|positive|positve|postive|pos|present|presnt|true|done|t|checked|✓|√|✔)$/.test(t)) return 1;
-  if (/^(n|no|noo|not|-|-ve|- ve|ve-|negative|negetive|neg|absent|abscent|absnt|nil|nill|none|false|f|0|not present|unchecked|✗|✕|×)$/.test(t)) return t === "0" ? 0 : -1;
+  if (/^(y+|ye+s+|yea|ye|yes\+|\+|\+ve|\+ ve|ve\+|positive|positve|postive|pos|present|presnt|true|done|t|checked|✓|√|✔)$/.test(t)) return 1;
+  if (/^(n+|no+|not|-|-ve|- ve|ve-|negative|negetive|neg|absent|abscent|absnt|nil|nill|none|false|f|0|not present|unchecked|✗|✕|×)$/.test(t)) return t === "0" ? 0 : -1;
   return 0;
 }
 
@@ -138,8 +143,11 @@ const SCALES: RegExp[][] = [
   [/^under ?-?weight$/, /^(normal|normal weight|healthy|healthy weight)$/, /^over ?-?weight$/, /^(obese|obesity)$/, /^(morbid(ly)? obes\w+|severe(ly)? obes\w+)$/],
   [/^(well|well differentiated)$/, /^(moderate|moderately|moderately differentiated|mod)$/, /^(poor|poorly|poorly differentiated)$/, /^undifferentiated$/],
   [/^(neg|negative|nil|absent|-|0)$/, /^(trace|tr|\+\/-|scanty)$/, /^(\+|1\+|\+1)$/, /^(\+\+|2\+|\+2)$/, /^(\+\+\+|3\+|\+3)$/, /^(\+\+\+\+|4\+|\+4)$/],
+  [/^(cr|complete (response|remission))$/, /^(pr|partial (response|remission))$/, /^(sd|stable( disease)?)$/, /^(pd|progress\w*( disease)?)$/],
   [/^(pre-?op\w*|baseline|before|pre|pre ?test)$/, /^(intra ?-?op\w*|during)$/, /^(post-?op\w*|after|post|post ?test|follow ?-?up)$/],
 ];
+
+const NTH = ["first", "second", "third", "fourth", "fifth", "sixth"];
 
 /** A rank for each label when together they form a recognised order, else null. */
 export function ordinalRanks(labels: string[], least = 3): number[] | null {
@@ -160,6 +168,12 @@ export function ordinalRanks(labels: string[], least = 3): number[] | null {
     return (ROMAN[m[1]] ?? Number(m[1])) + (m[2] ? (m[2].charCodeAt(0) - 96) / 10 : 0);
   });
   const prefix = new Set(words.map((w) => /^[a-z]*?(?=[\s.-]*(0|i{1,3}|iv|vi?|\d)\b)/.exec(w)?.[0] ?? ""));
+  // 1st, 2nd, 3rd line; first, second, third
+  const nth = words.map((w) => /^(\d{1,2})(?:st|nd|rd|th)\b\s*(.*)$/.exec(w) ?? /^(first|second|third|fourth|fifth|sixth)\b\s*(.*)$/.exec(w));
+  if (nth.every((m) => m !== null) && new Set(nth.map((m) => m?.[2])).size === 1) {
+    const at = nth.map((m) => Number(m?.[1]) || NTH.indexOf(m?.[1] ?? "") + 1);
+    if (new Set(at).size === at.length) return at;
+  }
   if (staged.every((x) => !Number.isNaN(x)) && new Set(staged).size === staged.length && prefix.size <= 2 && words.some((w) => /[ivx]|grade|stage|class|^[a-z]{1,2}\d/.test(w))) return staged;
   // Number bands: <20, 20-29, >=45, up to 5 years
   const open = words.some((w) => /or more|and above|above|\d\s*\+|^[>≥<≤]/.test(w));
@@ -169,7 +183,7 @@ export function ordinalRanks(labels: string[], least = 3): number[] | null {
     if (range) return Number(range[1]);
     const less = /^(?:<=?|≤|less than|below|under|up ?to|upto)\s*=?\s*(\d+(?:\.\d+)?)/.exec(s);
     if (less) return Number(less[1]) - 1e6;
-    const more = /^(?:>=?|≥|more than|above|over|greater than)\s*=?\s*(\d+(?:\.\d+)?)/.exec(s) ?? /^(\d+(?:\.\d+)?)\s*(?:\+|and above|and more|or more|& above|above)$/.exec(s);
+    const more = /^(?:>=?|≥|more than|above|over|greater than)\s*=?\s*(\d+(?:\.\d+)?)/.exec(s) ?? /^(\d+(?:\.\d+)?)\s*(?:\+|[~〜-]|and above|and more|or more|& above|above)$/.exec(s);
     if (more) return Number(more[1]) + 0.5;
     // "0, 1, 2, 3 or more"
     if (open && /^\d{1,3}$/.test(s)) return Number(s);

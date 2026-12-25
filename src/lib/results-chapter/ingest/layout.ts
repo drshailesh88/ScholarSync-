@@ -4,7 +4,7 @@
  */
 import type { Cell } from "../types";
 import type { ColumnInfo, MergedRange, ReadSheet } from "./meta";
-import { parseKey, splitHeadingKey, type Key } from "./legend";
+import { parseKey, splitHeadingKey, type Key, keyOfLines, parseEntry, sideKey } from "./legend";
 import { cellText, columnLetter, count, plain, quantile, squash } from "./text";
 import { asUnit, isMissingText, isTimeUnit, ISO_DATE, parseDate, parseNumber, parsePair } from "./values";
 
@@ -132,7 +132,7 @@ export function splitUnit(label: string): { label: string; unit?: string } {
 }
 
 export function tidyHeading(raw: string): string {
-  return plain(raw.replace(/_+/g, " ")).replace(/^[\s:;,.*-]+|[\s:;,*-]+$/g, "");
+  return plain(raw.replace(/_+/g, " ").replace(/^\s*[\u2460-\u2473]\s*/, "").replace(/\s*[=+]\s*[A-Z]{1,2}\d+[A-Z\d/*^:+()-]*[a-z]?\s*$/, "")).replace(/^[\s:;,.*-]+|[\s:;,*-]+$/g, "");
 }
 
 interface Heading {
@@ -141,12 +141,18 @@ interface Heading {
   key: Key | null;
 }
 
+/** "Female:1". "1. Treatment" is a section, not a key. */
+const isKeyEntry = (t: string) => /[:=]/.test(t) && parseEntry(t) !== null;
+
 /** Joins stacked headings; a wide heading covers the columns beneath it. */
-function readHeadings(sheet: ReadSheet, headingRows: number[], from: number, to: number): Heading[] {
+function readHeadings(sheet: ReadSheet, headingRows: number[], main: number, from: number, to: number): Heading[] {
   const merges = sheet.meta?.merges ?? [];
   const mergeAt = (r: number, c: number): MergedRange | undefined => merges.find((m) => m.top <= r && m.bottom >= r && m.left <= c && m.right >= c);
+  // "Female:1" over "Male:2" under a heading is its key.
+  const listed = Array.from({ length: to }, (_, c) => (isBlank(sheet.rows[main]?.[c]) ? null : keyOfLines(headingRows.filter((r) => r > main).map((r) => cellText(sheet.rows[r][c])).filter((t) => t !== ""))));
+  const at = (r: number, c: number): Cell => (r > main && listed[c] ? null : (sheet.rows[r][c] ?? null));
   const kinds = headingRows.map((r): "label" | "unit" | "key" | "range" => {
-    const cells = sheet.rows[r].slice(from, to).map(cellText).filter((t) => t !== "");
+    const cells = sheet.rows[r].map((_, c) => cellText(at(r, c))).slice(from, to).filter((t) => t !== "");
     if (r === headingRows[0] || cells.length === 0) return "label";
     if (cells.filter((t) => asUnit(t)).length >= cells.length * 0.6) return "unit";
     if (cells.filter((t) => parseKey(t)).length >= cells.length * 0.5) return "key";
@@ -154,9 +160,9 @@ function readHeadings(sheet: ReadSheet, headingRows: number[], from: number, to:
     return "label";
   });
   const parts: { text: string; top: number; left: number }[][] = Array.from({ length: to }, () => []);
-  const out: Heading[] = Array.from({ length: to }, () => ({ heading: "", key: null }));
+  const out: Heading[] = Array.from({ length: to }, (_, c) => ({ heading: "", key: listed[c] }));
   headingRows.forEach((r, i) => {
-    const row = sheet.rows[r];
+    const row = sheet.rows[r].map((_, c) => at(r, c));
     if (kinds[i] !== "label") {
       for (let c = from; c < to; c++) {
         const t = cellText(row[c]);
@@ -297,7 +303,10 @@ export function readTable(sheet: ReadSheet, keep: KeepRow = () => false): Table 
   // Two empty rows part a side table or a note from the headings.
   const cutOff = (i: number, to: number) => fills.slice(i, to).some((n, k, f) => n === 0 && f[k + 1] === 0);
   const near = top.filter((i) => !cutOff(i, start as number));
-  const heads = near.some((i) => fills[i] >= 3) ? near : top;
+  const block = near.some((i) => fills[i] >= 3) ? near : top;
+  // Lines of a key are not the headings, however full they are.
+  const isKeyLine = (i: number) => fills[i] >= 2 && all[i].filter((v) => !isBlank(v) && isKeyEntry(cellText(v))).length >= fills[i] * 0.6;
+  const heads = block.some((i) => !isKeyLine(i)) ? block.filter((i) => !isKeyLine(i)) : block;
   const main = heads.reduce<number>((best, i) => (best < 0 || fills[i] >= fills[best] ? i : best), -1);
   const headed = main >= 0;
   const merges = sheet.meta?.merges ?? [];
@@ -321,7 +330,7 @@ export function readTable(sheet: ReadSheet, keep: KeepRow = () => false): Table 
         note(i, "title_row", `Row ${i + 1} is a title above the table, not a patient, so it was left out.`, sectionText(i));
         outside.push(all[i]);
       } else headingRows.push(i);
-    } else if (fills[i] === 1 && fills[main] > 2 && !parseKey(sectionText(i)) && isBlank(all[main][at + 1]) === false) sections.push({ row: i, text: sectionText(i) });
+    } else if (fills[i] === 1 && fills[main] > 2 && !parseKey(sectionText(i)) && !isKeyEntry(sectionText(i)) && isBlank(all[main][at + 1]) === false) sections.push({ row: i, text: sectionText(i) });
     else headingRows.push(i);
   }
   if (headingRows.length > 1) note(null, "stacked_headings", `The headings take up ${headingRows.length} rows (${headingRows.map((r) => r + 1).join(", ")}); they were joined into one heading per column.`);
@@ -358,7 +367,7 @@ export function readTable(sheet: ReadSheet, keep: KeepRow = () => false): Table 
     return false;
   });
   const inTable = (c: number) => kept.some(([a, b]) => c >= a && c < b);
-  const headings = headingRows.length ? readHeadings(sheet, headingRows, 0, width) : [];
+  const headings = headingRows.length ? readHeadings(sheet, headingRows, main, 0, width) : [];
   const indexes = Array.from({ length: width }, (_, c) => c).filter((c) => inTable(c));
 
   // ── Patient rows ─────────────────────────────────────────────────────────
@@ -521,7 +530,15 @@ export function readTable(sheet: ReadSheet, keep: KeepRow = () => false): Table 
 
   // Drop columns with nothing in them, and stray notes with no heading.
   const drop = new Set<number>();
+  const side = headed && !keep("side_key", -1) ? sideKey(columns.map((c) => ({ unnamed: c.unnamed, keyed: c.key !== null || Boolean(c.info?.values) })), rows.map((r) => r.cells)) : null;
+  if (side) {
+    const { key, of, at } = side;
+    columns = columns.map((c, k) => (k === of ? { ...c, key } : c));
+    at.forEach((k) => drop.add(k));
+    note(null, "side_key", `The small key typed beside the patients (${[...key].map(([k, v]) => `${k} = ${v}`).join(", ")}) was used for "${columns[of].label}", the only column with those codes. Please confirm.`, null, true);
+  }
   columns.forEach((col, k) => {
+    if (drop.has(k)) return;
     const filled = rows.reduce((n, r) => n + (isBlank(r.cells[k]) ? 0 : 1), 0);
     if (filled === 0) {
       drop.add(k);

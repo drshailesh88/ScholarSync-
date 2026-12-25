@@ -1,11 +1,12 @@
 /** Choosing the patient sheet, and putting together sheets that belong together. */
 import type { Cell } from "../types";
-import { collectKeys, parseKey, type Key } from "./legend";
+import { collectKeys, parseKey, type Key, type NamedKey } from "./legend";
 import { readTable, type KeepRow, type Table, type TableColumn, type TableRow } from "./layout";
-import { yesNo, sexWord, isSexHeading, isGroupHeading } from "./lexicon";
+import { headingWords, yesNo, sexWord, isSexHeading, isGroupHeading } from "./lexicon";
 import { IngestError, type ReadWorkbook } from "./meta";
 import type { Recorder } from "./recorder";
-import { cellText, list, squash } from "./text";
+import { cellText, count, list, squash } from "./text";
+import { isMissingText } from "./values";
 
 const PATIENT_SHEET = /master|chart|data|raw|patient|cases?|subject|participant|respon/i;
 const OTHER_SHEET = /code ?book|\bkey\b|\bcodes?\b|coding|legend|dictionary|variables?|labels?|abbrev|read ?me|information|notes?\b|description/i;
@@ -15,6 +16,25 @@ export const SHEET_QUESTION = { choice: "sheet_choice", stack: "stack_sheets", j
 
 const filled = (t: Table) => t.rows.reduce((n, r) => n + r.cells.filter((v) => v !== null).length, 0);
 const nameOf = (c: TableColumn) => squash(c.heading || c.label) || squash(c.label);
+
+/** Headings that only a table of results has. */
+const RESULT_HEADING = /^(auc|fpr|tpr|threshold|cut ?off|sensitivity|specificity|ppv|npv|ppv|p|p[ -]?(value|delong|mannwhitney).*|pr\(.*|q|fdr.*|bonferroni.*|ci|ci ?95|95 ?% ?ci|ci[ -](low|high|lower|upper).*|lower|upper|ll|ul|hr|or|rr|odds ratio|hazard ratio|coef(ficient)?|estimate|beta|se|std error|standard error|mean.*|median.*|sd|std.*|iqr|n|count|freq(uency)?|percent(age)?|%|chi.*|t|z|f|df|statistic|model|comparison|variable|marker|protein|gene|fold ?change.*|net ?benefit.*|predicted.*|observed.*|.*[_ ](p|auc|sd|mean|nr|r|n))$/i;
+const CLINICAL = /\b(age|sex|gender|bmi|height|weight|diagnosis|stage|grade|treatment|group|outcome|smoking|smoker|diabetes|dm|htn|hypertension|hb|hemoglobin|haemoglobin|sbp|dbp|admission|discharge|surgery|parity|occupation|religion|education|residence|comorbidit\w*|symptoms?|duration|response|survival)\b/;
+
+const isResults = (t: Table) => {
+  const names = t.columns.filter((c) => !c.unnamed);
+  return names.length >= 3 && names.filter((c) => RESULT_HEADING.test(c.label.trim())).length >= names.length * 0.4 && !t.columns.some((c, i) => LINK.test(headingWords(c.label)) && isUnique(t, i));
+};
+const isUnique = (t: Table, i: number) => {
+  const vs = t.rows.map((r) => cellText(r.cells[i])).filter(Boolean);
+  return vs.length >= t.rows.length * 0.9 && new Set(vs).size === vs.length;
+};
+/** One column per patient (S001, S002, S003…): its headings are patients, not variables. */
+const isTurned = (t: Table) => {
+  const stems = t.columns.map((c) => squash(c.heading || c.label)).filter((n) => /\d/.test(n)).map((n) => n.replace(/\d+/g, "#"));
+  const usual = Math.max(0, ...[...count(stems).values()]);
+  return t.columns.length >= 8 && t.rows.length < t.columns.length && usual >= t.columns.length * 0.7;
+};
 
 /** How much a sheet looks like the list of patients. */
 function weight(t: Table, others: Table[]): number {
@@ -27,9 +47,15 @@ function weight(t: Table, others: Table[]): number {
   if (t === others[0]) w *= 1.2;
   if (t.hidden) w *= 0.1;
   if (!t.headed) w *= 0.5;
+  if (isResults(t)) w *= 0.2;
+  if (t.columns.length === 1) w *= 0.1;
+  if (isTurned(t)) w *= 0.3;
+  // One row per patient, with a number for each and the usual clinical facts.
+  if (t.rows.length >= 5 && t.columns.some((c, i) => i < 4 && LINK.test(headingWords(c.label)) && isUnique(t, i))) w *= 1.3;
+  if (t.columns.filter((c) => CLINICAL.test(headingWords(c.label))).length >= 2) w *= 1.5;
   // A codebook lists the headings of another sheet down its first columns.
   for (const o of others) {
-    if (o === t || o.columns.length < 5) continue;
+    if (o === t || o.columns.length < 5 || isTurned(o)) continue;
     const names = new Set(o.columns.map(nameOf));
     const hits = new Set<string>();
     for (const r of t.rows) for (const v of r.cells.slice(0, 3)) if (typeof v === "string" && names.has(squash(v))) hits.add(squash(v));
@@ -230,6 +256,49 @@ export function chooseTable(book: ReadWorkbook, wanted: string | undefined, rec:
 export interface FoundKeys {
   key: Key | null;
   description?: string;
+  /** The key was written under this other name, so the match is a guess. */
+  guessedFrom?: string;
+}
+
+/** Words that many headings share. */
+const WEAK = /^(type|types|status|group|grade|score|category|level|total|value|number|date|time|duration|cells?|patients?|cases?|with|from|name)$/;
+
+/** Keys whose name is no heading: "Observer #1 & #2" for Observer #1A to #2B, "Fluid type" for Specimen type. */
+function matchLoose(table: Table, out: FoundKeys[], loose: NamedKey[]): void {
+  const words = (s: string) => headingWords(s).split(" ").filter((w) => w.length >= 4 && !/\d/.test(w)).map((w) => w.replace(/s$/, ""));
+  const fits = (i: number, key: Key) => {
+    if (out[i].key || table.columns[i].info?.values) return false;
+    const seen = [...new Set(table.rows.map((r) => cellText(r.cells[i])).filter((t) => t !== "" && !isMissingText(t)))];
+    // With only two codes many keys would fit.
+    return key.size >= 3 && seen.length >= 3 && seen.length >= key.size * 0.6 && seen.every((s) => key.has(s));
+  };
+  const left = loose.filter((k) => k.key.size >= 3);
+  const put = (pick: (i: number, k: NamedKey) => boolean, guess: boolean) => {
+    table.columns.forEach((_, i) => {
+      const hits = left.filter((k) => fits(i, k.key) && pick(i, k));
+      if (hits.length === 1) out[i] = { ...out[i], key: hits[0].key, ...(guess ? { guessedFrom: hits[0].name } : {}) };
+    });
+  };
+  const shared = (i: number, k: NamedKey) => words(table.columns[i].label).filter((w) => words(k.name).includes(w));
+  put((i, k) => shared(i, k).some((w) => !WEAK.test(w)), false);
+  put((i, k) => shared(i, k).length > 0, true);
+  // The same unusual run of codes (0 to 5) as a key that already serves other columns.
+  put((i, k) => k.key.size >= 5 && new Set(table.rows.map((r) => cellText(r.cells[i])).filter(Boolean)).size === k.key.size, true);
+}
+
+/** A sheet that explains the columns, as against one that holds results under the same names. */
+function isCodebook(sheet: { name: string; rows: Cell[][] }, headings: Map<string, number>): boolean {
+  if (OTHER_SHEET.test(sheet.name)) return true;
+  const named = new Set<string>();
+  let explained = 0;
+  for (const row of sheet.rows) {
+    const cells = row.map((v) => ({ v, t: cellText(v) })).filter((c) => c.t !== "");
+    const at = cells.findIndex((c, i) => i < 3 && typeof c.v === "string" && headings.has(squash(c.t)));
+    if (at < 0) continue;
+    named.add(squash(cells[at].t));
+    if (cells.slice(at + 1).some((c) => typeof c.v === "string" && /\p{L}{3}/u.test(c.t) && !headings.has(squash(c.t)))) explained++;
+  }
+  return named.size >= Math.max(3, headings.size * 0.25) && explained >= named.size * 0.5;
 }
 
 /** Finds the key of each column in the notes around the table and on other sheets. */
@@ -242,13 +311,25 @@ export function findKeys(book: ReadWorkbook, chosen: Chosen): FoundKeys[] {
   const out: FoundKeys[] = table.columns.map((c) => ({ key: c.key }));
   // Another sheet of patients under the same headings is not a key.
   const isData = (rows: Cell[][]) => rows.slice(0, 8).some((r, i) => rows.length - i > 12 && r.filter((v) => typeof v === "string" && names.has(squash(v))).length >= Math.max(3, table.columns.length * 0.4));
-  const outside = [...table.outside, ...book.sheets.filter((s) => !used.includes(s.name) && s.rows.length <= 3000 && !isData(s.rows)).flatMap((s) => [...s.rows, [] as Cell[]])];
-  for (const k of collectKeys(outside, (t) => names.has(squash(t)) || names.has(squash(t.replace(/\([^)]*\)/g, ""))))) {
+  const others = book.sheets.filter((s) => !used.includes(s.name) && s.rows.length <= 3000 && !isData(s.rows));
+  const books = others.filter((s) => isCodebook(s, names));
+  // Any other sheet may hold a key, but a table of results explains nothing.
+  const plainSheets = others.filter((s) => !books.includes(s)).filter((s) => {
+    const t = readTable(s);
+    return !t || !(isResults(t) || isTurned(t) || (t.headed && t.rows.length >= 5 && t.columns.length >= 5));
+  });
+  const flat = (sheets: { rows: Cell[][] }[]) => sheets.flatMap((s) => [...s.rows, [] as Cell[]]);
+  const isHeading = (t: string) => names.has(squash(t)) || names.has(squash(t.replace(/\([^)]*\)/g, "")));
+  const loose: NamedKey[] = [];
+  const found = [...collectKeys([...table.outside, [], ...flat(books)], isHeading), ...collectKeys(flat(plainSheets), isHeading).map((k): NamedKey => ({ name: k.name, key: k.key }))];
+  for (const k of found) {
+    if (!isHeading(k.name)) loose.push(k);
     const at = names.get(squash(k.name)) ?? names.get(squash(k.name.replace(/\([^)]*\)/g, "")));
     if (at === undefined) continue;
     if (k.key.size > 0 && !out[at].key) out[at].key = k.key;
     if (k.description && !out[at].description) out[at].description = k.description;
   }
+  matchLoose(table, out, loose);
   // A key that names no column: "1=Male, 2=Female" or "0=No, 1=Yes" says enough.
   for (const row of table.outside) {
     for (const v of row) {

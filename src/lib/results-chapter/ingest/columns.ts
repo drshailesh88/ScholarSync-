@@ -12,6 +12,7 @@ import {
   isGroupHeading,
   isMeasureHeading,
   isNominalHeading,
+  isUnclearAmount,
   isOrdinalHeading,
   isPressureHeading,
   isSexHeading,
@@ -59,7 +60,11 @@ export interface ColumnInput {
   unnamed: boolean;
   /** One of a run of like questions (Q1, Q2, Q3…). */
   series: boolean;
+  /** The run is rated on one long scale such as 0 to 10, so all its columns are scores. */
+  scored?: boolean;
   forcedKind?: ColumnKind;
+  /** The user has said what the codes mean, so there is nothing to ask. */
+  named: boolean;
 }
 
 export interface TypedColumn {
@@ -69,14 +74,16 @@ export interface TypedColumn {
 
 /** Columns that share a question, so the user is asked once. */
 export interface Pending {
-  zeroOne: string[];
+  zeroOne: { id: string; label: string }[];
   oneTwo: string[];
   codes: string[];
   blankNo: string[];
   similar: string[];
   dates: string[];
+  /** Ids of columns whose codes were given names nobody confirmed. */
+  assumed: Set<string>;
 }
-export const newPending = (): Pending => ({ zeroOne: [], oneTwo: [], codes: [], blankNo: [], similar: [], dates: [] });
+export const newPending = (): Pending => ({ zeroOne: [], oneTwo: [], codes: [], blankNo: [], similar: [], dates: [], assumed: new Set() });
 
 export interface Context {
   rec: Recorder;
@@ -92,6 +99,9 @@ export const QUESTION = {
   similar: "similar_spellings",
   dates: "date_order",
   sex: "sex_codes",
+  /** Followed by ":" and the column id when it is about one column. */
+  opposite: "codes_opposite",
+  visits: "visit_rows",
 } as const;
 
 export const ANSWER = {
@@ -100,6 +110,9 @@ export const ANSWER = {
   oneYesTwoNo: "1 = Yes, 2 = No",
   oneNoTwoYes: "1 = No, 2 = Yes",
   other: "They mean something else",
+  wide: "Repeat visits: put each patient on one row, with a column for each visit",
+  long: "Repeat visits: keep one row for each visit",
+  strangers: "Each row is a different patient",
   categories: "They are categories",
   amounts: "They are amounts or scores",
   blankNo: "Blank means No",
@@ -156,6 +169,7 @@ export function typeColumn(input: ColumnInput, ctx: Context): TypedColumn[] {
   if (isDateColumn(input, cells)) return [dateColumn(input, cells, ctx)];
   if (isPairColumn(input, cells)) return pressureColumns(input, cells, ctx);
   if (ticks) return [tickedColumn(input, cells, ctx)];
+  if (onlyOnes(input, cells)) return [onesColumn(input, cells, ctx)];
   if (isId(input, cells)) return [textColumn(input, cells, "id")];
   const sex = sexColumn(input, cells, ctx);
   if (sex) return [sex];
@@ -176,7 +190,7 @@ function textColumn(input: ColumnInput, cells: Value[], kind: "text" | "id"): Ty
 
 // ── Identifiers and row numbers ────────────────────────────────────────────
 
-const ID_HEADING = /^((s|sr|sl|ser|serial|case|patients?|pt|study|subject|participants?|record|sample|enrol\w*|questionnaire|respondent|anonymi[sz]ed record|nih sample|client|household|house hold|hh|family|sub|unique|random\w*|cow|animal|mouse|rat) ?)?(no|nos|number|num|id|code|ids|identifier|#)$|^(code number|serial|serials|id no|id number|id code|sampling id|sample id no|sno|slno|srno|snо|sn|s n|casenum|case|patients?|pt|pat|subject|participants?|subjectid|patientid|studyid|studynumber|n|cn|id|record|uid|index|key|seq|sequence)$/;
+const ID_HEADING = /^((s|sr|sl|ser|serial|si|case|patients?|pt|study|subject|participants?|record|sample|enrol\w*|questionnaire|respondent|anonymi[sz]ed record|nih sample|client|household|house hold|hh|family|sub|unique|random\w*|cow|animal|mouse|rat) ?)?(no|nos|number|num|id|code|ids|identifier|#)$|^(code number|serial|serials|id no|id number|id code|sampling id|sample id no|sno|slno|srno|snо|sn|s n|casenum|case|patients?|pt|pat|subject|participants?|subjectid|patientid|studyid|studynumber|n|cn|id|record|uid|index|key|seq|sequence)$/;
 
 function isId(input: ColumnInput, cells: Value[]): boolean {
   if (input.key || input.info?.values) return false;
@@ -184,7 +198,7 @@ function isId(input: ColumnInput, cells: Value[]): boolean {
   const distinct = new Set(values).size;
   if (values.length < 3 || distinct < 3) return false;
   const h = headingWords(input.label).replace(/^q ?\d+ (?=\S)/, "") || (input.label.includes("#") ? "no" : "");
-  const headed = ID_HEADING.test(h) || /^(study|patient|subject|participant|record|sample|case|enrol\w*) .{0,12}\b(id|no|number|code)$/.test(h) || /^(questionnaire|sample) (number|no|id|code)$/.test(h);
+  const headed = ID_HEADING.test(h) || /^(study|patient|subject|participant|record|sample|case|enrol\w*) .{0,12}\b(id|no|number|code)( assigned)?$/.test(h) || h === "n0" || /^(questionnaire|sample) (number|no|id|code)$/.test(h);
   if (values.some((v) => typeof v === "number" && !isInt(v))) return false;
   const numbers = values.filter((v): v is number => typeof v === "number" && isInt(v));
   const allInts = numbers.length === values.length;
@@ -194,6 +208,8 @@ function isId(input: ColumnInput, cells: Value[]): boolean {
     if (allInts) return unique || distinct >= Math.max(8, values.length * 0.1);
     return distinct >= values.length * 0.3 || distinct > 20;
   }
+  // 005, 009, 010: nobody writes an amount like that.
+  if (unique && values.length >= 8 && values.some((v) => /^0\d+$/.test(String(v))) && values.every((v) => typeof v === "string" && /^\d{3,}$/.test(v) && v.length === String(values[0]).length)) return true;
   if (!allInts) return unique && values.length >= 8 && values.every((v) => typeof v === "string" && v.length <= 24 && !/\s\S+\s/.test(v) && /\d/.test(v)) && new Set(values.map((v) => String(v).replace(/\d+/g, "#"))).size <= Math.max(2, values.length * 0.1) && values.filter((v) => parseNumber(String(v)) !== null).length === 0;
   const steps = numbers.slice(1).map((x, i) => x - numbers[i]);
   const counting = steps.filter((s) => s === 1).length;
@@ -337,6 +353,26 @@ function tickedColumn(input: ColumnInput, cells: Value[], ctx: Context): TypedCo
   return base({ ...input, unit: undefined }, "binary", values, { levels: [low, high].map((v) => ({ value: v, label: v })) });
 }
 
+/** Only the number 1 is typed, for the patients who had it, and the other cells are empty. */
+function onlyOnes(input: ColumnInput, cells: Value[]): boolean {
+  const values = present(cells);
+  // "NA" or "-" says the answer is missing, and so does a gap in a column of nearly all 1.
+  if (cells.some((v, i) => v === null && cellText(input.cells[i]) !== "") || values.length > cells.length * 0.8) return false;
+  if (cells.length < 10 || values.length === cells.length || values.some((v) => v !== 1 && v !== "1")) return false;
+  if (input.key || input.unit || input.info?.values?.length) return false;
+  return ![isMeasureHeading, isNominalHeading, isGroupHeading, isSexHeading, isAgeHeading].some((is) => is(input.label));
+}
+
+function onesColumn(input: ColumnInput, cells: Value[], ctx: Context): TypedColumn {
+  const { rec, pending } = ctx;
+  if (!input.named) pending.blankNo.push(input.label);
+  const blanks = cells.filter((v) => v === null).length;
+  const fill =
+    rec.answer(QUESTION.blankNo) !== ANSWER.blankMissing &&
+    rec.change({ rule: "blank_means_no", at: null, columnId: input.id, before: null, after: 0, reason: `Only 1 is ever typed here, so 1 was taken to mean "Yes" and the ${blanks} blank cells to mean "No" (0). Please confirm.`, needsReview: true });
+  return base({ ...input, unit: undefined }, "binary", cells.map((v) => (v === null ? (fill ? 0 : null) : 1)), { levels: [{ value: 0, label: "No" }, { value: 1, label: "Yes" }] });
+}
+
 // ── Sex and yes/no ─────────────────────────────────────────────────────────
 
 function sexColumn(input: ColumnInput, cells: Value[], ctx: Context): TypedColumn | null {
@@ -379,16 +415,24 @@ function sexColumn(input: ColumnInput, cells: Value[], ctx: Context): TypedColum
     const firstIsMale = (Number(told[1]) === low) === (told[2].toLowerCase() === "male");
     return base({ ...input, unit: undefined }, "binary", numbers, { levels: (firstIsMale ? ["Male", "Female"] : ["Female", "Male"]).map((label, k) => ({ value: low + k, label })) });
   }
+  // "Female gender" with 0 and 1 answers yes or no to its own heading.
+  const heading = headingWords(input.label).split(" ").map((w) => (w.length > 1 ? sexWord(w) : null)).filter((w) => w === "Male" || w === "Female");
+  if (low === 0 && new Set(heading).size === 1 && !input.named) {
+    const [one, zero] = heading[0] === "Male" ? ["Male", "Female"] : ["Female", "Male"];
+    if (rec.change({ rule: "sex_in_heading", at: null, columnId: input.id, before: null, after: `1 = ${one}`, needsReview: true, reason: `The heading "${input.label}" names one sex, so 1 was taken to mean ${one} and 0 to mean ${zero}. Please confirm.` })) {
+      return base({ ...input, unit: undefined }, "binary", numbers, { levels: [{ value: 0, label: zero }, { value: 1, label: one }] });
+    }
+  }
   const options = [`${low} = Male, ${low + 1} = Female`, `${low} = Female, ${low + 1} = Male`];
-  // 1 = male, 2 = female is the usual code; 0/1 has no such custom.
-  const reply = rec.ask({
+  // 1 = male, 2 = female is common, but a wrong guess would turn every result round.
+  const reply = input.named ? undefined : rec.ask({
     id: `${QUESTION.sex}:${input.id}`,
     columnId: input.id,
     question: `"${input.label}" uses the codes ${low} and ${low + 1} with no key. Which is which?`,
     options,
-    assumed: low === 1 ? options[0] : `Nothing was assumed. The tables will say "code 0" and "code 1" until you answer.`,
+    assumed: `Nothing was assumed. The tables will say "code ${low}" and "code ${low + 1}" until you answer.`,
   });
-  const labels = reply === options[1] ? ["Female", "Male"] : reply === options[0] || low === 1 ? ["Male", "Female"] : [`code 0`, `code 1`];
+  const labels = reply === options[1] ? ["Female", "Male"] : reply === options[0] ? ["Male", "Female"] : [`code ${low}`, `code ${low + 1}`];
   return base({ ...input, unit: undefined }, "binary", numbers, { levels: labels.map((label, k) => ({ value: low + k, label })) });
 }
 
@@ -435,6 +479,8 @@ function yesNoColumn(input: ColumnInput, cells: Value[], ctx: Context): TypedCol
 function isCodeList(values: (string | number)[]): boolean {
   const lists = values.filter((v) => typeof v === "string" && /^\d{1,2}(\s*[,&;+/]\s*\d{1,2})+$/.test(v)) as string[];
   if (lists.length === 0) return false;
+  // Two or three odd cells do not make a list of a column of many different amounts.
+  if (lists.length <= values.length * 0.01 && new Set(values).size > 20) return false;
   if (lists.some((v) => v.split(/[,&;+/]/).length > 2 && !/^\d{1,3}(,\d{2,3})*,\d{3}$/.test(v))) return true;
   if (lists.some((v) => /[&;+]/.test(v))) return true;
   const rising = lists.filter((v) => { const [a, b] = v.split(/[,/]/).map(Number); return a < b && b <= 15; }).length;
@@ -466,6 +512,9 @@ function isNumeric(input: ColumnInput, cells: Value[]): boolean {
   if (limits.length === values.length && new Set(limits).size <= 4) return false;
   // "<0.5 L", "0.5-0.99 L", ">=1.0 L".
   if (ranges > 0 && limits.length + ranges >= values.length * 0.95 && new Set(values).size <= 8) return false;
+  // 0 for "none" beside "2/day for 3 years", "occasionally", "10 years"…
+  const unread = values.filter((v): v is string => typeof v === "string" && !reads(v, comma) && !isNil(v) && trailingWord(v) === null);
+  if (new Set(unread).size >= 3 && values.some((v) => String(v) === "0") && unread.length > values.filter((v) => String(v) !== "0").length * 0.5) return false;
   // "1" typed for Yes among Yes, No and Unsure.
   const plainWords = texts.filter((t) => !/\d/.test(t));
   if (new Set(values.filter((v) => typeof v === "number")).size === 1 && plainWords.length >= 3 && plainWords.some((t) => yesNo(t) !== 0 && !isNil(t))) return false;
@@ -477,6 +526,17 @@ function isNumeric(input: ColumnInput, cells: Value[]): boolean {
   const rest = new Set(values.filter((v) => !reads(v, comma)).map((v) => String(v).toLowerCase()));
   const numbers = new Set(values.filter((v) => reads(v, comma)));
   return ok >= values.length * 0.5 && rest.size <= 3 && numbers.size >= 10 && numbers.size > rest.size * 4;
+}
+
+const LENGTH_HEADING = /\b(height|ht|length|stature|tall|size|diameter|depth|distance|width|circumference|girth)\b/;
+
+/** Whether the heading speaks of what the unit measures: "Duration" and hours, "Weight" and kg. */
+function unitFits(label: string, unit: string): boolean {
+  const h = headingWords(label);
+  if (isTimeUnit(unit) || unit === "seconds" || unit === "ms") return /\b(age|duration|time|stay|los|since|period|follow ?up|interval|delay|days?|weeks?|months?|years?|hours?|hrs?|minutes?|survival|gestation\w*|onset|when|how long)\b/.test(h);
+  if (unit in LENGTH) return LENGTH_HEADING.test(h);
+  if (unit in MASS) return /\b(weight|wt|mass|dose|dosage|loss|protein|intake)\b/.test(h);
+  return !/^.$/.test(unit);
 }
 
 const LENGTH: Record<string, number> = { mm: 0.1, cm: 1, m: 100, inches: 2.54, feet: 30.48 };
@@ -500,7 +560,19 @@ function numberColumn(input: ColumnInput, cells: Value[], ctx: Context, forced: 
   }
 
   // The unit everything should be in.
-  const typedUnits = count(cells.flatMap((v, i) => (parsed[i]?.unit && parsed[i]?.note !== "feet_inches" ? [parsed[i]?.unit as string] : typeof v === "string" && isTimeUnit(v) ? [] : [])));
+  parsed.forEach((p, i) => {
+    if (p?.note !== "stray_mark") return;
+    // 5' and 62" are heights only where the heading or the other cells speak of a length.
+    const same = parsed.filter((q) => q?.mark === p.mark).length;
+    const tall = LENGTH_HEADING.test(headingWords(input.label)) || input.unit === "feet" || input.unit === "inches" || parsed.some((q) => q?.note === "feet_inches") || (same >= 3 && same >= present(cells).length * 0.3);
+    if (tall && p.mark === "'") parsed[i] = { value: p.value * 12, unit: "inches", note: "feet_inches" };
+    else if (tall && /^("|'')$/.test(p.mark ?? "")) parsed[i] = { value: p.value, unit: "inches", note: "unit" };
+    else if (same >= 3 && same >= present(cells).length * 0.3) parsed[i] = { value: p.value, note: "text" };
+  });
+  const allUnits = count(parsed.flatMap((p) => (p?.unit && p.note !== "feet_inches" ? [p.unit] : [])));
+  // One cell with a letter after the digit does not make the column a length or a time.
+  const backed = (u: string, n: number) => u === input.unit || (n >= 3 && n >= present(cells).length * 0.1) || n >= present(cells).length * 0.5 || (n >= 2 && texts.length <= n * 2) || unitFits(input.label, u);
+  const typedUnits = new Map([...allUnits].filter(([u, n]) => backed(u, n)));
   const common = [...typedUnits].sort((a, b) => b[1] - a[1])[0];
   const plainNumbers = cells.filter((v): v is number => typeof v === "number");
   const heights = parsed.filter((p) => p?.note === "feet_inches").length;
@@ -527,6 +599,8 @@ function numberColumn(input: ColumnInput, cells: Value[], ctx: Context, forced: 
       return review("not_a_number", `"${v}" could not be read as a number, so the cell was left blank. Please check it.`, null, (n) => `"${v}" could not be read as a number, so ${n} cells were left blank. Please check them.`);
     }
     let x = p.value;
+    if (p.note === "stray_mark") return review("stray_mark", `"${v}" has a stray mark after the number, so it was read as ${x}. Please check it.`, x, (n) => `"${v}" has a stray mark after the number, so it was read as ${x} in ${n} cells. Please check them.`);
+    if (p.unit && !unit && !typedUnits.has(p.unit)) return review("stray_unit", `"${v}" names a unit that neither the heading nor the other cells mention. The number was kept as ${x}; please check it.`, x, (n) => `"${v}" names a unit that neither the heading nor the other cells mention. The number was kept in ${n} cells; please check them.`);
     let changedUnit = false;
     if (p.unit && unit && p.unit !== unit) {
       const y = convert(x, p.unit, unit);
@@ -614,6 +688,12 @@ export function checkPlausible(id: string, label: string, unit: string | undefin
   const negative = !range && cannotBeNegative(label);
   values.forEach((v, i) => {
     if (typeof v !== "number") return;
+    // Nobody else is a child, so an age of 0 is an empty cell in disguise.
+    const zeroAge = v === 0 && range?.name === "age in years" && (numbers.find((x) => x > 0) ?? 0) >= 10;
+    if (zeroAge) {
+      ctx.rec.change({ rule: "implausible_value", at: i, columnId: id, before: v, after: v, needsReview: true, reason: `The age is 0, but nobody else here is under ${numbers.find((x) => x > 0)}. It was left as typed; please check the case sheet.`, many: (n) => `The age is 0 in ${n} cells, but nobody else here is under ${numbers.find((x) => x > 0)}. They were left as typed; please check them.` });
+      return;
+    }
     const outside = range ? v < range.low || v > range.high : negative && v < 0;
     if (!outside) return;
     ctx.rec.change({
@@ -665,8 +745,11 @@ function codedColumn(input: ColumnInput, values: Value[], ctx: Context): TypedCo
 
   const test = [...values];
   const numbers = test.filter((v): v is number => typeof v === "number");
-  if (numbers.length < 3 || !numbers.every(isInt)) return null;
+  if (numbers.length === 0 || !numbers.every(isInt)) return null;
   const distinct = [...new Set(numbers)].sort((a, b) => a - b);
+  // Grades of a side effect that few patients had: 1, 2 and 3 in seven cells of a long column.
+  const sparse = values.length >= 20 && numbers.length <= values.length * 0.25 && distinct[0] >= 1 && distinct[distinct.length - 1] <= 4 && !/year|month|week|day|hour|ago/i.test(input.label);
+  if (numbers.length < 3 && !(sparse && distinct.length > 1)) return null;
   const usual = distinct.filter((x) => x >= 0 && x <= (isNominalHeading(input.label) ? 25 : 12));
   if (usual.length === 0) return null;
   const top = usual[usual.length - 1];
@@ -674,7 +757,15 @@ function codedColumn(input: ColumnInput, values: Value[], ctx: Context): TypedCo
   if (strays > 1 || (strays === 1 && !/^-?(9+|8+|7+|1)$/.test(String(distinct.find((x) => !usual.includes(x)))))) return null;
   // SPSS shows only the first answer of a key, but that is enough to know these are codes.
   const named = [...(input.key?.values() ?? [])].some((l) => !isMissingText(l) && !/missing|unknown|not applicable/i.test(l));
-  const measure = isMeasureHeading(input.label) && !named;
+  // An Hb of 0, 1 or 2 is a grade, and "Number" alone does not say of what.
+  const unlikely = numbers.length >= 20 && distinct.length <= 4 && top <= 4 && distinct[0] >= 0 && numbers.length >= distinct.length * 5 && isUnclearAmount(input.label);
+  const words = headingWords(input.label);
+  // "Month of outcome" runs to 24: the months are counted, not named.
+  if (!named && usual.length > 12 && isMeasureHeading(input.label)) return null;
+  if (!named && (input.scored || /^(total )?(number|no|nos|count) of |^how many /.test(words)) && !/\b(code|coded|category|cat|recode)\b/.test(words) && distinct.length > 2) return null;
+  // "HR HRE 2-4 month" with nothing but 1 and 2 in a hundred rows holds codes, not months.
+  const twoCodes = numbers.length >= 50 && distinct.length === 2 && distinct[0] === 1 && top === 2 && !/\b(number|no|nos|num|count|times|parity|gravida|children|child|births?|abortions?|family|household|size|episodes?|score|visits?|dose|doses)\b/.test(words);
+  const measure = isMeasureHeading(input.label) && !named && !unlikely && !twoCodes;
   const nominal = isNominalHeading(input.label);
   const series = input.series && !nominal;
   const ordinal = isOrdinalHeading(input.label);
@@ -691,7 +782,7 @@ function codedColumn(input: ColumnInput, values: Value[], ctx: Context): TypedCo
     if (measure && !nominal && !ordinal && !ageCodes) return null;
     if (usual.length > 9 && !nominal) return null;
     if (usual.length > 6 && !nominal && !ordinal && !series && !ageCodes) return null;
-    if (numbers.length < distinct.length * 3) return null;
+    if (numbers.length < distinct.length * (sparse ? 2 : 3)) return null;
     if (isAgeHeading(input.label) && (top > 8 || numbers.length < 20)) return null;
     // Codes start at 0 or 1 and leave few gaps.
     if (distinct[0] > 2 || usual.length < (top - usual[0] + 1) * 0.5) return null;
@@ -705,28 +796,29 @@ function codedColumn(input: ColumnInput, values: Value[], ctx: Context): TypedCo
 
   if (codes.every((c) => c === 0 || c === 1)) {
     if (group || isSexHeading(input.label) || isNominalHeading(input.label) || /\b(side|laterality|right|left)\b/i.test(input.label)) {
-      pending.codes.push(input.label);
+      if (!input.named) pending.codes.push(input.label);
       return base(plainUnit, "binary", values, { levels: [0, 1].map((c) => ({ value: c, label: String(c) })) });
     }
-    pending.zeroOne.push(input.label);
+    if (!input.named) pending.zeroOne.push({ id: input.id, label: input.label });
     const a = rec.answer(QUESTION.zeroOne);
+    if (a !== ANSWER.oneIsYes && a !== ANSWER.oneIsNo) pending.assumed.add(input.id);
     const names = a === ANSWER.oneIsNo ? ["Yes", "No"] : a === ANSWER.other ? ["0", "1"] : ["No", "Yes"];
     const both: Level[] = [0, 1].map((c) => ({ value: c, label: names[c] }));
     return base(plainUnit, "binary", values, { levels: a === ANSWER.oneIsNo ? both.reverse() : both });
   }
   if (codes.length <= 2) {
     if (codes.every((c) => c === 1 || c === 2) && !group && !nominal && !ordinal && !ageCodes && !series) {
-      pending.oneTwo.push(input.label);
+      if (!input.named) pending.oneTwo.push(input.label);
       const a = rec.answer(QUESTION.oneTwo);
       const names = a === ANSWER.oneYesTwoNo ? ["Yes", "No"] : a === ANSWER.oneNoTwoYes ? ["No", "Yes"] : ["1", "2"];
       const both: Level[] = [1, 2].map((c) => ({ value: c, label: names[c - 1] }));
       return base(plainUnit, "binary", values, { levels: a === ANSWER.oneYesTwoNo ? both.reverse() : both });
     }
-    pending.codes.push(input.label);
+    if (!input.named) pending.codes.push(input.label);
     return base(plainUnit, codes.length === 2 ? "binary" : "nominal", values, { levels: levels() });
   }
-  if (!ordinal && !series) pending.codes.push(input.label);
-  if (rec.answer(QUESTION.codes) === ANSWER.amounts && !nominal && !ordinal) return null;
+  if (!ordinal && !series && !input.named) pending.codes.push(input.label);
+  if (rec.answer(QUESTION.codes) === ANSWER.amounts && !nominal && !ordinal && !input.named) return null;
   return base(plainUnit, ordinal || series || isAgeHeading(input.label) ? "ordinal" : "nominal", values, { levels: levels() });
 }
 

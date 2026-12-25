@@ -108,3 +108,52 @@ describe("corrections", () => {
     expect(JSON.stringify(chart)).toBe(before);
   });
 });
+
+describe("codes nobody has explained", () => {
+  const n = 40;
+  const coded = book(
+    {
+      name: "Master Chart",
+      rows: [
+        ["S.No", "Age", "Sex", "Diabetes", "Smoker", "Religion", "Group (1=Drug, 2=Placebo)", "NYHA", "Outcome", "Pain score", "Diet"],
+        ...Array.from({ length: n }, (_, i): Cell[] => [i + 1, 30 + i, (i % 2) + 1, i % 2, (i % 2) + 1, (i % 4) + 1, (i % 2) + 1, (i % 4) + 1, i % 3 ? "Cured" : "Died", (i * 7) % 11, (i % 3) + 1]),
+      ],
+    },
+    { name: "Key", rows: [["Diet"], ["1 = Vegetarian"], ["2 = Mixed"], ["3 = Vegan"]] },
+  );
+  const left = (o: Overrides = {}) => applyOverrides(coded, o).unexplainedCodes;
+  const answer = (o: Overrides, questionId: string, a: string) => addCorrection(o, { type: "answer", questionId, answer: a });
+
+  it("lists assumed and unnamed codes, not those a key or heading explains", () => {
+    expect(left()).toEqual(["sex", "diabetes", "smoker", "religion", "nyha"]);
+  });
+
+  it("a real answer explains the codes; 'something else' does not", () => {
+    expect(left(answer({}, "codes_0_1", "1 = Yes, 0 = No"))).not.toContain("diabetes");
+    expect(left(answer({}, "codes_0_1", "They mean something else"))).toContain("diabetes");
+    expect(left(answer({}, "codes_1_2", "1 = Yes, 2 = No"))).not.toContain("smoker");
+    expect(left(answer({}, "codes_1_2", "They mean something else"))).toContain("smoker");
+    expect(left(answer({}, "sex_codes:sex", "1 = Male, 2 = Female"))).not.toContain("sex");
+    expect(left(answer({}, "codes_many", "They are categories"))).toContain("religion");
+  });
+
+  it("confirmed names count even when they equal the assumed ones, win, and end the question", () => {
+    const o = addCorrection({}, { type: "levels", columnId: "diabetes", levels: [{ value: 0, label: "No" }, { value: 1, label: "Yes" }] });
+    const r = applyOverrides(coded, o);
+    expect(r.unexplainedCodes).not.toContain("diabetes");
+    expect(r.questions.map((q) => q.id)).not.toContain("codes_0_1");
+    const turned = applyOverrides(coded, answer(addCorrection(o, { type: "levels", columnId: "diabetes", levels: [{ value: 1, label: "Absent" }, { value: 0, label: "Present" }] }), "codes_0_1", "1 = Yes, 0 = No"));
+    expect(turned.dataset.columns.find((c) => c.id === "diabetes")?.levels).toEqual([{ value: 1, label: "Absent" }, { value: 0, label: "Present" }]);
+    const amounts = answer(addCorrection({}, { type: "levels", columnId: "religion", levels: [1, 2, 3, 4].map((value) => ({ value, label: `Faith ${value}` })) }), "codes_many", "They are amounts or scores");
+    expect(applyOverrides(coded, amounts).dataset.columns.find((c) => c.id === "religion")).toMatchObject({ kind: "nominal" });
+  });
+
+  it("a scale marked as numbers is left out, and the later of names and numbers wins", () => {
+    expect(left({ kinds: { nyha: "continuous" } })).not.toContain("nyha");
+    const named = addCorrection({}, { type: "levels", columnId: "nyha", levels: [1, 2, 3, 4].map((value) => ({ value, label: `Class ${value}` })) });
+    const numbers = addCorrection(named, { type: "kind", columnId: "nyha", kind: "continuous" });
+    expect(applyOverrides(coded, numbers).dataset.columns.find((c) => c.id === "nyha")?.kind).toBe("continuous");
+    const again = addCorrection(numbers, { type: "levels", columnId: "nyha", levels: named.levels!.nyha });
+    expect(applyOverrides(coded, again).dataset.columns.find((c) => c.id === "nyha")?.levels?.[0].label).toBe("Class 1");
+  });
+});

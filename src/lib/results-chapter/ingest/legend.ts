@@ -22,9 +22,14 @@ function rising(codes: number[]): boolean {
 export function parseKey(raw: string): Key | null {
   const s = plain(raw);
   if (s.length > 1500 || !/\d|=/.test(s)) return null;
+  // 1(Y)0(N)
+  const answers = [...s.matchAll(/(?<!\d)(\d)\s*\((y|n|yes|no|\+|-)\)/gi)];
+  if (answers.length === 2 && answers[0][1] !== answers[1][1] && answers[0][2] !== answers[1][2]) {
+    return new Map(answers.map((m) => [m[1], /^(y|\+)/i.test(m[2]) ? "Yes" : "No"]));
+  }
   const sets: [RegExp, number][] = [
     // 1=Male 2=Female, 1 = Male; 2 = Female
-    [/(?:^|[\s,;/()[\]|.&]|(?<=[a-z]))(-?\d{1,4}(?:\.\d)?)\s*(?:=>(?!\s*\d)|=|→)\s*(?=\S)/gi, 1],
+    [/(?:^|[\s,;:/()[\]|.&]|(?<=[a-z]))(-?\d{1,4}(?:\.\d)?)\s*(?:=>(?!\s*\d)|=|→)\s*(?=\S)/gi, 1],
     // 0: no, 1: yes and 1-Male, 2-Female and 1.Male 2.Female and 1) Male
     [/(?:^|[\s,;/()[\]|&])(-?\d{1,2})\s*:\s*(?=\S)/g, 2],
     // 1; RCA, 2; LAD
@@ -64,6 +69,54 @@ export function parseKey(raw: string): Key | null {
   return null;
 }
 
+/** One line of a key written downwards: "Female:1", "BSC = 1", "2 - Male". */
+export function parseEntry(raw: string): { code: string; label: string } | null {
+  const s = plain(raw);
+  if (s.length > 80) return null;
+  const after = /^(\S.*?)\s*[:=→]+>?\s*(-?\d{1,2})$/.exec(s);
+  if (after && /[\p{L}<>≤≥]|\d\s*-\s*\d/u.test(after[1]) && !/[:=]/.test(after[1])) return { code: String(Number(after[2])), label: tidyLabel(after[1]) };
+  const before = /^(-?\d{1,2})\s*[:=→.)-]+>?\s*(\D.*)$/.exec(s);
+  if (before && !/[=]/.test(before[2]) && tidyLabel(before[2])) return { code: String(Number(before[1])), label: tidyLabel(before[2]) };
+  return null;
+}
+
+/** The key made by lines under one heading; null unless every line is part of it. */
+export function keyOfLines(lines: string[]): Key | null {
+  if (lines.length < 2) return null;
+  const key: Key = new Map();
+  for (const l of lines) {
+    const e = parseEntry(l);
+    if (!e || key.has(e.code)) return null;
+    key.set(e.code, e.label);
+  }
+  return new Set([...key.values()].map((v) => v.toLowerCase())).size === key.size ? key : null;
+}
+
+/**
+ * A little key typed beside the patients, "1 | Drug A" over "2 | Drug B" in two columns
+ * with no heading. Used when just one column (`of`) has those codes.
+ */
+export function sideKey(columns: { unnamed: boolean; keyed: boolean }[], rows: Cell[][]): { at: number[]; of: number; key: Key } | null {
+  const isCode = (v: Cell) => /^\d{1,2}$/.test(cellText(v));
+  const isWord = (v: Cell) => /\p{L}/u.test(cellText(v));
+  for (let i = 0; i + 1 < columns.length; i++) {
+    if (!columns[i].unnamed || !columns[i + 1].unnamed) continue;
+    const pairs = rows.map((r) => [r[i], r[i + 1]]).filter(([a, b]) => cellText(a) !== "" || cellText(b) !== "");
+    if (pairs.length < 2 || pairs.length > 15 || pairs.length > rows.length * 0.2) continue;
+    const back = pairs.every(([a, b]) => isWord(a) && isCode(b));
+    if (!back && !pairs.every(([a, b]) => isCode(a) && isWord(b))) continue;
+    const key: Key = new Map(pairs.map(([a, b]) => (back ? [cellText(b), cellText(a)] : [cellText(a), cellText(b)])));
+    if (key.size !== pairs.length) continue;
+    const fits = columns.flatMap((c, k) => {
+      if (k === i || k === i + 1 || c.keyed) return [];
+      const seen = new Set(rows.map((r) => cellText(r[k])).filter((t) => t !== ""));
+      return seen.size === key.size && [...seen].every((s) => key.has(s)) ? [k] : [];
+    });
+    if (fits.length === 1) return { at: [i, i + 1], of: fits[0], key };
+  }
+  return null;
+}
+
 /** "Hb (1=low, 2=high)" → "Hb" and the key. The heading keeps any other words. */
 export function splitHeadingKey(raw: string): { label: string; key: Key | null } {
   const out = splitHeading(raw);
@@ -86,7 +139,7 @@ function splitHeading(raw: string): { label: string; key: Key | null } {
   }
   const key = parseKey(s);
   if (key && key.size > 1) {
-    const at = s.search(/\(?\s*-?\b\d{1,3}\s*[=:;.)-]|[A-Za-z]+\s*=\s*\d|(?<=\s)[A-Za-z][A-Za-z0-9+]{0,3}\s*=/);
+    const at = s.search(/\(?\s*-?\b\d{1,3}\s*[=:;.)-]|\d\s*\((?:[yYnN]|[yY]es|[nN]o|\+|-)\)|[A-Za-z]+\s*=\s*\d|(?<=\s)[A-Za-z][A-Za-z0-9+]{0,3}\s*=/);
     const label = at > 0 ? s.slice(0, at).replace(/[\s:,(-]+$/, "").trim() : "";
     if (label) return { label, key };
     // "Death=2/Alive=1": the key is all there is, so its words name the column.
@@ -105,6 +158,9 @@ function splitHeading(raw: string): { label: string; key: Key | null } {
   return { label: s, key: null };
 }
 
+/** Headings of a codebook's own columns; never the name of a chart column. */
+const KEY_WORD = /^(values?|codes?|labels?|value labels?|descriptions?|meanings?|keys?|coding|definitions?)\s*:?$/i;
+
 export interface NamedKey {
   /** Heading as written in the key. */
   name: string;
@@ -119,6 +175,8 @@ export interface NamedKey {
 export function collectKeys(rows: Cell[][], isHeading: (text: string) => boolean): NamedKey[] {
   const out: NamedKey[] = [];
   let current: NamedKey | null = null;
+  /** The last row was "Present | 1", so the next such row belongs to the same key. */
+  let listing = false;
   const open = (name: string, description?: string): NamedKey => {
     // A codebook may give each code its own row and repeat the name.
     if (current && current.name === name) return current;
@@ -128,7 +186,23 @@ export function collectKeys(rows: Cell[][], isHeading: (text: string) => boolean
   };
   for (const row of rows) {
     const cells = row.map((v) => ({ v, t: cellText(v) })).filter((c) => c.t !== "");
-    if (cells.length === 0) continue;
+    if (cells.length === 0) {
+      listing = false;
+      continue;
+    }
+    const pair = cells.length === 2 && typeof cells[0].v === "string" && !parseKey(cells[0].t) && /^-?\d{1,3}$/.test(cells[1].t);
+    if (pair && listing && current) {
+      const target: NamedKey = current;
+      if (!target.key.has(cells[1].t)) target.key.set(cells[1].t, cells[0].t);
+      continue;
+    }
+    listing = false;
+    // "Observer #1 & #2: | Value:" opens a key, whether or not a column has just that name.
+    if (cells.length === 2 && typeof cells[0].v === "string" && KEY_WORD.test(cells[1].t) && !KEY_WORD.test(cells[0].t)) {
+      open(cells[0].t.replace(/[\s:]+$/, ""));
+      listing = true;
+      continue;
+    }
     // The "Variable View" of SPSS, copied into Excel: name, type, 8, 2, label, "{1.00, Male}...", None, 8, Right, Nominal.
     if (cells.some((c) => /^(left|right|cent(er|re))$/i.test(c.t)) && cells.some((c) => /^(nominal|ordinal|scale)$/i.test(c.t))) {
       if (!isHeading(cells[0].t)) continue;
@@ -143,7 +217,14 @@ export function collectKeys(rows: Cell[][], isHeading: (text: string) => boolean
     const at = cells.findIndex((c) => typeof c.v !== "number" && isHeading(c.t));
     if (at >= 0 && at <= 2) {
       rest = cells.slice(at + 1);
-      const words = rest.find((c) => typeof c.v === "string" && !parseKey(c.t));
+      // sexe | 1 homme | 2 femme
+      const spaced = rest.map((c) => /^(\d{1,2}) +(\p{L}.*)$/u.exec(c.t));
+      if (spaced.length >= 2 && spaced.every((m, i) => m !== null && (i === 0 || Number(m[1]) === Number(spaced[i - 1]?.[1]) + 1))) {
+        const k = open(cells[at].t);
+        for (const m of spaced) if (m && !k.key.has(m[1])) k.key.set(m[1], tidyLabel(m[2]));
+        continue;
+      }
+      const words = rest.find((c) => typeof c.v === "string" && !parseKey(c.t) && !KEY_WORD.test(c.t));
       open(cells[at].t, words?.t);
     } else {
       const first = cells[0].t;
@@ -187,6 +268,7 @@ export function collectKeys(rows: Cell[][], isHeading: (text: string) => boolean
         if (label && !target.key.has(t)) target.key.set(t, label);
         i++;
       } else if (next && typeof v === "string" && /^-?\d{1,3}$/.test(next.t) && rest.length === 2) {
+        listing = rest === cells;
         if (!target.key.has(next.t)) target.key.set(next.t, t);
         i++;
       }
