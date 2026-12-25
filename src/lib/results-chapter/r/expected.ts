@@ -7,7 +7,7 @@ import { summaryDetails, type CategoryGroup, type NumericGroup } from "../run/su
 import { alternativesOf } from "../run/alternatives";
 import { mixedDetails, type MixedContrast } from "../write/measureTables";
 import { regressionDetails } from "../write/modelTables";
-import type { KeyedResult } from "../run/context";
+import { cutsOf, type Backward, type KeyedResult } from "../run/context";
 
 export interface ExpectedValue {
   id: string;
@@ -19,6 +19,9 @@ export interface ExpectedValue {
 /** `endless` keeps confidence limits that are infinite, as for a ratio with an empty cell. */
 export function expectedValues(output: { spec: AnalysisSpec; results: readonly KeyedResult[] }, endless = false): ExpectedValue[] {
   const out: ExpectedValue[] = [];
+  const [first] = output.results;
+  if (first && !(first.key === "analysis" && first.result.status === "refused"))
+    for (const c of cutsOf(output.results)) c.at.forEach((value, i) => out.push({ id: `${output.spec.id}.cut.${c.id}.${i + 1}`, value }));
   for (const { key, result } of output.results) {
     if (result.status !== "ok") continue;
     const id = `${output.spec.id}.${key}`;
@@ -109,6 +112,19 @@ function extras(r: StatResult, add: Add): void {
     add("hosmer_lemeshow.p", d.hosmerLemeshow?.p);
     add("proportional_hazards.p", d.proportionalHazards?.find((t) => t.term === "GLOBAL")?.p);
     add("concordance", d.concordance?.c);
+  }
+  const back = r.details.backward as Backward | undefined;
+  if (back) {
+    add("backward.aic", back.aicStart);
+    back.steps.forEach((s) => {
+      const at = `backward.step${s.step}`;
+      add(`${at}.variable`, back.start.indexOf(s.id) + 1);
+      add(`${at}.df`, s.df);
+      add(`${at}.statistic`, s.statistic);
+      add(`${at}.p`, s.p);
+      add(`${at}.aic`, s.aic);
+    });
+    add("backward.left", back.final.length);
   }
   if (r.method === "kaplan_meier")
     (r.details.groups as { n: number; events: number; medianFollowUp: { value: number | null } }[]).forEach((g, i) => {

@@ -5,14 +5,14 @@
  */
 import type { AnalysisOutput, Dataset, Estimate, StatResult, TeachingNote } from "../types";
 import type { CoefficientRow } from "../stats/regression";
-import { predictorsOf } from "../run/context";
+import { backwardOf, cutsOf, normKey, predictorsOf } from "../run/context";
 import { rocModel } from "../run/rocModels";
 import { ciName, ciText, effectDigits, formatNumber, inSentence, intervalDigits, isSignificant, listText, pText } from "./format";
 import { groupPhrase, sampleOf } from "./narrative";
 import { personTime, rateDigits } from "./survivalTables";
 import { alternativesOf } from "../run/alternatives";
 import { theTest } from "./cells";
-import { APPARENT, BORDERLINE, lessonFor, SCREENING, type Lesson } from "./lessons";
+import { APPARENT, BACKWARD, BORDERLINE, lessonFor, SAMPLE_CUT, SCREENING, type Lesson } from "./lessons";
 
 type Keyed = AnalysisOutput["results"][number];
 const SUPPORT = /_(summary|posthoc|risk)$|^posthoc$|^g\d+_posthoc$|__in_g\d+$/;
@@ -34,13 +34,15 @@ export function teachingNote(output: AnalysisOutput, data?: Dataset): TeachingNo
   const several = lessons.length > 1;
   const extra = [
     ...(ok.some((r) => r.result.details.selection) ? [SCREENING] : []),
+    ...(backwardOf(ok) ? [BACKWARD] : []),
+    ...(cutsOf(ok).length ? [SAMPLE_CUT] : []),
     ...(ok.some((r) => rocModel(r.result)) ? [APPARENT] : []),
   ];
   return {
     analysisId: output.spec.id,
     what: lessons.map((l) => `${several ? `${l.name}: ` : ""}${l.what} What it assumes: ${l.assumes.charAt(0).toLowerCase()}${l.assumes.slice(1)}`).join(" "),
     why: whyText(output, lessons, users, data),
-    howToRead: [readText(output, lessons, users, data), dependsText(output, main), ...extra.map((e) => e.caution), missingText(output)].filter(Boolean).join(" "),
+    howToRead: [readText(output, lessons, users, data), dependsText(output, main, data), ...extra.map((e) => e.caution), missingText(output)].filter(Boolean).join(" "),
     viva: [...(main.some((r) => alternativesOf(r.result).length) ? BORDERLINE.viva : []), ...extra.flatMap((e) => e.viva), ...vivaFor(lessons)].slice(0, 5),
   };
 }
@@ -59,9 +61,14 @@ function vivaFor(lessons: Lesson[]): TeachingNote["viva"] {
 }
 
 /** What a result is about: the variable for a table of many, nothing for a single test. */
-function about(output: AnalysisOutput, key: string): string {
+function about(output: AnalysisOutput, key: string, data?: Dataset): string {
   const { spec } = output;
   if (spec.type !== "compare_groups" && spec.type !== "describe" && spec.type !== "correlation") return "";
+  if (spec.type === "describe" && key.endsWith("__norm")) {
+    const id = Object.keys(spec.norms ?? {}).find((x) => normKey(x) === key);
+    const label = data?.columns.find((c) => c.id === id)?.label;
+    if (label) return inSentence(label);
+  }
   const summary = output.results.find((r) => r.key === `${key}_summary`)?.result.label ?? output.results.find((r) => r.key === key)?.result.label ?? "";
   if (/^Summary of /.test(summary)) return inSentence(summary.replace(/^Summary of /, ""));
   const row = output.results.findIndex((r) => r.key === key);
@@ -79,7 +86,7 @@ function whyText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, K
   if (output.spec.rationale) out.push(output.spec.rationale.trim().replace(/([^.!?])$/, "$1."));
   for (const lesson of lessons) {
     const list = users.get(lesson) ?? [];
-    if (output.spec.type === "describe") { out.push("Every results chapter starts by describing who was studied, so that readers can judge whether the findings apply to their own patients."); continue; }
+    if (output.spec.type === "describe" && lesson === lessonFor("describe")) { out.push("Every results chapter starts by describing who was studied, so that readers can judge whether the findings apply to their own patients."); continue; }
     const why = design(output, list, data);
     const verb = /\band the\b/.test(lesson.name) ? "were" : "was";
     // Tests that share a design differ only in what the data showed, so the design is given once.
@@ -93,7 +100,7 @@ function whyText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, K
       const said = named ?? chosen;
       if (!said) continue;
       const reason = named && !named.startsWith("the plan") ? "your plan asked for it" : [named, chosen?.replace(/^.*?\bchosen because /, "").replace(/ \(smallest [^)]*\)/, "")].filter(Boolean).join(", but ");
-      reasons.set(reason, [...(reasons.get(reason) ?? []), about(output, key)].filter(Boolean));
+      reasons.set(reason, [...(reasons.get(reason) ?? []), about(output, key, data)].filter(Boolean));
     }
     if (told && !reasons.size) out.push(`${lesson.name} ${verb} used for the same reason.`);
     for (const [reason, names] of reasons) {
@@ -111,7 +118,7 @@ function design(output: AnalysisOutput, list: Keyed[], data?: Dataset): string {
   const called = (id: string | undefined): string => { const c = data?.columns.find((x) => x.id === id); return c && !/^(outcome|event)$/i.test(c.label) ? `, ${inSentence(c.label)},` : ""; };
   const method = list[0]?.result.method ?? "";
   switch (spec.type) {
-    case "describe": return "the patients had to be described";
+    case "describe": return "the patients were compared with a value that the resident took from the literature, and only that value was available, not the patients behind it";
     case "compare_groups": return separateGroups(method);
     case "paired":
       if (/^(student_t|welch_t|mann_whitney|anova|welch_anova|kruskal)$/.test(method)) return "the change in each patient was compared between separate groups";
@@ -120,7 +127,7 @@ function design(output: AnalysisOutput, list: Keyed[], data?: Dataset): string {
     case "correlation": return "the question is how closely two measurements move together in the same patients";
     case "regression": {
       const outcome = called(spec.outcome);
-      const together = list.some((r) => r.key === "multi") && predictorsOf(spec).length > 1
+      const together = list.some((r) => r.key === "multi" || r.key === "full") && predictorsOf(spec).length > 1
         ? "several factors were studied together, each allowing for the others"
         : predictorsOf(spec).length > 1 ? "several factors were studied, one at a time" : "the question is how one factor relates to it";
       if (method === "linear_regression") return `the outcome${outcome} is a measurement and ${together}`;
@@ -149,11 +156,11 @@ function separateGroups(method: string): string {
 }
 
 /** The other tests that would have led to the other conclusion. */
-function dependsText(output: AnalysisOutput, main: Keyed[]): string {
+function dependsText(output: AnalysisOutput, main: Keyed[], data?: Dataset): string {
   const list = main.filter((r) => alternativesOf(r.result).length);
   if (!list.length) return "";
   const each = list.slice(0, 3).map(({ key, result }) => {
-    const name = about(output, key);
+    const name = about(output, key, data);
     return `${name ? `for ${name}, ` : ""}${theTest(result.label)} gave ${pText(result.p ?? 1)}, but ${listText(alternativesOf(result).map((a) => `${theTest(a.label)} gives ${pText(a.p)}`))}`;
   });
   return `The answer depends on the test: ${each.join("; ")}. Keep the test that was chosen before the result was seen, show the others, and call the finding borderline.`;
@@ -178,10 +185,11 @@ function readText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, 
   };
   for (const lesson of lessons.slice(0, 3)) {
     const list = users.get(lesson) ?? [];
-    // One worked example for each method: the clearest result.
-    const example = [...list].sort((a, b) => (b.key === "multi" ? 1 : 0) - (a.key === "multi" ? 1 : 0) || (a.result.p ?? 2) - (b.result.p ?? 2))[0];
+    // One worked example for each method: the clearest result. A model left by backward selection is never the example.
+    const rank = (r: Keyed): number => (r.key === "full" ? 2 : r.key === "multi" ? 1 : 0);
+    const example = [...list].sort((a, b) => rank(b) - rank(a) || (a.result.p ?? 2) - (b.result.p ?? 2))[0];
     // The meaning of a P value is explained once, then only the verdict is given.
-    if (example) out.push(explain(example.result, about(output, example.key), direction).replace(LONG, (said) => (out.some((t) => LONG.test(t)) ? (said.startsWith("If") ? "It is statistically significant." : "It is not statistically significant.") : said)));
+    if (example) out.push(explain(example.result, about(output, example.key, data), direction).replace(LONG, (said) => (out.some((t) => LONG.test(t)) ? (said.startsWith("If") ? "It is statistically significant." : "It is not statistically significant.") : said)));
     out.push(lesson.caution);
   }
   return [...new Set(out)].filter(Boolean).join(" ");

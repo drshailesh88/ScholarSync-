@@ -6,8 +6,9 @@ import type { Column, Dataset, StatResult } from "../types";
 import { listText } from "../write/format";
 import { RULES, checkNormality, checkVariances, needsExact } from "./choose";
 import { withAlternatives, withExactness } from "./alternatives";
-import { columnOf, isCategorical, isCodedOrder, isScore, levelOfRow, levelsOf, numbersOf, type KeyedResult, type SpecOf } from "./context";
+import { columnOf, isCategorical, isCodedOrder, isScore, levelOfRow, levelsOf, normKey, numbersOf, type KeyedResult, type SpecOf } from "./context";
 import { unique } from "./models";
+import { againstNorm } from "./norms";
 import { isBlank } from "./prepare";
 import { allRows, categorySummary, numericSummary, splitRows, type GroupOfRows, type NumericSummaryDetails } from "./summaries";
 
@@ -29,6 +30,10 @@ function summaryStyle(asked: string | undefined, normal: boolean): Style {
 }
 
 export function runDescribe(spec: SpecOf<"describe">, data: Dataset): KeyedResult[] {
+  const norms = Object.entries(spec.norms ?? {}).map(([id, norm]) => ({ key: normKey(id), result: againstNorm(data, columnOf(data, id), norm) }));
+  return [...summaries(spec, data), ...norms];
+}
+function summaries(spec: SpecOf<"describe">, data: Dataset): KeyedResult[] {
   return unique(spec.variables).map((id) => {
     const column = columnOf(data, id);
     const bad = unusable(column);
@@ -41,7 +46,7 @@ export function runDescribe(spec: SpecOf<"describe">, data: Dataset): KeyedResul
     const values = numbersOf(data.rows, id);
     if (!values.length) return { key: id, result: refuse("describe", `Summary of ${column.label}`, 0, `"${column.label}" has no recorded values.`) };
     const shape = checkNormality([{ label: "All patients", values }], "Roughly normal values");
-    const r = numericSummary(column, [everyone], summaryStyle(spec.summary, shape.normal && !isScore(column)));
+    const r = numericSummary(column, [everyone], summaryStyle(spec.summary, shape.normal && !isScore(column)), spec.summary === "both");
     return { key: id, result: { ...r, assumptions: [shape.check] } };
   });
 }
@@ -78,6 +83,8 @@ export function runCompare(spec: SpecOf<"compare_groups">, data: Dataset): Keyed
     // Said beside the table when the plan asked for this variable by name, or asked for a chi-square test that would not be safe.
     const changed = named && main?.status === "ok" ? replacement(named, main.method) : null;
     const replaced = changed && (own !== undefined || changed.counts) ? { named: TEST_NAMES[named ?? "auto"], reason: changed.reason } : undefined;
+    if (group.cut?.from.includes(id) && main?.status === "ok")
+      main.warnings.push(`${group.label} was made from ${column.label}, so the groups must differ in it. Its P value means nothing.`);
     return out.map((r) => (r.key === id ? { ...r, result: { ...r.result, choices: [...r.result.choices, ...aside], ...(replaced ? { details: { ...r.result.details, replaced } } : {}) } } : r));
   });
 }
@@ -184,7 +191,7 @@ function numericVariable(spec: SpecOf<"compare_groups">, data: Dataset, column: 
   const style = summaryStyle(spec.summary, named && isNumericTest(named) ? !RANKS.has(test) : !RANKS.has(test) && shape.normal);
   const summary: KeyedResult = {
     key: `${column.id}_summary`,
-    result: isNumeric(column) ? numericSummary(column, groups, style) : categorySummary(data, column, groups),
+    result: isNumeric(column) ? numericSummary(column, groups, style, spec.summary === "both") : categorySummary(data, column, groups),
   };
   const small = tooSmall(test, column, sizes, needed);
   if (small) return [{ key: column.id, result: small }, summary];

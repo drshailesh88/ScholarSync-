@@ -266,6 +266,83 @@ export function cases(): Case[] {
       { id: "a3", title: "Time to event", type: "survival", time: "time", event: "event", group: "arm", at: [6], ratePer: 100 },
       { id: "a4", title: "Accuracy", type: "diagnostic", reference: "event", tests: ["cured"] },
     ]) },
+    {
+      name: "new: backward logistic", dataset: birthwt,
+      plan: plan("Which factors stay?", "cross_sectional", [
+        { id: "a1", title: "By P value", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ptl", "ht", "ui", "ftv"], univariable: true, multivariable: true, backward: { by: "p", removeAbove: 0.1 } },
+        { id: "a2", title: "By AIC", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ptl", "ht", "ui", "ftv"], univariable: false, multivariable: true, backward: { by: "aic" } },
+        { id: "a3", title: "Wald, age kept", type: "regression", family: "logistic", outcome: "low", predictors: ["lwt", "race", "smoke", "ui", "ftv"], keep: ["age"], multivariable: true, backward: { by: "p", removeAbove: 0.05, test: "wald" }, reference: { race: 3 } },
+        { id: "a4", title: "Nothing to remove", type: "regression", family: "logistic", outcome: "low", predictors: ["lwt", "smoke", "ht"], multivariable: true, backward: { by: "p", removeAbove: 0.2 } },
+        { id: "a5", title: "Everything goes", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "ftv"], multivariable: true, backward: { by: "p", removeAbove: 0.05 } },
+        { id: "a6", title: "Screened, then reduced", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ht", "ui", "ftv"], multivariable: true, select: { below: 0.2 }, backward: { by: "p", removeAbove: 0.05 } },
+        { id: "a7", title: "Repeated variable", type: "regression", family: "logistic", outcome: "low", predictors: ["lwt", "smoke", "weight_kg", "ftv"], multivariable: true, backward: { by: "aic" } },
+        { id: "a8", title: "Linear keeps everything", type: "regression", family: "linear", outcome: "bwt", predictors: ["age", "smoke"], multivariable: true, backward: { by: "aic" } },
+        { id: "b1", title: "Repeated variable, linear", type: "regression", family: "linear", outcome: "bwt", predictors: ["lwt", "race", "weight_kg", "smoke"], multivariable: true },
+        { id: "a9", title: "Repeated variable, Wald", type: "regression", family: "logistic", outcome: "low", predictors: ["lwt", "smoke", "weight_kg", "ftv"], multivariable: true, backward: { by: "p", removeAbove: 0.1, test: "wald" } },
+      ], [{ id: "weight_kg", label: "Weight", expression: "lwt * 0.45359237", kind: "continuous", unit: "kg" }]),
+    },
+    {
+      name: "new: backward cox", dataset: lung,
+      plan: plan("Which factors stay?", "survival", [
+        { id: "a1", title: "By P value, missing values", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["age", "sex", "ph_ecog", "ph_karno", "wt_loss"], univariable: true, multivariable: true, backward: { by: "p", removeAbove: 0.1 } },
+        { id: "a2", title: "By AIC", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["age", "sex", "ph_karno", "wt_loss"], multivariable: true, backward: { by: "aic" } },
+        { id: "a3", title: "Wald, weight loss kept", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["age", "sex", "ph_ecog"], keep: ["wt_loss"], multivariable: true, backward: { by: "p", removeAbove: 0.05, test: "wald" } },
+        { id: "a5", title: "Repeated variable", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["age", "months", "sex", "wt_loss"], multivariable: true, backward: { by: "p", removeAbove: 0.1 } },
+        { id: "a4", title: "Everything goes", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["wt_loss"], keep: [], multivariable: true, univariable: false, backward: { by: "p", removeAbove: 0.05 } },
+      ], [{ id: "months", label: "Age in months", expression: "age * 12", kind: "continuous" }]),
+    },
+    {
+      name: "new: backward veteran", dataset: veteran,
+      plan: plan("Which factors stay?", "survival", [
+        { id: "a1", title: "By P value", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["trt", "celltype", "karno", "age", "prior"], multivariable: true, backward: { by: "p", removeAbove: 0.1 } },
+        { id: "a2", title: "By AIC", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["trt", "celltype", "karno", "age", "prior"], multivariable: true, backward: { by: "aic" }, filter: [{ columnId: "prior", op: "==", value: 0 }] },
+        { id: "a3", title: "Everything goes", type: "regression", family: "cox", outcome: "status", time: "time", predictors: ["trt", "age"], multivariable: true, backward: { by: "p", removeAbove: 0.05 } },
+      ]),
+    },
+    {
+      name: "new: sample cut-offs", dataset: birthwt,
+      plan: plan("Do groups made from the sample differ?", "cross_sectional", [
+        { id: "a1", title: "By median age", type: "compare_groups", group: "old", variables: ["low", "lwt", "age", "bwt", "smoke"] },
+        { id: "a2", title: "By weight quartile", type: "compare_groups", group: "lwt4", variables: ["low", "bwt", "age"] },
+        { id: "a3", title: "Groups described", type: "describe", variables: ["old", "bwt3", "lwt4", "far", "outer"] },
+        { id: "a4", title: "Tertiles as a factor", type: "regression", family: "logistic", outcome: "low", predictors: ["bwt3x", "smoke"], multivariable: true },
+        { id: "a5", title: "Smokers, by the median of everyone", type: "compare_groups", group: "old", variables: ["low", "lwt"], filter: [{ columnId: "smoke", op: "==", value: 1 }] },
+        { id: "a6", title: "Cut-off from non-smokers", type: "compare_groups", group: "ns", variables: ["bwt"] },
+      ], [
+        { id: "old", label: "Age group", expression: "age", kind: "binary", cut: { at: "median" } },
+        { id: "lwt4", label: "Weight quarter", expression: "lwt", kind: "ordinal", cut: { at: "quartiles", equal: "upper" }, levels: codes(1, "Lightest", "Second", "Third", "Heaviest") },
+        { id: "bwt3", label: "Birth weight third", expression: "bwt", kind: "ordinal", cut: { at: "tertiles" } },
+        { id: "bwt3x", label: "Mother's weight third", expression: "lwt", kind: "ordinal", cut: { at: "tertiles" }, levels: words("low", "middle", "high") },
+        { id: "far", label: "Far from the mean", expression: "bwt", kind: "ordinal", cut: { at: "mean_sd", sd: [1, -1] } },
+        { id: "outer", label: "Very heavy", expression: "lwt * 0.45359237", kind: "binary", unit: "kg", cut: { at: "mean_sd", sd: [2] } },
+        { id: "ns", label: "Heavier than a usual non-smoker", expression: "lwt", kind: "binary", cut: { at: "median", among: [{ columnId: "smoke", op: "==", value: "No" }] } },
+      ]),
+    },
+    {
+      name: "new: cut on a change", dataset: weight,
+      plan: plan("Who gained more?", "before_after", [
+        { id: "a1", title: "Gain groups by treatment", type: "compare_groups", group: "treat", variables: ["gained", "gain"], summary: "both" },
+        { id: "a2", title: "Described", type: "describe", variables: ["prewt", "gain", "gained", "gain_sd"], summary: "both", norms: { prewt: { value: 85, source: "Smith 2010" }, gain: { value: 0 }, gained: { value: 0.4, level: 2, test: "z_proportion" }, treat: { value: 0.3, level: "CBT" } } },
+      ], [
+        { id: "gain", label: "Weight gain", expression: "postwt - prewt", kind: "continuous", unit: "lb" },
+        { id: "gained", label: "Gain group", expression: "postwt - prewt", kind: "binary", cut: { at: "median" } },
+        { id: "gain_sd", label: "Gain by SD", expression: "postwt - prewt", kind: "ordinal", cut: { at: "mean_sd", sd: [-1, 0, 1] } },
+      ]),
+    },
+    {
+      name: "new: published norms", dataset: trial,
+      plan: plan("Are these patients like others?", "cohort", [
+        { id: "a1", title: "Against published values", type: "describe", variables: ["stay", "crp", "grade"], norms: { stay: { value: 5, source: "Registry 2020" }, crp: { value: 12.5 }, base: { value: 6 }, n0: { value: 0.35, source: "Lee 2015" }, grade: { value: 0.2, level: "III" } } },
+        { id: "a2", title: "Drug arm only", type: "describe", variables: [], filter: [{ columnId: "arm", op: "==", value: "Drug" }], norms: { stay: { value: 5, test: "signed_rank" }, crp: { value: 12.5, test: "one_sample_t" }, n1: { value: 0.5, test: "z_proportion" }, n0: { value: 35 } } },
+        { id: "a3", title: "Both summaries", type: "compare_groups", group: "arm", variables: ["stay", "crp", "base", "n0"], summary: "both" },
+      ]),
+    },
+    {
+      name: "new: small norms", dataset: cars,
+      plan: plan("Are these cars usual?", "cross_sectional", [
+        { id: "a1", title: "Norms", type: "describe", variables: ["hp"], summary: "both", norms: { hp: { value: 120 }, mpg: { value: 18 }, disp: { value: 200 }, wt: { value: 3 }, am: { value: 0.6, level: 1 }, cyl: { value: 0.2, level: 4 } } },
+      ]),
+    },
   ];
 }
 

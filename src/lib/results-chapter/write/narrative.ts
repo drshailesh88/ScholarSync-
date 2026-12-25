@@ -4,16 +4,18 @@
  * significance comes from the P value beside it.
  */
 import type { Column, Dataset, Estimate, Interval, Level, StatResult } from "../types";
-import { columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, okResult, predictorsOf, resultOf, selectionOf, type Finished, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, normKey, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
 import { CHANGE, correlationPairs, pairKey } from "../run/measures";
 import { wholeP } from "../run/models";
+import { publishedOf } from "../run/norms";
 import { rocModel } from "../run/rocModels";
 import { describeFilters } from "../run/prepare";
 import type { Sample } from "../run/runAnalysis";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
 import { statisticText } from "./cells";
 import { ciText, formatNumber, limitsText, inSentence, intervalDigits, isSignificant, listText, pText, wasOrWere, withUnit } from "./format";
-import { digitsFor, pairRows } from "./groupTables";
+import { backwardText } from "./backward";
+import { digitsFor, givenDecimals, levelTitle, pairRows, publishedText } from "./groupTables";
 import { changeOf, COEFFICIENT, groupParts, isMixed, mixedDetails, type MixedContrast, type RmEffectRow } from "./measureTables";
 import { cutText, digitsForEffect, effectName, effectOf, regressionDetails, rocDetails, rowFor } from "./modelTables";
 import { eventName, personTime, rateDigits, ratesOf, survivalGroups, timeUnitOf, type PairwiseLogRank } from "./survivalTables";
@@ -82,7 +84,9 @@ const firstSentence = (s: string): string => /^.*?[.!?](?=\s+[A-Z"]|$)/.exec(s)?
 export function nameOf(f: Finished, key: string): string {
   const id = key.replace(/^uni_/, "").replace(/_(summary|posthoc|risk)$/, "");
   const column = f.data.columns.find((c) => c.id === id);
-  if (key === "multi") return "The multivariable model";
+  if (key === "full") return "The full model";
+  if (key === "multi") return okResult(f.results, "full") ? "The model after backward selection" : "The multivariable model";
+  if (key.endsWith("__norm")) { const c = f.data.columns.find((x) => normKey(x.id) === key); if (c) return `The comparison of ${inSentence(c.label)} with a published value`; }
   if (key.startsWith("uni_") && column) return `The univariable model for ${inSentence(column.label)}`;
   if (key === "logrank" || key === "km") return "The survival analysis";
   if (key === "rates") return "The event rate";
@@ -155,7 +159,32 @@ function describeText({ spec, data, results }: Finished<SpecOf<"describe">>): st
   }
   if (yes.length) sentences.push(`The records showed ${listText(yes)}.`);
   if (told.length < ids.length) sentences.push("The other characteristics are given in the table.");
-  return [[`The characteristics of the ${patients(data.rows.length)} are shown in ${tableRef(`${spec.id}_table`)}.`, ...sentences].join(" ")];
+  const norms = normText(spec, data, results);
+  return [...(ids.length ? [[`The characteristics of the ${patients(data.rows.length)} are shown in ${tableRef(`${spec.id}_table`)}.`, ...sentences].join(" ")] : []), ...(norms ? [norms] : [])];
+}
+
+/** The comparisons with published values, one sentence each. */
+function normText(spec: SpecOf<"describe">, data: Dataset, results: Finished["results"]): string {
+  const sentences = Object.keys(spec.norms ?? {}).flatMap((id) => {
+    const r = okResult(results, normKey(id));
+    const p = publishedOf(r);
+    if (!r || !p) return [];
+    const column = columnOf(data, id);
+    const yes = isSignificant(r.p);
+    const e = r.estimates[0];
+    const from = p.source ? ` (${p.source})` : "";
+    const verdict = (more: string, less: string): string => (yes ? `significantly ${e.value >= 0 ? more : less} than` : "not significantly different from");
+    if (p.kind === "category") {
+      const gap = `difference ${formatNumber(e.value, "proportion")} percentage points${e.ci ? `, 95% CI ${limitsText(e.ci, "proportion")}` : ""}`;
+      const what = levelTitle(data, column, p.level);
+      return [`${capital(what)} ${wasOrWere(what)} recorded in ${shareOf({ count: p.count, percent: (100 * p.count) / p.n }, p.n)}, ${verdict("more", "less")} the published ${publishedText(p)}${from}${inBrackets([gap, ...evidence(r)])}.`];
+    }
+    const digits = digitsFor(data, column, p.style === "median_iqr" ? p.summary.iqr : p.summary.sd);
+    const size = amount(e, digits, column.unit);
+    const value = centre({ label: "", value: null, size: p.summary.n, summary: p.summary }, p.style, digits, column.unit);
+    return [`The ${middleName(p.style)} ${inSentence(column.label)} ${wasOrWere(column.label)} ${value}, ${verdict("higher", "lower")} the published value of ${withUnit(formatNumber(p.value, "decimal", givenDecimals(p.value)), column.unit)}${from}${inBrackets([`${e.name === "mean_difference" ? "mean" : "median"} difference ${size.value}`, ...size.ci, ...evidence(r)])}.`];
+  });
+  return sentences.length ? [`${tableRef(`${spec.id}_norms`)} compares the patients with published values.`, ...sentences].join(" ") : "";
 }
 
 const DIFFERENCE = /^(mean_difference|hodges_lehmann)$/;
@@ -389,7 +418,10 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
   const predictors = predictorsOf(spec);
   const selection = selectionOf(results);
   const outcome = columnOf(data, spec.outcome);
-  const multi = okResult(results, "multi");
+  const full = okResult(results, "full");
+  const back = backwardOf(results);
+  // When nothing was left to select, the full model is the one to describe.
+  const multi = okResult(results, "multi") ?? full;
   const unis = predictors.flatMap((id) => { const r = okResult(results, `uni_${id}`); return r ? [{ id, r }] : []; });
   const any = multi ?? unis[0]?.r;
   if (!any) return [];
@@ -409,6 +441,7 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
       const name = level === undefined ? "" : `${t?.levels?.find((l) => l.value === level)?.label ?? ""} compared with ${t?.reference?.label ?? ""}: `;
       return `${name}${adjusted ? "adjusted " : ""}${effect.short} ${formatNumber(e.value, "decimal", digits)}, 95% CI ${ciText(e.ci, digits)}, ${pText(e.p)}`;
     };
+    if (wholeP(r, id) === null) return `${inSentence(column.label)} (not estimable)`;
     if (!t?.reference) return `${inSentence(column.label)} (${one()}${column.unit ? `, for each ${singular(column.unit)}` : ""})`;
     return `${inSentence(column.label)} (${(t.levels ?? []).filter((l) => l.value !== t.reference?.value).map((l) => one(l.value)).filter(Boolean).join("; ")})`;
   };
@@ -429,31 +462,48 @@ function regressionText({ spec, data, results }: Finished<SpecOf<"regression">>)
   }
   const named = (ids: { id: string }[]): string => listText(ids.map((e) => inSentence(columnOf(data, e.id).label)));
   if (multi) {
-    const d = regressionDetails(multi);
     const by = selection?.entered.filter((e) => !e.kept) ?? [], kept = selection?.entered.filter((e) => e.kept) ?? [];
     const screen = selection ? [
-      by.length ? `The ${by.length === 1 ? "factor" : "factors"} with a univariable P value below ${selection.below} (${named(by)}) ${by.length === 1 ? "was" : "were"} entered in the multivariable model.` : `No factor had a univariable P value below ${selection.below}.`,
+      by.length ? `The ${by.length === 1 ? "factor" : "factors"} with a univariable P value below ${selection.below} (${named(by)}) ${by.length === 1 ? "was" : "were"} entered in the ${full ? "full" : "multivariable"} model.` : `No factor had a univariable P value below ${selection.below}.`,
       kept.length ? `${capital(named(kept))} ${kept.length === 1 ? "was" : "were"} entered whatever ${kept.length === 1 ? "its P value" : "their P values"}.` : "",
     ].filter(Boolean) : [];
-    const inModel = predictors.filter((id) => d.terms.some((t) => t.id === id));
+    const heldBy = (r: StatResult): string[] => predictors.filter((id) => regressionDetails(r).terms.some((t) => t.id === id));
+    const size = (r: StatResult): string => { const { events } = regressionDetails(r); return `${patients(r.n)}${events !== undefined ? ` and ${count(events)} event${events === 1 ? "" : "s"}` : ""}`; };
+    // Beside a selected model, the findings are told from the full one, whose variables these patients did not choose.
+    const told = full ?? multi;
+    const inModel = heldBy(told);
     const single = inModel.length === 1;
-    const no = inModel.filter((id) => !isSignificant(pOf(multi, id)));
-    const yes = inModel.filter((id) => isSignificant(pOf(multi, id))).map((id) => {
-      const t = term(multi, id);
-      const e = !t?.reference ? effectOf(rowFor(multi, id)) : t.levels?.length === 2 ? effectOf(rowFor(multi, id, t.levels.find((l) => l.value !== t.reference?.value)?.value)) : null;
-      const text = effects(multi, id, !single);
-      if (!e) return `Taken as a whole, ${text} ${wasOrWere(columnOf(data, id).label)} significantly associated with ${noun}${about} (${pText(pOf(multi, id))}).`;
+    const unknown = inModel.filter((id) => wholeP(told, id) === null);
+    const no = inModel.filter((id) => !unknown.includes(id) && !isSignificant(pOf(told, id)));
+    const yes = inModel.filter((id) => isSignificant(pOf(told, id))).map((id) => {
+      const t = term(told, id);
+      const e = !t?.reference ? effectOf(rowFor(told, id)) : t.levels?.length === 2 ? effectOf(rowFor(told, id, t.levels.find((l) => l.value !== t.reference?.value)?.value)) : null;
+      const text = effects(told, id, !single);
+      if (!e) return `Taken as a whole, ${text} ${wasOrWere(columnOf(data, id).label)} significantly associated with ${noun}${about} (${pText(pOf(told, id))}).`;
       const up = e.ratio ? e.value > 1 : e.value > 0;
       return `${capital(t?.reference ? text : `${/^age\b/i.test(text) ? "older" : "higher"} ${text}`)} ${wasOrWere(columnOf(data, id).label)} significantly associated with ${noun ? `${up ? "an increase" : "a decrease"} in ${noun}` : up ? "higher " : "lower "}${about}.`;
     });
     out.push([
       ...(unis.length ? [] : [lead]),
       ...screen,
-      `${single ? "The model" : "The multivariable model"} included ${patients(multi.n)}${d.events !== undefined ? ` and ${count(d.events)} event${d.events === 1 ? "" : "s"}` : ""}.`,
+      `${full ? "The full model" : single ? "The model" : "The multivariable model"} included ${size(told)}.`,
       ...yes,
-      no.length ? `${single ? "No" : "After adjustment, no"} significant association was found with ${none(() => multi, no)}.` : "",
-      fitSentence(multi),
+      no.length ? `${single ? "No" : "After adjustment, no"} significant association was found with ${none(() => told, no)}.` : "",
+      unknown.length ? `${capital(named(unknown.map((id) => ({ id }))))} could not be estimated in this model${(told.details.aliased as unknown[] | undefined)?.length ? ", because the other variables already say the same" : ""}.` : "",
+      fitSentence(told),
+      ...(back && !full ? backwardText(back, null) : []),
     ].filter(Boolean).join(" "));
+    if (back && full) {
+      const held = heldBy(multi);
+      out.push([
+        ...backwardText(back, tableRef(`${spec.id}_steps`)),
+        ...(multi === full ? [] : [
+          `The selected model used the same ${size(multi)} as the full model. ${held.length === 1 ? "The one variable" : "The variables"} left in it ${held.length === 1 ? "was" : "were"} ${listText(held.map((id) => effects(multi, id, held.length > 1)))}.`,
+          TOO_CERTAIN,
+          fitSentence(multi),
+        ]),
+      ].filter(Boolean).join(" "));
+    }
   }
   return out;
 }

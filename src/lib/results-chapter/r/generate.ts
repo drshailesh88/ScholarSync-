@@ -2,15 +2,15 @@
  * Writes one R script that reads the exported clean CSV and prints every
  * number in the chapter, with standard packages and comments for a beginner.
  */
-import type { AnalysisOutput, AnalysisPlan, Column, Dataset } from "../types";
-import { isCategorical, isScore, levelOfRow, levelsOf, type Finished, type SpecOf } from "../run/context";
+import type { AnalysisOutput, AnalysisPlan, Column, Dataset, Derivation, SampleCut } from "../types";
+import { cutsOf, isCategorical, isScore, levelOfRow, levelsOf, type Finished, type SpecOf } from "../run/context";
 import { expressionToR, parseExpression, R_EXPRESSION_HELPERS } from "../run/expression";
 import { isBlank, prepare } from "../run/prepare";
 import { compareCode, describeCode } from "./groupCode";
 import { helpersFor } from "./helpers";
 import { agreementCode, correlationCode, pairedCode } from "./measureCode";
 import { diagnosticCode, regressionCode, rocCode, survivalCode } from "./modelCode";
-import { frameCode, isNumericColumn, note, rLevels, rName, rString, rVector } from "./rcode";
+import { filterCode, frameCode, isNumericColumn, note, report, rLevels, rName, rString, rVector } from "./rcode";
 
 /** The clean data as CSV: stored codes, blanks for missing, one header row of column ids. */
 export function datasetToCsv(dataset: Dataset): string {
@@ -49,7 +49,8 @@ export function analysisCode(f: Finished, data: Dataset): string {
       case "agreement": return agreementCode(f as Finished<SpecOf<"agreement">>);
     }
   })();
-  return [...head, frameCode(data, f.spec), "", body.join("\n\n")].join("\n");
+  const cuts = cutsOf(f.results).flatMap((c) => c.at.map((_, i) => report(`${f.spec.id}.cut.${c.id}.${i + 1}`, `cuts$${rName(c.id)}[${i + 1}]`, "Cut-off taken from the sample")));
+  return [...head, frameCode(data, f.spec), ...(cuts.length ? ["", ...cuts] : []), "", body.join("\n\n")].join("\n");
 }
 
 function columnCode(data: Dataset, c: Column, frame: "d" | "raw"): string | null {
@@ -57,6 +58,31 @@ function columnCode(data: Dataset, c: Column, frame: "d" | "raw"): string | null
   if (!isCategorical(c) || isScore(c)) return null;
   const levels = rLevels(levelsOf(data, c));
   return `${at} <- factor(${at}, levels = ${rVector(levels.map((l) => l.value))},\n  labels = ${rVector(levels.map((l) => l.label))})`;
+}
+
+const CUT_SAMPLE = `# Groups made at cut-offs that come from the sample itself.
+# share: 0.5 is the median, c(1/3, 2/3) the tertiles; sds: that many SDs from the mean.
+cuts <- list()
+cut_sample <- function(x, share = NULL, sds = NULL, upper = FALSE, own = TRUE) {
+  own <- x[which(own & !is.na(x))]              # the patients who set the cut-offs
+  at <- if (is.null(sds)) quantile(own, share, names = FALSE) else mean(own) + sds * sd(own)
+  tiny <- 1e-9 * max(abs(x), na.rm = TRUE)      # equal numbers can differ in the last stored digit
+  group <- rep(1, length(x))
+  for (k in at) group <- group + (if (upper) x >= k - tiny else x > k + tiny)
+  list(at = at, group = group)
+}`;
+const SHARES = { median: "0.5", tertiles: "c(1/3, 2/3)", quartiles: "c(1/4, 2/4, 3/4)", mean_sd: "" } as const;
+
+function cutCode(data: Dataset, d: Derivation, cut: SampleCut, column: Column, value: string): string {
+  const id = rName(d.id);
+  const sds = [...new Set(cut.sd ?? [])].sort((a, b) => a - b);
+  const own = cut.among?.length ? `, own = ${cut.among.map((f) => filterCode(data, f)).join(" & ")}` : "";
+  return [
+    note(column.cut?.text ?? d.label),
+    `made <- cut_sample(with(raw, ${value}), ${cut.at === "mean_sd" ? `sds = ${rVector(sds)}` : `share = ${SHARES[cut.at]}`}${cut.equal === "upper" ? ", upper = TRUE" : ""}${own})`,
+    `cuts$${id} <- made$at`,
+    `raw$${id} <- ${rVector((column.levels ?? []).map((l) => l.value))}[made$group]`,
+  ].join("\n");
 }
 
 const TO_CODE = [
@@ -89,6 +115,7 @@ export function generateRScript(dataset: Dataset, plan: AnalysisPlan, outputs: r
     const column = prepared.dataset.columns.find((c) => c.id === d.id);
     if (column) columns.push(column);
     const code = expressionToR(tree);
+    if (d.cut && column?.cut) return cutCode({ ...dataset, columns }, d, d.cut, column, code);
     const value = tree.type === "boolean" ? `as.numeric(${code})` : tree.type === "date" ? `as.character(${code})` : code;
     // The rule may give stored codes or their labels; both become the codes.
     const levels = column?.levels;
@@ -120,7 +147,7 @@ export function generateRScript(dataset: Dataset, plan: AnalysisPlan, outputs: r
       `raw <- read.csv(${rString(csvName)}, colClasses = "character", na.strings = "", check.names = FALSE)`,
       ...(numeric.length ? [`numbers <- ${rVector(numeric)}`, "raw[numbers] <- lapply(raw[numbers], as.numeric)"] : []),
     ].join("\n"),
-    ...(derived.length ? ["# ---- New columns ----", ...(derived.some((d) => /(finite_only|safe_divide|row_mean|row_sum|first_present|round_half_up)\(/.test(d)) ? [R_EXPRESSION_HELPERS.trim()] : []), ...(derived.some((d) => d.includes("to_code(")) ? [TO_CODE] : []), derived.join("\n")] : []),
+    ...(derived.length ? ["# ---- New columns ----", ...(derived.some((d) => /(finite_only|safe_divide|row_mean|row_sum|first_present|round_half_up)\(/.test(d)) ? [R_EXPRESSION_HELPERS.trim()] : []), ...(derived.some((d) => d.includes("to_code(")) ? [TO_CODE] : []), ...(derived.some((d) => d.includes("cut_sample(")) ? [CUT_SAMPLE] : []), derived.join("\n")] : []),
     ["# ---- Name the categories ----", "# The first category of each is the reference unless a model says otherwise.", "d <- raw", ...factors].join("\n"),
     ["# ---- Small functions that print the results ----", helpers].join("\n"),
     body,

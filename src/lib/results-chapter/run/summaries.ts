@@ -15,7 +15,10 @@ export interface NumericGroup { label: string; value: string | number | null; si
 export interface CategoryCount { value: string | number; label: string; count: number; percent: number | null; ci: Interval | null }
 export interface CategoryGroup { label: string; value: string | number | null; size: number; n: number; missing: number; counts: CategoryCount[] }
 
-export interface NumericSummaryDetails { kind: "numeric"; style: "mean_sd" | "median_iqr" | "mean_se"; groups: NumericGroup[]; overall: NumericGroup }
+export interface NumericSummaryDetails { kind: "numeric"; style: "mean_sd" | "median_iqr" | "mean_se"; groups: NumericGroup[]; overall: NumericGroup;
+  /** Mean ± SD and median (IQR) are both shown. `style` is then the one the rule chose, which the text quotes. */
+  both?: true;
+}
 export interface CategorySummaryDetails { kind: "category"; groups: CategoryGroup[]; overall: CategoryGroup }
 export type SummaryDetails = NumericSummaryDetails | CategorySummaryDetails;
 export const summaryDetails = (r: StatResult | undefined): SummaryDetails | null =>
@@ -41,13 +44,13 @@ function result(label: string, n: number, details: SummaryDetails, choices: stri
   return { method: "describe", label, n, estimates: [], details: details as unknown as Record<string, unknown>, choices, assumptions: [], warnings: [], status: "ok" };
 }
 
-export function numericSummary(column: Column, groups: GroupOfRows[], style: NumericSummaryDetails["style"]): StatResult {
+export function numericSummary(column: Column, groups: GroupOfRows[], style: NumericSummaryDetails["style"], both = false): StatResult {
   const one = (g: GroupOfRows): NumericGroup => ({
     label: g.label, value: g.level?.value ?? null, size: g.rows.length, summary: summarise(numbersOf(g.rows, column.id)),
   });
   const overall = one(everyone(groups.flatMap((g) => g.rows)));
-  return result(`Summary of ${column.label}`, overall.summary?.n ?? 0, { kind: "numeric", style, groups: groups.map(one), overall }, [
-    style === "median_iqr" ? "median with the 25th and 75th percentiles (R type 7)" : style === "mean_se" ? "mean with its standard error" : "mean with the standard deviation (n − 1)",
+  return result(`Summary of ${column.label}`, overall.summary?.n ?? 0, { kind: "numeric", style, groups: groups.map(one), overall, ...(both ? { both } : {}) }, [
+    both ? "mean with the standard deviation (n − 1), and median with the 25th and 75th percentiles (R type 7)" : style === "median_iqr" ? "median with the 25th and 75th percentiles (R type 7)" : style === "mean_se" ? "mean with its standard error" : "mean with the standard deviation (n − 1)",
   ]);
 }
 

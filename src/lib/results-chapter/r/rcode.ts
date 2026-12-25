@@ -70,7 +70,7 @@ export function isNumericColumn(c: Column): boolean {
   return c.kind === "continuous" || c.kind === "ordinal" || c.kind === "binary";
 }
 
-function filterCode(data: Dataset, f: Filter): string {
+export function filterCode(data: Dataset, f: Filter): string {
   const column = columnOf(data, f.columnId);
   const at = `raw$${rName(f.columnId)}`;
   if (f.op === "notMissing") return `!is.na(${at})`;

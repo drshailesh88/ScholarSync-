@@ -1,6 +1,6 @@
 # How a test is chosen
 
-For a statistician to review. These rules apply only when neither the resident nor the Methods chapter names a test. The code is in `choose.ts`, `groups.ts` and `measures.ts`; a test keeps the thresholds below equal to the code.
+For a statistician to review. These rules apply only when neither the resident nor the Methods chapter names a test. The code is in `choose.ts`, `groups.ts`, `measures.ts`, `norms.ts`, `cuts.ts` and `models.ts`; a test keeps the thresholds below equal to the code.
 
 A named test always wins, with four exceptions, each stated under the table: a test for measurements named for categories (or the reverse), a two-group test named for three or more groups, a test of means when a group has one patient, and chi-square when expected counts are too small.
 
@@ -58,6 +58,48 @@ The usual alternatives are also calculated: Student or ANOVA, Welch and the rank
 ## Direction
 
 Every difference is the second group minus the first, or the later occasion minus the earlier. Every odds, risk or hazard ratio is the second group against the first, or a category against its stated reference.
+
+## Backward selection
+
+Only when the plan asks for it, for logistic and Cox regression. The full model is always reported beside the selected one.
+
+- **Patients:** fixed at the start as those with every variable of the full model recorded. Every step uses them, so both models have the same number of patients. It is printed for each.
+- **By P value:** each variable is tested with the likelihood ratio test (or the Wald test, if named). The one with the largest P is removed while that P is above the limit in the plan. The program has no default limit.
+- **By AIC:** the variable whose removal lowers the AIC most is removed, until no removal lowers it. This is R's `step()`.
+- A variable with several categories is kept or removed as a whole. Variables that the plan always keeps are never removed.
+- A variable that only repeats the others is removed first; of several, the last listed. Equal P values or AICs: the first listed goes.
+- If the plan also screens by univariable P value, screening comes first and its result is the full model.
+- If the full model cannot be fitted (for example a category with no events), nothing is selected and the reason is given. Firth's method and other families keep the full model, with a warning.
+- **Wording:** the findings are told from the full model. The estimates of the selected model are listed but never called significant or set in bold. The text, the table, the figure and the Methods say that such a model looks more certain than it is.
+
+If every variable is removed, only the full model is shown.
+
+## Groups made from the sample itself
+
+At the median, tertiles, quartiles, or a stated number of SDs from the mean, also of a before-after change.
+
+- Medians, tertiles and quartiles are interpolated as R does by default (type 7). SPSS interpolates differently, so its tertiles and quartiles can differ slightly in a small sample.
+- **A value equal to the cut-off goes to the lower group**, unless the plan says upper. The table footnote states the cut-off and the side.
+- The cut-off comes from every patient with a value, even when an analysis is limited to some of them. The plan can name others, such as controls only; the footnote then says so.
+- Values that differ only by the computer's rounding (one part in a thousand million) count as equal.
+- Refused, with the reason: everyone has the same value, everyone falls on one side, two cut-offs coincide, or a median, tertile or quartile group is empty because many patients share a value.
+- Comparing the groups on the measurement that made them gives a warning: they must differ in it.
+
+## Comparison with a published value
+
+The published value comes from the resident and is taken as exact. A missing source gives a warning.
+
+- **Measurement, normal, or more than 50 patients:** one-sample t test.
+- **Measurement, not normal, or a score, up to 50 patients:** one-sample Wilcoxon signed-rank test. It takes the published value as a median, and a warning says so. Patients with exactly the published value are left out of the ranking.
+- **Category:** exact binomial test with the Clopper-Pearson interval. If named, the z test without continuity correction, with the Wilson interval.
+- **Which category:** the plan must name it. It is worked out only when the two categories read yes and no, present and absent, positive and negative, true and false, or done and not done. Anything else, such as codes 1 and 2 or male and female, is refused. The table and the text always name the category.
+- A proportion must be between 0 and 1. A percentage such as 35 is refused, not converted.
+
+Every difference is these patients minus the published value.
+
+## Mean and median together
+
+With the summary "both", a measurement takes two labelled lines, mean ± SD and median (IQR). The test is chosen by the rules above, exactly as without it, and the footnote names it.
 
 ## Survival
 

@@ -1,6 +1,8 @@
 /** What every builder (tables, figures, prose, teaching, R) needs about one finished analysis. */
 import type { AnalysisSpec, Column, Dataset, Level, Row, StatResult } from "../types";
+import type { Selected } from "../stats/selection";
 import { isBlank, matchLevel } from "./prepare";
+import type { Sample, SampleCutOff } from "./runAnalysis";
 
 export interface KeyedResult {
   key: string;
@@ -25,6 +27,17 @@ export const predictorsOf = (spec: SpecOf<"regression">): string[] => [...new Se
 /** Which predictors the P value screen let into the multivariable model. In `details.selection`. */
 export interface Selection { below: number; entered: { id: string; p: number | null; kept: boolean }[]; left: { id: string; p: number | null }[] }
 export const selectionOf = (results: readonly KeyedResult[]): Selection | undefined => results.find((r) => r.key === "multi")?.result.details.selection as Selection | undefined;
+
+/** What backward selection did, on the full model when a variable was removed and on the only model when none was. */
+export interface Backward extends Omit<Selected, "rowIndex"> { labels: Record<string, string> }
+export const backwardOf = (results: readonly KeyedResult[]): Backward | undefined => results.find((r) => r.result.details.backward !== undefined)?.result.details.backward as Backward | undefined;
+/** Said wherever a selected model is shown. */
+export const TOO_CERTAIN = "A model chosen this way looks more certain than it is: the same patients chose the variables and tested them, so its P values are too small and its confidence intervals too narrow.";
+
+/** Groups made from the sample itself that these results use. */
+export const cutsOf = (results: readonly KeyedResult[]): SampleCutOff[] => (results[0]?.result.details.sample as Sample | undefined)?.cuts ?? [];
+/** In the results of "describe": the test against a published value. */
+export const normKey = (id: string): string => `${id}__norm`;
 
 export function columnOf(data: Dataset, id: string): Column {
   return data.columns.find((c) => c.id === id) ?? { id, label: id, kind: "text", missing: 0, sourceIndex: -1 };
@@ -91,6 +104,14 @@ export function labelWithUnit(c: Column): string {
 
 const YES = /^(yes|y|present|positive|\+|\+ve|true|done|abnormal|event|died|dead|death)$/i;
 const NO = /^(no|n|absent|negative|-|-ve|false|not done|normal|no event|none|nil|alive|survived)$/i;
+const PLAIN_YES = /^(yes|y|present|positive|\+|\+ve|true|done)$/i;
+const PLAIN_NO = /^(no|n|absent|negative|-|-ve|false|not done|nil)$/i;
+/** The level that can only mean "yes", whichever of the two comes first; undefined when it would be a guess. */
+export function certainYes(levels: readonly Level[]): Level | undefined {
+  if (levels.length !== 2) return undefined;
+  const yes = levels.filter((l) => PLAIN_YES.test(l.label.trim()));
+  return yes.length === 1 && levels.some((l) => PLAIN_NO.test(l.label.trim())) ? yes[0] : undefined;
+}
 /** Yes/no variables take one table row (the event); Male/Female take two. */
 export function isYesNo(levels: readonly Level[]): boolean {
   return levels.length === 2 && NO.test(levels[0].label.trim()) && YES.test(levels[1].label.trim());

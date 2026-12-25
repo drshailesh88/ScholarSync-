@@ -4,11 +4,11 @@
  * others, and nothing misleading is printed in its place.
  */
 import { refuse } from "../stats/support";
-import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, Dataset, ResultFigure, ResultTable } from "../types";
+import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, CutUsed, Dataset, ResultFigure, ResultTable } from "../types";
 import { analysisCode } from "../r/generate";
 import { buildFigures } from "../write/buildFigures";
 import { buildTables } from "../write/tables";
-import type { Finished, KeyedResult, SpecOf } from "./context";
+import { cutsOf, type Finished, type KeyedResult, type SpecOf } from "./context";
 import { runCompare, runDescribe } from "./groups";
 import { runAgreement, runCorrelation, runPaired } from "./measures";
 import { runDiagnostic, runRegression, runRoc, runSurvival } from "./models";
@@ -18,7 +18,12 @@ import { patientNamer, readableResult, type RowOrigins } from "./wording";
 
 export const REFUSED_KEY = "analysis";
 /** Kept in every result's details, so that the text can say who was analysed. */
-export interface Sample { records: number; included: number; missing: { label: string; count: number }[] }
+export interface Sample {
+  records: number; included: number; missing: { label: string; count: number }[];
+  /** Groups made from the sample itself that this analysis uses. */
+  cuts?: SampleCutOff[];
+}
+export interface SampleCutOff extends Pick<CutUsed, "at" | "text" | "method"> { id: string; label: string }
 
 /**
  * `rowOrigins` (from the ingest step) lets a warning name the row of the resident's own
@@ -56,7 +61,11 @@ function runOne(prepared: Prepared, spec: AnalysisSpec, primary?: string, rowOri
     const c = data.columns.find((x) => x.id === id);
     return c && c.missing > 0 ? [{ label: c.label, count: c.missing }] : [];
   });
-  const sample: Sample = { records: whole.rows.length, included: data.rows.length, missing };
+  const cuts = attempt(() => columnsOf(spec), [], false).flatMap((id): SampleCutOff[] => {
+    const c = whole.columns.find((x) => x.id === id);
+    return c?.cut ? [{ id, label: c.label, at: c.cut.at, text: c.cut.text, method: c.cut.method }] : [];
+  });
+  const sample: Sample = { records: whole.rows.length, included: data.rows.length, missing, ...(cuts.length ? { cuts } : {}) };
   const name = patientNamer(whole, data, rowOrigins);
   results = results.map((r) => {
     const result = readableResult(r.result, name);
@@ -71,10 +80,16 @@ export function assemble(finished: Finished, whole: Dataset): AnalysisOutput {
   if (spec.type === "roc") finished = withRocModels(finished as Finished<SpecOf<"roc">>);
   return {
     spec, results,
-    tables: attempt<ResultTable[]>(() => buildTables(finished), []),
+    tables: attempt<ResultTable[]>(() => withCutNotes(buildTables(finished), finished), []),
     figures: attempt<ResultFigure[]>(() => buildFigures(finished), []),
     rCode: attempt(() => analysisCode(finished, whole), `# ${spec.id}: the R code could not be written`),
   };
+}
+
+/** The cut-offs that came from the sample are stated under the first table. */
+function withCutNotes(tables: ResultTable[], f: Finished): ResultTable[] {
+  const cuts = cutsOf(f.results);
+  return cuts.length ? tables.map((t, i) => (i ? t : { ...t, footnotes: [...t.footnotes, ...cuts.map((c) => c.text)] })) : tables;
 }
 
 function reason(e: unknown): string {

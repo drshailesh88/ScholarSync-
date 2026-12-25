@@ -43,6 +43,7 @@ import {
   vifCheck,
   zCritical,
   type CoefficientRow,
+  type ModelFit,
   type RegressionOptions,
   type TermRow,
 } from "./regression";
@@ -1022,4 +1023,19 @@ export function coxRegression(dataset: Dataset, options: CoxOptions): StatResult
       status: "ok",
     };
   });
+}
+
+/** Fits Cox models to the same patients with different columns; none at all gives the model without predictors. */
+export function coxFitter(dataset: Dataset, times: string, events: string, rowIndex: number[], ties: TieMethod = "efron", eventValue?: string | number): (x: Matrix) => ModelFit {
+  const coding = eventCoding(dataset, events, eventValue);
+  const time = followUp(dataset, times, rowIndex);
+  const event = Float64Array.from(rowIndex, (i) => coding.is(dataset.rows[i][events]));
+  return (x) => {
+    if (x.cols === 0) {
+      const order = Array.from({ length: x.rows }, (_, i) => i).sort((a, b) => time[a] - time[b]);
+      return { logLik: coxEvaluate(x, new Float64Array(x.rows), time, event, order, ties).ll, beta: new Float64Array(0), cov: matrix(0, 0), converged: true };
+    }
+    const fit = fitCox(x, time, event, ties);
+    return { logLik: fit.logLik, beta: fit.beta, cov: fit.cov, converged: fit.converged };
+  };
 }

@@ -1,11 +1,38 @@
 /** R for describing patients and comparing groups. */
 import type { StatResult } from "../types";
-import { columnOf, isCategorical, isScore, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { columnOf, isCategorical, isScore, levelsOf, normKey, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
 import { isBlank } from "../run/prepare";
 import { alternativesOf } from "../run/alternatives";
 import { leftOutOf } from "../run/groups";
 import { summaryDetails } from "../run/summaries";
-import { frameName, note, ref, rString, settled } from "./rcode";
+import { publishedOf } from "../run/norms";
+import { frameName, note, ref, rLabel, rString, rValue, settled } from "./rcode";
+
+const YES_NO = (v: boolean): string => (v ? "TRUE" : "FALSE");
+
+/** One comparison with a published value. */
+function normCode({ spec, data, results }: Finished<SpecOf<"describe">>, id: string): string {
+  const column = columnOf(data, id);
+  const key = normKey(id);
+  const r = okResult(results, key);
+  const p = publishedOf(r);
+  if (!r || !p) return note(`${column.label}: not compared with a published value. ${resultOf(results, key)?.refusal ?? ""}`);
+  const at = ref(frameName(spec), id);
+  const name = rString(`${spec.id}.${key}`);
+  const lines = [note(`${column.label} against the published value ${p.value}${p.source ? ` (${p.source})` : ""}: ${r.label}`)];
+  if (p.kind === "category") {
+    const level = levelsOf(data, column).find((l) => l.label === p.level);
+    lines.push(`report_norm_share(${name}, ${at} == ${isCategorical(column) ? rLabel(data, column, level?.value ?? p.level) : rValue(level?.value ?? p.level)}, ${p.value}, exact = ${YES_NO(r.method === "exact_binomial")})`);
+    return lines.join("\n");
+  }
+  if (r.method === "one_sample_t") lines.push(`report_norm(${name}, ${at}, ${p.value})`);
+  else lines.push(`x <- ${at}[!is.na(${at})]`, `report_signed_rank(${name}, x, ${p.value}, places = ${Number(r.details.differenceDecimals)}, exact = ${YES_NO(r.details.exact === true)})`);
+  for (const a of alternativesOf(r)) {
+    const test = a.method === "one_sample_t" ? `t.test(${at}, mu = ${p.value})` : `suppressWarnings(wilcox.test(round(${at} - ${p.value}, ${a.places ?? 10}), exact = ${YES_NO(a.exact === true)}, correct = TRUE))`;
+    lines.push(note("The answer depends on the test, so here is the P value of the other usual test"), `report(${rString(`${spec.id}.${key}.alt.${a.method}.p`)}, ${test}$p.value, ${rString(`P value: ${a.label}`)})`);
+  }
+  return lines.join("\n");
+}
 
 const refusedNote = (label: string, r: StatResult | undefined): string => note(`${label}: not tested. ${r?.refusal ?? ""}`);
 const factorOf = (at: string, categorical: boolean): string => (categorical ? at : `factor(${at})`);
@@ -20,6 +47,7 @@ export function describeCode({ spec, data, results }: Finished<SpecOf<"describe"
       if (!d) return refusedNote(column.label, resultOf(results, id));
       return `${note(column.label)}\n${d.kind === "numeric" ? "report_summary" : "report_counts"}(${rString(`${spec.id}.${id}`)}, ${d.kind === "numeric" ? ref(frame, id) : factorOf(ref(frame, id), isCategorical(column) && !isScore(column))}, everyone)`;
     }),
+    ...Object.keys(spec.norms ?? {}).map((id) => normCode({ spec, data, results }, id)),
   ];
 }
 

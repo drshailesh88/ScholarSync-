@@ -1,7 +1,9 @@
 /** Derived columns and row filters, applied before any analysis runs. */
-import type { AnalysisPlan, AnalysisSpec, Column, Dataset, Filter, Level, Row } from "../types";
-import { columnType, dayNumber, evaluate, parseExpression } from "./expression";
-import { formatNumber, listText } from "../write/format";
+import type { AnalysisPlan, AnalysisSpec, Column, Dataset, Derivation, Filter, Level, Row } from "../types";
+import { settle } from "../stats/support";
+import { columnsUsed, columnType, dayNumber, evaluate, parseExpression, type Expr } from "./expression";
+import { cutSample } from "./cuts";
+import { dataDecimals, formatNumber, listText } from "../write/format";
 
 export interface Prepared {
   dataset: Dataset;
@@ -43,6 +45,12 @@ export function prepare(dataset: Dataset, plan: Pick<AnalysisPlan, "derivations"
     try {
       if (!/^[a-z][a-z0-9_]*$/.test(d.id)) throw new Error("the id must be lower-case letters, digits and underscores");
       const tree = parseExpression(d.expression, columns);
+      if (d.cut) {
+        const { column, stored } = cutColumn({ name: dataset.name, columns, rows }, d, d.cut, tree);
+        rows.forEach((r, i) => { r[d.id] = stored[i]; });
+        columns.push(column);
+        continue;
+      }
       const categorical = d.kind === "binary" || d.kind === "nominal" || d.kind === "ordinal";
       let levels = d.levels?.length ? d.levels : d.kind === "binary" ? NO_YES : undefined;
       const values = rows.map((r) => {
@@ -80,6 +88,25 @@ export function prepare(dataset: Dataset, plan: Pick<AnalysisPlan, "derivations"
     }
   }
   return { dataset: { name: dataset.name, columns, rows }, failed, warnings };
+}
+
+/** A column whose groups come from the sample's own values. `data` holds the columns made so far. */
+function cutColumn(data: Dataset, d: Derivation, cut: NonNullable<Derivation["cut"]>, tree: Expr): { column: Column; stored: (string | number | null)[] } {
+  if (tree.type !== "number") throw new Error("groups can only be cut from a number");
+  const value = (r: Row): number | null => { const v = evaluate(tree, r); return typeof v === "number" && Number.isFinite(v) ? v : null; };
+  const values = data.rows.map(value);
+  const chosen = cut.among?.length ? applyFilters(data, cut.among).rows.map(value) : values;
+  const own = chosen.filter((v): v is number => v !== null);
+  const from = columnsUsed(tree);
+  const source = tree.kind === "column" ? data.columns.find((c) => c.id === tree.id) : undefined;
+  const units = new Set(from.map((id) => data.columns.find((c) => c.id === id)?.unit));
+  const plain = tree.kind === "column" || (tree.kind === "binary" && (tree.op === "-" || tree.op === "+"));
+  const unit = d.unit ?? (plain && units.size === 1 ? [...units][0] : undefined);
+  const decimals = dataDecimals(source ?? { id: d.id, label: d.label, kind: "continuous", missing: 0, sourceIndex: -1 }, settle(own));
+  const whose = cut.among?.length ? `the patients with ${describeFilters(data, cut.among)}` : "all patients";
+  const g = cutSample(values, own, cut, d.label, d.levels, unit, decimals, whose);
+  const stored = g.group.map((k) => (k === null ? null : g.levels[k].value));
+  return { stored, column: { id: d.id, label: d.label, kind: g.kind, levels: g.levels, missing: stored.filter((v) => v === null).length, sourceIndex: -1, cut: { ...g.cut, from } } };
 }
 
 /**
@@ -177,7 +204,7 @@ export function describeFilters(dataset: Dataset, filters: readonly Filter[] | u
 export function columnsOf(spec: AnalysisSpec): string[] {
   const own: (string | undefined)[] = (() => {
     switch (spec.type) {
-      case "describe": return spec.variables;
+      case "describe": return [...spec.variables, ...Object.keys(spec.norms ?? {})];
       case "compare_groups": return [spec.group, ...spec.variables];
       case "paired": return [...spec.measures, spec.group];
       case "correlation": return [...spec.variables, ...(spec.with ?? []), spec.by];

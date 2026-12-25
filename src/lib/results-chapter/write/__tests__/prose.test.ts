@@ -36,6 +36,16 @@ describe("checkProse", () => {
     expect(problems("The mean age was 1234.5 years.")).toEqual(["1234.5"]);
     expect(problems("There were 80 patients.")).toEqual([]);
   });
+  it("accepts raised digits in units and names, never as numbers", () => {
+    expect(problems("Body mass index is given in kg/m², area in cm² and volume in mm³.")).toEqual([]);
+    expect(problems("The χ² test was used, and R² is reported.")).toEqual([]);
+    expect(problems("There were ²⁰ patients.")).toEqual(["²", "⁰"]);
+    expect(problems("The count was given per 10⁹/L.")).toContain("⁹");
+    const [first, ...rest] = outputs;
+    const named = [{ ...first, spec: { ...first.spec, title: "Platelets (10⁹/L) by arm" } }, ...rest];
+    expect(checkProse("Platelets are given in 10⁹/L.", named).problems).toEqual([]);
+    expect(checkProse("Platelets are given in 10⁸/L.", named).ok).toBe(false);
+  });
   it("accepts references to real tables only", () => {
     expect(problems("See {{table:a1_table}}.")).toEqual([]);
     expect(problems("See {{table:a7_table}}.")).toEqual(["{{table:a7_table}}"]);

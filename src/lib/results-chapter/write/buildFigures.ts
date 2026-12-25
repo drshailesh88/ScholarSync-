@@ -1,7 +1,7 @@
 /** Chooses and draws the figures for each finished analysis. */
 import type { ResultFigure, StatResult } from "../types";
 import { rocModel } from "../run/rocModels";
-import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, type Finished, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
 import { coded, correlationPairs, pairKey } from "../run/measures";
 import { splitRows, summaryDetails } from "../run/summaries";
 import { linearRegression } from "../stats/regression";
@@ -71,7 +71,8 @@ export function compareFigures({ spec, data, results, primary }: Finished<SpecOf
 }
 
 export function regressionFigures({ spec, data, results }: Finished<SpecOf<"regression">>): ResultFigure[] {
-  const multi = okResult(results, "multi");
+  const chosenModel = okResult(results, "multi");
+  const multi = chosenModel ?? okResult(results, "full");
   const any = multi ?? results.find((r) => r.result.status === "ok")?.result;
   if (!any) return [];
   const effect = effectName(any, spec.family);
@@ -79,7 +80,8 @@ export function regressionFigures({ spec, data, results }: Finished<SpecOf<"regr
   if (!effect.ratio) return [];
   const rows: ForestRow[] = [];
   let count = 0;
-  const chosen = selectionOf(results)?.entered.map((e) => e.id);
+  const back = chosenModel && okResult(results, "full") ? backwardOf(results) : undefined;
+  const chosen = back?.final ?? selectionOf(results)?.entered.map((e) => e.id);
   const shown = predictorsOf(spec).filter((id) => !multi || !chosen || chosen.includes(id));
   for (const id of shown) {
     const model = multi ?? okResult(results, `uni_${id}`);
@@ -105,7 +107,7 @@ export function regressionFigures({ spec, data, results }: Finished<SpecOf<"regr
   const adjusted = multi !== undefined && shown.length > 1;
   const what = `${effect.long}s for ${inSentence(columnOf(data, spec.outcome).label)}`;
   return [forestPlot(
-    { id: `${spec.id}_figure`, title: `${adjusted ? "Adjusted" : "Unadjusted"} ${what}`, legend: `Squares are ${effect.long}s and lines their 95% confidence intervals, on a logarithmic scale. A line that crosses 1 is not statistically significant.${multi ? ` Multivariable model of ${multi.n} patients.` : ""}` },
+    { id: `${spec.id}_figure`, title: `${adjusted ? "Adjusted" : "Unadjusted"} ${what}`, legend: `Squares are ${effect.long}s and lines their 95% confidence intervals, on a logarithmic scale.${back ? "" : " A line that crosses 1 is not statistically significant."}${multi ? ` ${back ? "Model after backward selection" : "Multivariable model"} of ${multi.n} patients.${chosenModel && backwardOf(results) ? ` ${TOO_CERTAIN}` : ""}` : ""}` },
     { rows, xLabel: `${adjusted ? "Adjusted " : ""}${effect.long} (log scale)`, estimateHeader: `${effect.short} (95% CI)` },
   )];
 }

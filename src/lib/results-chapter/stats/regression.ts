@@ -980,6 +980,18 @@ export function logisticRegression(dataset: Dataset, options: LogisticOptions): 
 }
 
 /** Penalised log-likelihood in the original units (logistf's convention). */
+/** Only what model selection needs from a fit. */
+export interface ModelFit { logLik: number; beta: Float64Array; cov: Matrix; converged: boolean }
+
+/** Fits logistic models to the same patients with different columns. */
+export function logisticFitter(dataset: Dataset, outcome: string, rowIndex: number[], event?: string | number): (x: Matrix) => ModelFit {
+  const y = binaryValues(dataset, outcome, rowIndex, binaryCoding(dataset, outcome, event));
+  return (x) => {
+    const fit = fitGlm(x, y, binomialFamily);
+    return { logLik: fit.ll, beta: fit.beta, cov: fit.cov, converged: fit.converged };
+  };
+}
+
 function penaltyLogLik(x: Matrix, fit: GlmFit): number {
   let logDetRInverse = 0;
   for (let i = 0; i < x.cols; i++) logDetRInverse += Math.log(Math.abs(fit.rInverse.data[i * x.cols + i]));
@@ -1105,7 +1117,7 @@ function ratioRows(design: Design, beta: Float64Array, cov: Matrix, level: numbe
   });
 }
 
-function waldTerm(beta: Float64Array, cov: Matrix, columns: number[]): number | null {
+export function waldTerm(beta: Float64Array, cov: Matrix, columns: number[]): number | null {
   if (columns.length === 0) return null;
   const b = columns.map((c) => beta[c]);
   const s = symmetricSolve(submatrix(cov, columns, columns), b);

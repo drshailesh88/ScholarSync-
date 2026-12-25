@@ -169,6 +169,7 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
   for (const o of outputs) {
     [o.spec.title, o.spec.objective ?? "", o.spec.rationale ?? ""].forEach(addText);
     if (o.spec.type === "regression" && o.spec.select) addText(String(o.spec.select.below));
+    if (o.spec.type === "regression" && o.spec.backward?.by === "p") addText(String(o.spec.backward.removeAbove));
     for (const { result } of o.results) {
       if (result.status === "ok") visit(result, "");
       else { addText(result.refusal ?? ""); visit(result.details.sample, ""); }
@@ -188,6 +189,17 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
     if (review) numbers.add(String(review));
   }
   return { numbers, counts, words, percents, ratios, said: texts.join(" | ").toLowerCase() };
+}
+
+/** The raised digit in χ², R², kg/m² or 10⁹/L is part of a name or a unit, not a number to check. */
+function raisedInName(text: string, index: number, said: string): boolean {
+  if (!/[²³¹⁰⁴-⁹]/.test(text[index])) return false;
+  const before = /[^\s()[\],;]*$/.exec(text.slice(0, index))?.[0] ?? "";
+  if (text[index] === "²" && /[χRrη]$/.test(before)) return true;
+  if (/^[²³]$/.test(text[index]) && /(?:^|[/·\d])[cdkm]?m$/.test(before)) return true;
+  const after = /^[^\s()[\],;]*/.exec(text.slice(index))?.[0].replace(/[.:!?]+$/, "") ?? "";
+  // Any other unit must stand in the results exactly as written, and "12²" is never a unit.
+  return /\p{L}/u.test(before + after) && ` ${said.replace(/[()[\],;|]/g, " ")} `.includes(` ${(before + after).toLowerCase()} `);
 }
 
 /**
@@ -214,8 +226,7 @@ export function checkProse(text: string, outputs: readonly AnalysisOutput[], cle
   const plain = text.replace(/\{\{[^}]*\}\}?/g, (s) => " ".repeat(s.length));
 
   for (const m of plain.matchAll(/[^\p{ASCII}]/gu))
-    // χ² and R² are names, not numbers.
-    if (/\p{N}/u.test(m[0]) && !(m[0] === "²" && /[χRrη]/.test(plain[m.index - 1] ?? ""))) add(m[0], m.index, "Write numbers with ordinary digits so they can be checked.");
+    if (/\p{N}/u.test(m[0]) && !raisedInName(plain, m.index, said)) add(m[0], m.index, "Write numbers with ordinary digits so they can be checked.");
 
   for (const m of plain.matchAll(NUMBER)) {
     const token = m[0].replace(/,$/, "");

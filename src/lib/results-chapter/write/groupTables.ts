@@ -1,11 +1,12 @@
 /** "Table 1" and its relatives: describing patients and comparing groups. */
 import type { Column, Dataset, ResultTable, StatResult, TableCell } from "../types";
-import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import { columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, normKey, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
 import { alternativesNote } from "../run/alternatives";
+import { publishedOf, type Published } from "../run/norms";
 import { leftOutOf, type Replaced } from "../run/groups";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
-import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, pCell, rowLabel, statisticCell, table, testNote, theTest, type Abbreviation } from "./cells";
-import { dataDecimals, formatNumber, inSentence, listText, rangeText, summaryDigits } from "./format";
+import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, statisticCell, table, testNote, theTest, type Abbreviation } from "./cells";
+import { dataDecimals, formatNumber, inSentence, limitsText, listText, rangeText, summaryDigits } from "./format";
 
 /** Decimals used for every summary of one variable, so its row lines up. */
 export function digitsFor(data: Dataset, column: Column, spread: number | null | undefined): number {
@@ -27,7 +28,8 @@ function summaryCell(g: NumericGroup, style: NumericSummaryDetails["style"], dig
   return cell(summaryText(g, style, digits), style === "median_iqr" ? [s.median, s.q1, s.q3] : [s.mean, style === "mean_se" ? s.se : s.sd], { align: "center" });
 }
 
-interface VariableRows { rows: TableCell[][]; numeric: NumericSummaryDetails["style"] | null }
+type Style = NumericSummaryDetails["style"];
+interface VariableRows { rows: TableCell[][]; numeric: Style[] | null }
 /** The rows of one variable; `tail` goes on its first line. */
 function variableRows(data: Dataset, column: Column, summary: StatResult | undefined, withOverall: boolean, tail: TableCell[]): VariableRows {
   const d = summaryDetails(summary);
@@ -36,7 +38,17 @@ function variableRows(data: Dataset, column: Column, summary: StatResult | undef
     const spread = d.style === "median_iqr" ? d.overall.summary?.iqr : d.overall.summary?.sd;
     const digits = digitsFor(data, column, spread);
     const groups = d.groups.length === 1 ? d.groups : [...(withOverall ? [d.overall] : []), ...d.groups];
-    return { rows: [[rowLabel(`${labelWithUnit(column)}, ${STYLE_NAME[d.style]}`), ...groups.map((g) => summaryCell(g, d.style, digits)), ...tail]], numeric: d.style };
+    if (d.both) {
+      const styles: Style[] = ["mean_sd", "median_iqr"];
+      return {
+        rows: [
+          [rowLabel(labelWithUnit(column)), ...groups.map(() => blank()), ...tail],
+          ...styles.map((s) => [rowLabel(STYLE_NAME[s], 1), ...groups.map((g) => summaryCell(g, s, digits)), ...tail.map(() => blank())]),
+        ],
+        numeric: styles,
+      };
+    }
+    return { rows: [[rowLabel(`${labelWithUnit(column)}, ${STYLE_NAME[d.style]}`), ...groups.map((g) => summaryCell(g, d.style, digits)), ...tail]], numeric: [d.style] };
   }
   const groups: CategoryGroup[] = d.groups.length === 1 ? d.groups : [...(withOverall ? [d.overall] : []), ...d.groups];
   const levels = levelsOf(data, column);
@@ -66,16 +78,72 @@ export function describeTables({ spec, data, results }: Finished<SpecOf<"describ
     const r = resultOf(results, id);
     if (!r || r.status === "refused") return [];
     const v = variableRows(data, columnOf(data, id), r, true, []);
-    if (v.numeric) styles.add(v.numeric);
+    if (v.numeric) v.numeric.forEach((s) => styles.add(s));
     else categories = true;
     return v.rows;
   });
-  if (!rows.length) return [];
+  const norms = normTable(spec, data, results);
+  if (!rows.length) return norms;
   return [
     table(`${spec.id}_table`, spec.title || "Characteristics of the patients",
       [[head("Characteristic", { align: "left" }), { ...head(`All patients (n = ${data.rows.length})`), values: [data.rows.length] }]], rows,
       [spreadNote(styles), categories ? "Percentages are of the patients with a recorded value." : null, missingNote(spec.variables.map((id) => columnOf(data, id)))]),
+    ...norms,
   ];
+}
+
+/** The decimals a number was written with. */
+export const givenDecimals = (v: number): number => (String(v).split(".")[1] ?? "").length;
+/** "120", or "12%" for a proportion. */
+export const publishedText = (p: Published): string => (p.kind === "number" ? formatNumber(p.value, "decimal", givenDecimals(p.value)) : `${formatNumber(p.value, "proportion", Math.max(0, givenDecimals(Number((100 * p.value).toPrecision(12)))))}%`);
+export const levelTitle = (data: Dataset, column: Column, label: string): string => {
+  const levels = levelsOf(data, column);
+  const level = levels.find((l) => l.label === label);
+  const title = level ? eventLabel(column, level) : column.label;
+  // The category is always named, "yes" too: a published proportion is about one of them.
+  return title === column.label ? `${column.label}: ${label}` : title;
+};
+
+function normTable(spec: SpecOf<"describe">, data: Dataset, results: Finished["results"]): ResultTable[] {
+  const ids = Object.keys(spec.norms ?? {});
+  const tests = new Map<string, string[]>();
+  const styles = new Set<string>();
+  const sources: string[] = [];
+  let shares = false;
+  const rows = ids.flatMap((id) => {
+    const r = okResult(results, normKey(id));
+    const p = publishedOf(r);
+    if (!r || !p) return [];
+    const column = columnOf(data, id);
+    tests.set(r.label, [...(tests.get(r.label) ?? []), column.label]);
+    if (p.source) sources.push(`${column.label}, ${p.source}`);
+    const e = r.estimates[0];
+    const end = [statisticCell(r), pCell(r.p)];
+    if (p.kind === "category") {
+      shares = true;
+      const gap = cell(`${formatNumber(e.value, "proportion")}${e.ci ? ` (${limitsText(e.ci, "proportion")})` : ""}`, [100 * e.value, 100 * (e.ci?.low ?? NaN), 100 * (e.ci?.high ?? NaN)], { align: "center" });
+      return [[rowLabel(`${levelTitle(data, column, p.level)}, n (%)`), numberCell(p.n, "count"), countCell(p.count, p.n), cell(publishedText(p), [100 * p.value], { align: "center" }), gap, ...end]];
+    }
+    styles.add(p.style);
+    const s = p.summary;
+    const digits = digitsFor(data, column, p.style === "median_iqr" ? s.iqr : s.sd);
+    return [[rowLabel(`${labelWithUnit(column)}, ${STYLE_NAME[p.style]}`), numberCell(s.n, "count"), summaryCell({ label: "", value: null, size: s.n, summary: s }, p.style, digits), cell(publishedText(p), [p.value], { align: "center" }), estimateCell(e.value, e.ci, digits), ...end]];
+  });
+  if (!rows.length) return [];
+  const refused = ids.flatMap((id) => { const r = resultOf(results, normKey(id)); return r?.status === "refused" ? [`${columnOf(data, id).label} was not compared: ${r.refusal ?? ""}`] : []; });
+  return [table(
+    `${spec.id}_norms`, "Comparison of the patients with published values",
+    [[head("Characteristic", { align: "left" }), head("n"), head("These patients"), head("Published value"), head("Difference (95% CI)"), head("Test statistic"), head("P value")]], rows,
+    [
+      [spreadNote(styles)?.replace(/\.$/, ""), abbreviations("CI")].filter(Boolean).join("; "),
+      `Every difference is these patients minus the published value${shares ? "; for categories it is in percentage points" : ""}.`,
+      testNote(tests),
+      ...ids.map((id) => alternativesNote(columnOf(data, id).label, okResult(results, normKey(id)))),
+      sources.length ? `${sources.length > 1 ? "Sources" : "Source"} of the published ${sources.length > 1 ? "values" : "value"}: ${sources.join("; ")}.` : null,
+      "Published values are taken as exact, without the uncertainty of the study they came from.",
+      ...refused,
+    ],
+  )];
 }
 
 export interface PairRow { a: string; b: string; difference?: number; ci?: StatResult["estimates"][number]["ci"]; statistic?: number; p?: number; pAdjusted?: number }
@@ -121,7 +189,7 @@ export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_
     if (r?.status === "refused") refusals.push(`${column.label} was not tested: ${r.refusal ?? "the test could not be done"}`);
     const tail = [statisticCell(okResult(results, id)), r?.status === "ok" ? pCell(r.p) : blank("–")];
     const v = variableRows(data, column, resultOf(results, `${id}_summary`), withOverall, tail);
-    if (v.numeric) styles.add(v.numeric);
+    if (v.numeric) v.numeric.forEach((s) => styles.add(s));
     else categories = true;
     return v.rows;
   });
@@ -137,6 +205,7 @@ export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_
         ...replacedNotes(spec, data, results),
         ...spec.variables.map((id) => alternativesNote(columnOf(data, id).label, okResult(results, id))),
         ...leftOutNotes(spec, data, results),
+        ...spec.variables.filter((id) => group.cut?.from.includes(id) && okResult(results, id)).map((id) => `${group.label} was made from ${columnOf(data, id).label}, so the groups must differ in it and that P value means nothing.`),
         categories ? "Percentages are of the patients in each column with a recorded value." : null,
         missingNote([group, ...spec.variables.map((id) => columnOf(data, id))]),
         ...refusals,

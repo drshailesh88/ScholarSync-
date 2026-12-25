@@ -55,6 +55,21 @@ export interface Column {
   missing: number;
   /** Zero-based column index in the original sheet. */
   sourceIndex: number;
+  /** Set by the program on a column made with `Derivation.cut`: the cut-offs that were used. */
+  cut?: CutUsed;
+}
+
+export interface CutUsed {
+  /** The cut-offs, lowest first. */
+  at: number[];
+  /** Patients whose values set them. */
+  n: number;
+  /** Columns the groups were made from. */
+  from: string[];
+  /** One sentence for the reader: where the cut-offs are and where an equal value falls. */
+  text: string;
+  /** The same for the Methods, without the numbers. */
+  method: string;
 }
 
 export interface Dataset {
@@ -109,7 +124,59 @@ export interface Derivation {
   expression: string;
   unit?: string;
   levels?: Level[];
+  /**
+   * Turns the number that `expression` gives (a column such as "age", or a
+   * change such as "ldl_after - ldl_before") into groups, with the cut-offs
+   * worked out from this sample. `kind` is then "ordinal", or "binary" for two
+   * groups. `levels` may name the groups, lowest first, with values 1, 2, 3...;
+   * without it they are named from the cut-offs, e.g. "≤ 54.5".
+   */
+  cut?: SampleCut;
 }
+
+/** Cut-offs worked out from the sample itself. */
+export interface SampleCut {
+  /** median: 2 groups; tertiles: 3; quartiles: 4; mean_sd: one more than `sd` has numbers. */
+  at: "median" | "tertiles" | "quartiles" | "mean_sd";
+  /**
+   * For "mean_sd" only: where to cut, in SDs from the mean, smallest first.
+   * [2] cuts at mean + 2 SD, [-1] at mean - 1 SD, [-1, 1] at both, [0] at the mean.
+   */
+  sd?: number[];
+  /** Group that a value equal to a cut-off joins. Default "lower" (≤ goes with the lower group). */
+  equal?: "lower" | "upper";
+  /** Patients whose values set the cut-offs, e.g. healthy controls only. Default: everyone with a value. */
+  among?: Filter[];
+}
+
+/** A published value, given by the resident, to compare the sample with. */
+export interface Norm {
+  /** Mean in the column's own unit; for categories the proportion, between 0 and 1. */
+  value: number;
+  /**
+   * For categories: the stored value of the level counted. Needed unless the two
+   * categories read yes and no (or present/absent, positive/negative, true/false,
+   * done/not done); any other column is refused without it, never guessed.
+   */
+  level?: string | number;
+  /** Where the value comes from, in the resident's words. Printed under the table. */
+  source?: string;
+  /**
+   * Numbers: "one_sample_t" or "signed_rank" (the norm is then a median).
+   * Categories: "exact_binomial" or "z_proportion". "auto" is the t test, or signed
+   * rank for a small sample that is not normal; for categories the exact test.
+   */
+  test?: "auto" | "one_sample_t" | "signed_rank" | "exact_binomial" | "z_proportion";
+}
+
+/**
+ * Backward selection: start from the full model and remove one predictor at a
+ * time. "p" removes the least significant while its P is above `removeAbove`
+ * (0.10 is usual); "aic" removes whichever lowers the AIC most.
+ */
+export type BackwardSelection =
+  | { by: "p"; removeAbove: number; /** Default "lr", the likelihood-ratio test. */ test?: "lr" | "wald" }
+  | { by: "aic" };
 
 interface SpecBase {
   id: string;
@@ -121,7 +188,8 @@ interface SpecBase {
   rationale?: string;
 }
 
-export type SummaryStyle = "mean_sd" | "median_iqr" | "mean_se" | "auto";
+/** "both": mean ± SD and median (IQR) on two lines under each measurement. The test is chosen as for "auto". */
+export type SummaryStyle = "mean_sd" | "median_iqr" | "mean_se" | "both" | "auto";
 
 export type GroupTest =
   | "auto"
@@ -140,6 +208,8 @@ export type AnalysisSpec =
       type: "describe";
       variables: string[];
       summary?: SummaryStyle;
+      /** Published values to compare the sample with, by column id; these need not be in `variables`. */
+      norms?: Record<string, Norm>;
     })
   /** "Table 1": variables by group, choosing or using the stated test. */
   | (SpecBase & {
@@ -187,10 +257,12 @@ export type AnalysisSpec =
       reference?: Record<string, string | number>;
       univariable?: boolean;
       multivariable?: boolean;
-      /** Always in the multivariable model, whatever `select` does. */
+      /** Always in the multivariable model, whatever `select` or `backward` does. */
       keep?: string[];
       /** Enter only predictors whose univariable P is below this value. */
       select?: { below: number };
+      /** Backward selection, logistic and cox only; after `select` if both are given. The full model is reported beside it. */
+      backward?: BackwardSelection;
       /** Firth's penalised likelihood, for few events; logistic only. */
       firth?: boolean;
     })

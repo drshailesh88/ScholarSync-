@@ -6,7 +6,8 @@
 import type { AnalysisOutput, StatResult } from "../types";
 import { alternativesOf } from "../run/alternatives";
 import { RULES } from "../run/choose";
-import type { Selection } from "../run/context";
+import { cutsOf, TOO_CERTAIN, type Backward, type Selection } from "../run/context";
+import { backwardRule } from "./backward";
 import { summaryDetails } from "../run/summaries";
 import { rocModel } from "../run/rocModels";
 import { packagesUsed } from "../r/generate";
@@ -23,13 +24,14 @@ export function methodsText(outputs: readonly AnalysisOutput[]): string {
 
   // Describing.
   const summaries = used.flatMap((u) => summaryDetails(u.r) ?? []);
-  const styles = new Set(summaries.map((d) => (d.kind === "numeric" ? d.style : "count")));
+  const styles = new Set(summaries.map((d) => (d.kind === "numeric" ? (d.both ? "both" : d.style) : "count")));
   const described = [
     styles.has("mean_sd") ? "mean ± standard deviation (SD)" : "",
     styles.has("mean_se") ? "mean ± standard error (SE)" : "",
     styles.has("median_iqr") ? "median with interquartile range (IQR)" : "",
   ].filter(Boolean);
-  const measured = described.length ? `Continuous variables were summarised as ${described.length > 1 && styles.has("mean_sd") && styles.has("median_iqr") ? "mean ± standard deviation (SD) when roughly normally distributed and as median with interquartile range (IQR) otherwise" : listText(described, "or")}` : "";
+  const pair = "mean ± standard deviation (SD) and as median with interquartile range (IQR)";
+  const measured = styles.has("both") ? `Continuous variables were summarised ${described.length ? "" : "both "}as ${pair}` : described.length ? `Continuous variables were summarised as ${described.length > 1 && styles.has("mean_sd") && styles.has("median_iqr") ? "mean ± standard deviation (SD) when roughly normally distributed and as median with interquartile range (IQR) otherwise" : listText(described, "or")}` : "";
   const counted = styles.has("count") ? "categorical variables as number and percentage" : "";
   if (measured || counted) out.push(`${measured ? `${measured}${counted ? ", and " : ""}${counted}` : "Categorical variables were summarised as number and percentage"}.`);
 
@@ -102,6 +104,18 @@ paired.has("rm_anova") ? "repeated-measures analysis of variance" : "",
   if (paired.has("linear_mixed_model")) out.push("A linear mixed model with a random intercept for each patient was fitted by restricted maximum likelihood, with Satterthwaite degrees of freedom, so that patients with a missing measurement were kept.");
   if (between.some((u) => u.spec.type === "paired")) out.push("The change from the first to the last measurement was compared between the groups.");
 
+  // Published values.
+  const norms = names(used.filter((u) => u.spec.type === "describe" && u.key.endsWith("__norm")));
+  const against = [
+    norms.has("one_sample_t") ? "the one-sample t test" : "", norms.has("one_sample_signed_rank") ? "the one-sample Wilcoxon signed-rank test, which takes the published value as a median" : "",
+    norms.has("exact_binomial") ? "the exact binomial test" : "", norms.has("z_proportion") ? "the one-sample z test for a proportion" : "",
+  ].filter(Boolean);
+  if (against.length) out.push(`The patients were compared with published values by ${listText(against, "or")}. The published values were taken as exact.`);
+
+  // Groups made from the sample.
+  const cuts = [...new Set(outputs.flatMap((o) => (o.results.some((r) => r.result.status === "ok") ? cutsOf(o.results).map((c) => c.method) : [])))];
+  if (cuts.length) out.push(`${cuts.join(" ")} Cut-offs taken from the sample itself describe these patients and may not suit others.`);
+
   // Relations.
   const relations = names(of("correlation"));
   if (relations.size) out.push(`Correlation was measured with ${listText([relations.has("pearson") ? "Pearson's coefficient" : "", relations.has("spearman") ? "Spearman's rank coefficient" : "", relations.has("kendall") ? "Kendall's tau-b" : ""].filter(Boolean), "or")}.${of("correlation").some((u) => /__in_g\d+$/.test(u.key)) ? " The same coefficient was also calculated inside each group." : ""}`);
@@ -165,7 +179,12 @@ function regressionMethods(used: { spec: AnalysisOutput["spec"]; key: string; r:
     const limits = listText([...new Set(screened.map((d) => String(d.below)))]);
     out.push(`Each factor was first tested alone, and those with a P value below ${limits} were entered together in the multivariable model${screened.some((d) => d.entered.some((e) => e.kept)) ? "; factors that the plan always keeps were entered whatever their P value" : ""}. Choosing factors by their P value is a weak practice: it can leave out a real confounder and makes the remaining P values look smaller than they should, so this model is best read as exploratory.`);
   }
-  if (multi.some((u) => !u.r.details.selection) && used.some((u) => u.key.startsWith("uni_"))) out.push("Each factor was tested alone and then all factors stated in the plan were entered together; none was dropped because of its P value.");
+  const selected = used.flatMap((u) => (u.r.details.backward as Backward | undefined) ?? []);
+  if (selected.length) {
+    const rules = [...new Set(selected.map(backwardRule))];
+    out.push(`Backward selection was applied to the multivariable model: ${rules.join("; in another analysis, ")}. A variable with several categories was kept or removed as a whole, and every step used the same patients.${selected.some((b) => b.kept.length) ? " Variables that the plan always keeps were never removed." : ""} The full model is reported beside it, and the findings are told from the full model. ${TOO_CERTAIN}`);
+  }
+  if (multi.some((u) => !u.r.details.selection && !u.r.details.backward && !used.some((f) => f.spec === u.spec && f.key === "full")) && used.some((u) => u.key.startsWith("uni_"))) out.push("Each factor was tested alone and then all factors stated in the plan were entered together; none was dropped because of its P value.");
   const checks = [
     used.some((u) => u.r.details.hosmerLemeshow) ? "the Hosmer-Lemeshow test" : "",
     used.some((u) => u.r.assumptions.some((a) => /vif/i.test(`${a.name} ${a.detail}`))) ? "variance inflation factors" : "",

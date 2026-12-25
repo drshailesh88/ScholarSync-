@@ -2,11 +2,13 @@
 import { compareTests, diagnosticAccuracy } from "../stats/diagnostic";
 import { linearRegression, logisticRegression, poissonRegression, riskRatioRegression, type CoefficientRow, type TermRow } from "../stats/regression";
 import { compareRoc, rocAnalysis } from "../stats/roc";
+import { backwardSelection } from "../stats/selection";
+import { Refusal } from "../stats/design";
 import { qchisq } from "../stats/distributions";
 import { finish, interval, refuse } from "../stats/support";
 import { coxRegression, kaplanMeier, logRankTest, type KaplanMeierCurve } from "../stats/survival";
-import type { Dataset, StatResult } from "../types";
-import { columnOf, isCategorical, isScore, numbersOf, predictorsOf, scoresAsNumbers, type KeyedResult, type Selection, type SpecOf } from "./context";
+import type { BackwardSelection, Dataset, StatResult } from "../types";
+import { columnOf, isCategorical, isScore, numbersOf, predictorsOf, scoresAsNumbers, TOO_CERTAIN, type Backward, type KeyedResult, type Selection, type SpecOf } from "./context";
 import { addRocModels } from "./rocModels";
 import { splitRows } from "./summaries";
 
@@ -14,15 +16,15 @@ const withChoices = (r: StatResult, ...choices: string[]): StatResult => ({ ...r
 export const unique = (ids: readonly string[]): string[] => [...new Set(ids)];
 
 export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedResult[] {
-  const data = scoresAsNumbers(raw);
+  const whole = scoresAsNumbers(raw);
   const predictors = predictorsOf(spec);
   const outcome = columnOf(raw, spec.outcome);
   const firth = spec.firth === true && spec.family === "logistic";
   const reference = spec.reference
-    ? Object.fromEntries(Object.entries(spec.reference).filter(([id]) => predictors.includes(id) && isCategorical(columnOf(data, id))))
+    ? Object.fromEntries(Object.entries(spec.reference).filter(([id]) => predictors.includes(id) && isCategorical(columnOf(whole, id))))
     : undefined;
   const yesNo = outcome.kind === "binary" || outcome.levels?.length === 2;
-  const fit = (terms: string[]): StatResult => {
+  const fit = (terms: string[], data = whole): StatResult => {
     switch (spec.family) {
       case "linear": return linearRegression(data, { outcome: spec.outcome, predictors: terms, reference });
       case "logistic": return withProfileLimits(logisticRegression(data, { outcome: spec.outcome, predictors: terms, reference, firth }));
@@ -37,17 +39,23 @@ export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedRe
   };
   const single = predictors.length === 1;
   const select = single ? undefined : spec.select;
+  const suits = spec.family === "cox" || (spec.family === "logistic" && !firth);
+  const back = single || !suits ? undefined : spec.backward;
   const uni = select !== undefined || (spec.univariable ?? (!single && spec.multivariable !== false));
-  const multi = single ? !uni : spec.multivariable ?? true;
+  const multi = single ? !uni : back !== undefined || (spec.multivariable ?? true);
   const scores = (ids: string[]): string[] => {
     const labels = ids.filter((id) => isScore(columnOf(raw, id))).map((id) => columnOf(raw, id).label);
     return labels.length ? [`entered as a number, not as separate categories: ${labels.join(", ")}`] : [];
   };
-  const aside = spec.firth && !firth ? ["Firth's method is for logistic regression only, so it was not used"] : [];
+  const aside = [
+    ...(spec.firth && !firth ? ["Firth's method is for logistic regression only, so it was not used"] : []),
+    ...(spec.backward && !suits ? [`backward selection works here only for ordinary logistic and Cox regression, so every variable was kept in the model`] : []),
+  ];
+  const finished = (model: StatResult, terms: string[]): KeyedResult[] => (back ? backward(spec, whole, model, terms, back, reference, fit) : [{ key: "multi", result: spec.backward && !suits ? { ...model, warnings: [...model.warnings, "Backward selection was asked for, but it works here only for ordinary logistic and Cox regression. Every variable was kept in the model."] } : model }]);
   const out: KeyedResult[] = [];
   if (uni) for (const p of predictors) out.push({ key: `uni_${p}`, result: withChoices(fit([p]), "one predictor at a time, each using every patient with that predictor and the outcome recorded", ...aside) });
   if (!multi && uni) return out;
-  if (!select) return [...out, { key: "multi", result: withChoices(fit(predictors), ...scores(predictors), ...aside) }];
+  if (!select) return [...out, ...finished(withChoices(fit(predictors), ...scores(predictors), ...aside), predictors)];
   // Screening by P value, because the plan asked for it.
   const screened = predictors.map((id) => ({ id, p: wholeP(out.find((r) => r.key === `uni_${id}`)?.result, id), kept: spec.keep?.includes(id) ?? false }));
   const enters = (s: (typeof screened)[number]): boolean => s.kept || (s.p !== null && s.p < select.below);
@@ -56,7 +64,53 @@ export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedRe
   const model = entered.length
     ? withChoices(fit(entered), `entered because their univariable P was below ${select.below}${spec.keep?.length ? " or the plan always keeps them" : ""}: ${entered.map((id) => columnOf(raw, id).label).join(", ")}`, ...scores(entered), ...aside)
     : refuse(`${spec.family}_regression`, "Multivariable model", raw.rows.length, `No predictor had a univariable P value below ${select.below}, so there was nothing to enter in a multivariable model.`);
-  return [...out, { key: "multi", result: { ...model, details: { ...model.details, selection } } }];
+  return [...out, ...(entered.length ? finished(model, entered) : [{ key: "multi", result: model }]).map((r) => (r.key === "multi" ? { ...r, result: { ...r.result, details: { ...r.result.details, selection } } } : r))];
+}
+
+/**
+ * The full model and, beside it, what backward selection leaves of it. Both use the
+ * same patients: those with every variable of the full model recorded.
+ */
+function backward(spec: SpecOf<"regression">, data: Dataset, full: StatResult, start: string[], rule: BackwardSelection, reference: Record<string, string | number> | undefined, fit: (terms: string[], data?: Dataset) => StatResult): KeyedResult[] {
+  const label = "Model after backward selection";
+  if (full.status !== "ok") return [{ key: "multi", result: { ...full, refusal: `Backward selection starts from the model with every variable, and that model could not be used. ${full.refusal ?? ""}` } }];
+  if (start.every((id) => spec.keep?.includes(id))) return [{ key: "multi", result: withChoices(full, "the plan keeps every variable, so backward selection had nothing to remove") }];
+  let chosen: Omit<Backward, "labels">;
+  let rows: number[];
+  try {
+    const { rowIndex, ...rest } = backwardSelection(data, { family: spec.family === "cox" ? "cox" : "logistic", outcome: spec.outcome, time: spec.time, predictors: start, keep: spec.keep, reference, rule });
+    [chosen, rows] = [rest, rowIndex];
+  } catch (e) {
+    if (!(e instanceof Refusal)) throw e;
+    return [{ key: "full", result: full }, { key: "multi", result: refuse(full.method, label, full.n, e.message) }];
+  }
+  const details: Backward = { ...chosen, labels: Object.fromEntries(start.map((id) => [id, columnOf(data, id).label])) };
+  const named = (ids: string[]): string => ids.map((id) => details.labels[id]).join(", ");
+  const how = [
+    chosen.by === "aic" ? "backward selection by AIC: at each step the variable whose removal lowered the AIC most was removed, until no removal lowered it (as R's step)"
+      : `backward selection by P value: at each step the least significant variable was removed while its P value was above ${chosen.removeAbove} (${chosen.test === "wald" ? "Wald test" : "likelihood ratio test"})`,
+    "a variable with several categories was kept or removed as a whole",
+    `every step used the same ${chosen.n} patients, those with every variable of the full model recorded`,
+    ...(chosen.kept.length ? [`always kept: ${named(chosen.kept)}`] : []),
+  ];
+  const marked = { ...full, details: { ...full.details, backward: details } };
+  if (!chosen.steps.length) return [{ key: "multi", result: withChoices(marked, ...how, "no variable was removed, so the selected model is the full model") }];
+  if (!chosen.final.length) return [{ key: "full", result: withChoices(marked, ...how) }, { key: "multi", result: refuse(full.method, label, full.n, "Backward selection removed every variable, so no model was left.") }];
+  // Patients outside the full model lose their outcome here, so that the smaller model cannot bring them back.
+  const used = new Set(rows);
+  const same: Dataset = { ...data, rows: data.rows.map((r, i) => (used.has(i) ? r : { ...r, [spec.outcome]: null })) };
+  const model = fit(chosen.final, same);
+  if (model.status === "ok" && model.n !== full.n) return [{ key: "full", result: withChoices(marked, ...how) }, { key: "multi", result: refuse(full.method, label, model.n, `The selected model would rest on ${model.n} patients and the full model on ${full.n}, so the two cannot be set side by side.`) }];
+  const missing = /^missing data:/;
+  const left = `chosen by backward selection from ${named(chosen.start)}; removed: ${chosen.steps.map((s) => s.label).join(", then ")}`;
+  return [{ key: "full", result: withChoices(marked, ...how) }, {
+    key: "multi", result: {
+      ...model, label: model.status === "ok" ? model.label : label,
+      details: { ...model.details, missing: full.details.missing },
+      choices: [left, ...model.choices.map((c) => (missing.test(c) ? full.choices.find((x) => missing.test(x)) ?? c : c))],
+      warnings: [...model.warnings, TOO_CERTAIN],
+    },
+  }];
 }
 
 /** Firth's P values come from the penalised likelihood, so the matching interval is the profile one; Wald limits could contradict them. */

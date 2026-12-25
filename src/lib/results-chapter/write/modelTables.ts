@@ -2,11 +2,12 @@
 import type { CoefficientRow, TermRow } from "../stats/regression";
 import type { CutoffPerformance } from "../stats/roc";
 import type { ResultTable, StatResult, TableCell } from "../types";
-import { columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, predictorsOf, resultOf, selectionOf, type Finished, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
 import { modelContents, rocModel } from "../run/rocModels";
 import {
   abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, table, type Abbreviation,
 } from "./cells";
+import { alwaysKept, backwardRule, stepsTable } from "./backward";
 import { effectDigits, formatNumber, limitsText, inSentence, listText, pText, summaryDigits } from "./format";
 
 export interface RegressionDetails {
@@ -47,32 +48,40 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
   const multi = okResult(results, "multi");
   const predictors = predictorsOf(spec);
   const selection = selectionOf(results);
-  const entered = (id: string): boolean => !selection || selection.entered.some((e) => e.id === id);
+  const back = backwardOf(results);
+  // With backward selection the full model has a column of its own, before the selected one.
+  const full = okResult(results, "full");
+  const screened = (id: string): boolean => !selection || selection.entered.some((e) => e.id === id);
+  const entered = (id: string): boolean => (full && back ? back.final.includes(id) : screened(id));
   const unis = new Map(predictors.map((p) => [p, okResult(results, `uni_${p}`)]));
   const anyUni = results.some((r) => r.key.startsWith("uni_"));
   const hasMulti = resultOf(results, "multi") !== undefined;
-  const first = multi ?? [...unis.values()].find((r) => r !== undefined);
+  const first = multi ?? full ?? [...unis.values()].find((r) => r !== undefined);
   if (!first) return [];
   const effect = effectName(first, spec.family);
   const outcome = columnOf(data, spec.outcome);
   const countsEvents = spec.family === "logistic" || spec.family === "cox" || effect.short === "RR";
 
+  // The P values of a selected model were not planned tests, so none is marked as significant.
+  const marked = (r: StatResult | undefined): boolean => !(full && r === multi);
   const cells = (r: StatResult | undefined, tried: boolean, predictor: string, level?: string | number): TableCell[] => {
     const e = effectOf(rowFor(r, predictor, level));
     if (!e) return tried ? [blank("Not estimable"), blank("–")] : [blank("–"), blank("–")];
-    return [estimateCell(e.value, e.ci, digitsForEffect(e)), pCell(e.p)];
+    return [estimateCell(e.value, e.ci, digitsForEffect(e)), pCell(e.p, marked(r))];
   };
   const pair = (predictor: string, level?: string | number): TableCell[] => [
     ...(anyUni ? cells(unis.get(predictor), true, predictor, level) : []),
+    ...(full ? (screened(predictor) ? cells(full, true, predictor, level) : [blank("–"), blank("–")]) : []),
     ...(hasMulti ? (entered(predictor) ? cells(multi, true, predictor, level) : [blank("–"), blank("–")]) : []),
   ];
 
   const rows: TableCell[][] = [];
   let measured = false;
-  const width = 2 + (anyUni ? 2 : 0) + (hasMulti ? 2 : 0);
+  /** Whether each model shown, from left to right, was given this variable. */
+  const given = (id: string): boolean[] => [...(anyUni ? [true] : []), ...(full ? [screened(id)] : []), ...(hasMulti ? [entered(id)] : [])];
   for (const id of predictors) {
     const column = columnOf(data, id);
-    const source = unis.get(id) ?? multi;
+    const source = unis.get(id) ?? full ?? multi;
     if (!isCategorical(column) || isScore(column)) {
       measured = true;
       rows.push([rowLabel(labelWithUnit(column)), numberCell(source?.n, "count"), ...pair(id)]);
@@ -84,23 +93,24 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
     const whole = (r: StatResult | undefined) => (r ? regressionDetails(r).terms.find((t) => t.id === id) : undefined);
     const overall = (r: StatResult | undefined): TableCell[] => {
       const t = whole(r);
-      return [blank(), t && t.df > 1 && t.p !== null ? pCell(t.p) : blank()];
+      return [blank(), t && t.df > 1 && t.p !== null ? pCell(t.p, marked(r)) : blank()];
     };
-    rows.push([rowLabel(column.label), blank(), ...(anyUni ? overall(unis.get(id)) : []), ...(hasMulti ? overall(multi) : [])]);
+    rows.push([rowLabel(column.label), blank(), ...(anyUni ? overall(unis.get(id)) : []), ...(full ? overall(full) : []), ...(hasMulti ? overall(multi) : [])]);
     const ordered = reference ? [...levels.filter((l) => l.value === reference.value), ...levels.filter((l) => l.value !== reference.value)] : levels;
     for (const l of ordered) {
       const count = countsEvents && l.events !== undefined && Number.isFinite(l.n)
         ? cell(`${l.events}/${l.n}`, [l.events, l.n], { align: "center" })
         : numberCell(l.n, "count");
-      if (l.value === reference?.value) rows.push([rowLabel(l.label, 1), count, ...Array.from({ length: (width - 2) / 2 }, (_, i) => [i === 1 && !entered(id) ? blank("–") : blank("Reference"), blank("–")]).flat()]);
+      if (l.value === reference?.value) rows.push([rowLabel(l.label, 1), count, ...given(id).flatMap((yes) => [blank(yes ? "Reference" : "–"), blank("–")])]);
       else rows.push([rowLabel(l.label, 1), count, ...pair(id, l.value)]);
     }
   }
   const effectHead = `${effect.short} (95% CI)`;
-  const header: TableCell[][] = anyUni && hasMulti
+  const models = full ? [...(anyUni ? ["Univariable"] : []), "Full model", "Selected model"] : ["Univariable", "Multivariable"];
+  const header: TableCell[][] = (anyUni || full) && hasMulti
     ? [
-        [head("", { align: "left" }), head(""), head("Univariable", { colSpan: 2 }), head("Multivariable", { colSpan: 2 })],
-        [head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(effectHead), head("P value"), head(`Adjusted ${effectHead}`), head("P value")],
+        [head("", { align: "left" }), head(""), ...models.map((m) => head(m, { colSpan: 2 }))],
+        [head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), ...models.flatMap((m) => [head(m === "Univariable" ? effectHead : `Adjusted ${effectHead}`), head("P value")])],
       ]
     : [[head("Variable", { align: "left" }), head(countsEvents ? "Events/patients" : "n"), head(hasMulti && predictors.length > 1 ? `Adjusted ${effectHead}` : effectHead), head("P value")]];
 
@@ -108,19 +118,29 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
   if (measured) notes.push(`For measurements the ${effect.long} is for a rise of one unit.`);
   if (rows.some((r) => r[1].text === "" && r.slice(2).some((c) => c.values?.length)))
     notes.push("The P value beside a variable's name tests the variable as a whole; those beside its categories compare each with the reference.");
-  if (multi) {
+  if (full && back) {
+    const d = regressionDetails(full);
+    notes.push(`Full model: ${full.n} patients with complete data${d.events !== undefined ? ` and ${d.events} events` : ""}.${multi ? ` Selected model: the same ${multi.n} patients${d.events !== undefined ? ` and ${regressionDetails(multi).events} events` : ""}.` : ""} The full model holds ${selection ? `the variables entered: ${selection.entered.map((e) => columnOf(data, e.id).label).join(", ")}` : "all listed variables"}.`);
+    notes.push(modelFitNote(full)?.replace(/^/, "Full model: ") ?? null);
+    if (multi) notes.push(modelFitNote(multi)?.replace(/^/, "Selected model: ") ?? null);
+    notes.push(`The selected model is what backward selection left: ${backwardRule(back)}. A dash marks a variable that is not in the model.${alwaysKept(back) ? ` ${alwaysKept(back)}` : ""}`, multi ? `${TOO_CERTAIN} These P values are therefore not marked in bold.` : null);
+  } else if (multi) {
     notes.push(`Multivariable model: ${multi.n} patients with complete data${countsEvents ? `, ${regressionDetails(multi).events ?? "–"} events` : ""}, ${selection ? "" : "all listed "}variables entered together${selection ? `: ${selection.entered.map((e) => columnOf(data, e.id).label).join(", ")}` : ""}.`);
     notes.push(modelFitNote(multi));
+    if (back) notes.push(`Backward selection was applied (${backwardRule(back)}) and removed no variable.${alwaysKept(back) ? ` ${alwaysKept(back)}` : ""}`, TOO_CERTAIN);
   }
   if (selection)
-    notes.push(`Variables were entered in the multivariable model when their univariable P value was below ${selection.below}${selection.entered.some((e) => e.kept) ? `; ${listText(selection.entered.filter((e) => e.kept).map((e) => columnOf(data, e.id).label))} ${selection.entered.filter((e) => e.kept).length === 1 ? "was" : "were"} entered whatever ${selection.entered.filter((e) => e.kept).length === 1 ? "its P value" : "their P values"}` : ""}.${selection.left.length ? " A dash marks a variable that was not entered." : ""}`);
+    notes.push(`Variables were entered in the ${full ? "full" : "multivariable"} model when their univariable P value was below ${selection.below}${selection.entered.some((e) => e.kept) ? `; ${listText(selection.entered.filter((e) => e.kept).map((e) => columnOf(data, e.id).label))} ${selection.entered.filter((e) => e.kept).length === 1 ? "was" : "were"} entered whatever ${selection.entered.filter((e) => e.kept).length === 1 ? "its P value" : "their P values"}` : ""}.${selection.left.length ? " A dash marks a variable that was not entered." : ""}`);
   notes.push(first.method === "firth_logistic" ? "Firth's penalised logistic regression; profile penalised likelihood confidence intervals and penalised likelihood ratio P values." : modelMethodNote(spec.family, effect));
   const refused = results.filter((r) => r.result.status === "refused");
   for (const r of refused)
-    notes.push(`${r.key === "multi" ? "Multivariable model not shown" : `${columnOf(data, r.key.slice(4)).label}, univariable: not estimable`}. ${r.result.refusal ?? ""}`);
+    notes.push(`${r.key === "multi" ? `${full ? "Selected" : "Multivariable"} model not shown` : `${columnOf(data, r.key.slice(4)).label}, univariable: not estimable`}. ${r.result.refusal ?? ""}`);
   notes.push(missingNote([...new Set([spec.outcome, ...(spec.time ? [spec.time] : []), ...predictors])].map((id) => columnOf(data, id))));
   const what = effect.ratio || spec.family !== "linear" ? "Factors associated with" : "Predictors of";
-  return [table(`${spec.id}_table`, spec.title || `${what} ${inSentence(outcome.label)}`, header, rows, notes)];
+  return [
+    table(`${spec.id}_table`, spec.title || `${what} ${inSentence(outcome.label)}`, header, rows, notes),
+    ...(back?.steps.length ? [stepsTable(spec.id, outcome.label, back)] : []),
+  ];
 }
 
 function modelMethodNote(family: string, effect: EffectName): string {

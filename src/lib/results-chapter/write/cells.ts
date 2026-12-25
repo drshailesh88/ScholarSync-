@@ -11,9 +11,9 @@ export const rowLabel = (text: string, indent = 0, bold = false): TableCell => c
 export const head = (text: string, o: CellOptions = {}): TableCell => cell(text, undefined, { bold: true, align: "center", ...o });
 export const numberCell = (v: number | null | undefined, style: NumberStyle, digits?: number): TableCell =>
   cell(formatNumber(v, style, digits), [v], { align: "center" });
-export const pCell = (p: number | null | undefined): TableCell => ({
+export const pCell = (p: number | null | undefined, mark = true): TableCell => ({
   ...numberCell(p, "p"),
-  ...(typeof p === "number" && p < 0.05 ? { bold: true } : {}),
+  ...(mark && typeof p === "number" && p < 0.05 ? { bold: true } : {}),
 });
 export const blank = (text = ""): TableCell => cell(text, undefined, { align: "center" });
 

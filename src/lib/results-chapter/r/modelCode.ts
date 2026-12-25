@@ -1,6 +1,6 @@
 /** R for regression, survival, ROC and diagnostic accuracy. */
 import type { Dataset, Level, StatResult } from "../types";
-import { columnOf, isCategorical, isScore, levelsOf, predictorsOf, type Finished, type Selection, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, isCategorical, isScore, levelsOf, predictorsOf, selectionOf, type Finished, type Selection, type SpecOf } from "../run/context";
 import { regressionDetails, rocDetails } from "../write/modelTables";
 import { rocModel } from "../run/rocModels";
 import { accuracyDetails, personTime, ratesOf, survivalGroups, timeUnitOf } from "../write/survivalTables";
@@ -25,19 +25,23 @@ const isEvent = (data: Dataset, frame: string, id: string, level: Level): string
 export function regressionCode({ spec, data, results }: Finished<SpecOf<"regression">>): string[] {
   const frame = frameName(spec);
   const out: string[] = [];
+  const back = backwardOf(results);
+  const reduced = back !== undefined && back.steps.length > 0;
   for (const { key, result } of results) {
     const id = `${spec.id}.${key}`;
     if (result.status === "refused") {
-      out.push(note(`${key === "multi" ? "The model with all predictors" : `The model for ${columnOf(data, key.slice(4)).label}`} was not run: ${result.refusal ?? ""}`));
+      out.push(note(`${key === "multi" ? (reduced ? "The model left by backward selection" : "The model with all predictors") : `The model for ${columnOf(data, key.slice(4)).label}`} was not run: ${result.refusal ?? ""}`));
       continue;
     }
-    const selection = result.details.selection as Selection | undefined;
-    const predictors = selection ? selection.entered.map((e) => e.id) : key === "multi" || key === "hr" ? predictorsOf(spec) : [key.slice(4)];
+    const selection = key === "full" ? selectionOf(results) : (result.details.selection as Selection | undefined);
+    const whole = key === "multi" || key === "full";
+    const chosen = reduced && key === "multi";
+    const predictors = chosen ? back.final : reduced && whole ? back.start : selection ? selection.entered.map((e) => e.id) : key === "multi" || key === "hr" ? predictorsOf(spec) : [key.slice(4)];
     const outcome = columnOf(data, spec.outcome);
     const d = regressionDetails(result);
     const lines = [
-      note(key === "multi" ? `${selection ? `Predictors whose univariable P value above was below ${selection.below}${selection.entered.some((e) => e.kept) ? ", and those the plan always keeps," : ""}` : "All predictors"} in one model. Only patients with every value recorded are used.` : `One predictor: ${columnOf(data, predictors[0]).label}`),
-      `used <- droplevels(na.omit(${frame}[, ${names([spec.outcome, ...(spec.time ? [spec.time] : []), ...predictors])}]))`,
+      note(chosen ? "The model left by backward selection, on the same patients as the full model." : whole ? `${selection ? `Predictors whose univariable P value above was below ${selection.below}${selection.entered.some((e) => e.kept) ? ", and those the plan always keeps," : ""}` : "All predictors"} in one model. Only patients with every value recorded are used.` : `One predictor: ${columnOf(data, predictors[0]).label}`),
+      `used <- droplevels(na.omit(${frame}[, ${names([spec.outcome, ...(spec.time ? [spec.time] : []), ...(chosen ? back.start : predictors)])}]))`,
     ];
     d.terms.forEach((t) => {
       if (t.reference) lines.push(`${ref("used", t.id)} <- relevel(factor(${ref("used", t.id)}, ordered = FALSE), ref = ${rLabel(data, columnOf(data, t.id), t.reference.value)})`);
@@ -47,6 +51,7 @@ export function regressionCode({ spec, data, results }: Finished<SpecOf<"regress
     const event = result.method === "linear_regression" || result.method === "poisson_regression" ? null : eventLevel(data, spec.outcome, result);
     if (event) lines.push(`used$.event <- ${isEvent(data, "used", spec.outcome, event)}   # 1 = ${event.label}`);
     else lines.push(`used$.outcome <- ${rNumeric(data, "used", outcome)}`);
+    const repeats = Array.isArray(result.details.aliased) && result.details.aliased.length > 0;
     switch (result.method) {
       case "linear_regression": lines.push(`fit <- lm(.outcome ~ ${right}, data = used)`); break;
       case "logistic_regression": lines.push(`fit <- glm(.event ~ ${right}, data = used, family = binomial, epsilon = 1e-12)`); break;
@@ -56,7 +61,11 @@ export function regressionCode({ spec, data, results }: Finished<SpecOf<"regress
       case "cox": lines.push(`fit <- coxph(Surv(${rName(spec.time ?? "")}, .event) ~ ${right}, data = used, ties = "efron", eps = 1e-12)`); break;
     }
     if (result.method === "firth_logistic") lines.push(note("Firth's penalised likelihood, worked out step by step. The logistf package gives the same answers."), `report_firth(${rString(id)}, design, used$.event)`);
-    else lines.push(`report_model(${rString(id)}, fit${result.method === "robust_poisson" ? ", robust = TRUE" : ""})`);
+    else lines.push(`report_model${repeats && result.method !== "robust_poisson" ? "_repeats" : ""}(${rString(id)}, fit${result.method === "robust_poisson" ? ", robust = TRUE" : ""})`);
+    if (back && result.details.backward) lines.push(
+      note(`Backward selection: ${back.by === "aic" ? "removes the variable whose removal lowers the AIC most, until none does" : `removes the variable with the largest P value while it is above ${back.removeAbove}`}`),
+      `report_backward(${rString(`${id}.backward`)}, fit${back.kept.length ? `, keep = ${rVector(back.kept.map(rName))}` : ""}${back.by === "p" ? `, limit = ${back.removeAbove}` : ""}${back.test === "wald" ? ", wald = TRUE" : ""})`,
+    );
     d.terms.forEach((t, i) => {
       if (t.levels) lines.push(`report_levels(${rString(`${id}.term${i + 1}`)}, factor(${ref("used", t.id)}, levels = c(${t.levels.map((l) => rLabel(data, columnOf(data, t.id), l.value)).join(", ")}))${d.terms.some((x) => x.levels?.some((l) => l.events !== undefined)) ? `, ${event ? "used$.event" : "used$.outcome"}` : ""})`);
     });

@@ -145,6 +145,39 @@ export const LESSONS = {
       CI,
     ],
   },
+  one_sample_t: {
+    name: "One-sample t test",
+    what: "The one-sample t test compares the mean of one group of patients with a fixed value, such as a published mean. It divides the difference by the standard error of the mean.",
+    assumes: "The patients are independent and the values are roughly normal, or the sample is large. The published value is taken as exact.",
+    caution: "A difference from a published value may come from different patients, methods or times, not from the disease or treatment. There is no control group here.",
+    viva: [
+      { question: "Why not an unpaired t test?", answer: "Only the published mean is available, not the values of the patients it came from. If the published SD and number of patients are known, a two-sample test from those summaries would also allow for the uncertainty of the published mean." },
+      { question: "What is the weakness of comparing with a published norm?", answer: "The people in the published study may differ in age, sex, region or how the measurement was made. Any of these can cause the difference." },
+      P_VALUE, CI,
+    ],
+  },
+  one_sample_signed_rank: {
+    name: "One-sample Wilcoxon signed-rank test",
+    what: "The one-sample Wilcoxon signed-rank test compares one group of patients with a fixed value, using the ranks of each patient's difference from it. It is used in place of the one-sample t test in small samples that are not normally distributed.",
+    assumes: "The patients are independent, and their differences from the value are spread roughly evenly on both sides. The published value is taken as a median.",
+    caution: "If the published value is a mean and the values are skewed, the two are not the same thing, and a difference may show only that. Look for a published median.",
+    viva: [
+      { question: "What does this test compare?", answer: "The middle of these patients' values with the published value. It does not test the mean." },
+      { question: "What is the weakness of comparing with a published norm?", answer: "The people in the published study may differ in age, sex, region or how the measurement was made. Any of these can cause the difference." },
+      P_VALUE,
+    ],
+  },
+  one_sample_proportion: {
+    name: "One-sample test of a proportion",
+    what: "This test compares the proportion of patients in one category with a fixed value, such as a published prevalence. The exact version adds up the binomial probabilities of every result as unlikely as the one seen.",
+    assumes: "The patients are independent, and the published proportion is taken as exact.",
+    caution: "A difference from a published proportion may come from different patients or definitions. Check that the published study defined the category in the same way.",
+    viva: [
+      { question: "Why the exact binomial test?", answer: "It holds for any number of patients. The z test relies on a normal approximation, which is poor when few patients are expected in one category." },
+      { question: "What is the weakness of comparing with a published norm?", answer: "The people in the published study may differ in age, sex, region or how the condition was defined. Any of these can cause the difference." },
+      P_VALUE, CI,
+    ],
+  },
   wilcoxon_signed_rank: {
     name: "Wilcoxon signed-rank test",
     what: "The Wilcoxon signed-rank test compares two measurements made on the same patients using the ranks of their changes. It is used in place of the paired t test when the changes are not normally distributed.",
@@ -415,6 +448,16 @@ export const SCREENING: Pick<Lesson, "caution" | "viva"> = {
   caution: "The factors in this model were chosen by their univariable P value. This is common but weak practice. It can leave out a real confounder that looks unimportant alone, and because the same data chose the factors and tested them, the remaining P values look smaller than they should.",
   viva: [{ question: "Is it right to choose factors by their univariable P value?", answer: "It is common, but not recommended. A factor can matter only after adjustment, and testing what the data themselves picked makes the results look too good. It is better to choose factors in advance from what is known about the disease, and to say so." }],
 };
+/** Said when variables were removed from a model step by step. */
+export const BACKWARD: Pick<Lesson, "caution" | "viva"> = {
+  caution: "Backward selection starts with every factor and removes the least useful one at a time. The model that is left looks more certain than it is, because the same patients chose the factors and tested them: its P values are too small and its confidence intervals too narrow. Read the full model beside it, and trust a finding more when both models show it.",
+  viva: [{ question: "What is wrong with backward selection?", answer: "The factors that stay are the ones that happened to look strong in these patients, so their effects are overstated and their P values are too small. A slightly different sample could leave a different model. That is why the full model is shown beside it. Factors known to matter, such as age, should be kept whatever their P value." }],
+};
+/** Said when groups were cut at a value taken from the sample. */
+export const SAMPLE_CUT: Pick<Lesson, "caution" | "viva"> = {
+  caution: "The groups were made at a cut-off taken from these patients. Another sample would have another cut-off, so do not use it as a clinical threshold.",
+  viva: [{ question: "Why divide a measurement at the median?", answer: "It gives groups of similar size and is easy to show in a table. But it throws information away, treats patients just above and just below the cut-off as different, and the cut-off belongs to this sample only. Where possible, the measurement should also be analysed as it is." }],
+};
 /** Said when a fitted model is tested as a marker. */
 export const BORDERLINE: Pick<Lesson, "viva"> = {
   viva: [{ question: "Another test gives a different answer. Why not report that one?", answer: "Because the test was fixed by a rule before the result was seen. Choosing the test that gives the P value you want makes false positives far more common. I report the test the rule chose, show the others, and call the finding borderline." }],
@@ -428,7 +471,7 @@ export type LessonId = keyof typeof LESSONS;
 
 /** Engine method names → lesson. */
 const ALIASES: Record<string, LessonId> = {
-  student_t: "students_t",
+  student_t: "students_t", exact_binomial: "one_sample_proportion", z_proportion: "one_sample_proportion",
   chi_square_yates: "chi_square", mcnemar_exact: "mcnemar", weighted_kappa: "kappa", fleiss_kappa: "kappa",
   kaplan_meier: "survival", log_rank: "survival", logrank: "survival", km: "survival",
   delong_compare: "roc", kruskal_wallis: "kruskal", mixed_model: "lmm", linear_mixed_model: "lmm",

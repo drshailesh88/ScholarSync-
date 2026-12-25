@@ -29,6 +29,79 @@ report_summary <- function(id, x, group) {
   one(x, "g_all")
 }`,
 
+  report_norm: String.raw`# One group against a published mean: one-sample t test
+report_norm <- function(id, x, norm) {
+  x <- x[!is.na(x)]; n <- length(x)
+  test <- t.test(x, mu = norm)
+  report_test(id, test, n)
+  report(paste0(id, ".e1"), mean(x) - norm, "Mean minus the published value")
+  report(paste0(id, ".e1.se"), test$stderr, "Standard error")
+  report(paste0(id, ".e1.low"), test$conf.int[1] - norm, "Lower 95% limit")
+  report(paste0(id, ".e1.high"), test$conf.int[2] - norm, "Upper 95% limit")
+  report(paste0(id, ".e2"), mean(x), "Mean")
+  report(paste0(id, ".e2.se"), test$stderr, "Standard error")
+  report(paste0(id, ".e2.low"), test$conf.int[1], "Lower 95% limit")
+  report(paste0(id, ".e2.high"), test$conf.int[2], "Upper 95% limit")
+  limits <- noncentral(as.numeric(test$statistic), n - 1) / sqrt(n)
+  report(paste0(id, ".e3"), (mean(x) - norm) / sd(x), "Cohen's d")
+  report(paste0(id, ".e3.low"), limits[1], "Lower 95% limit")
+  report(paste0(id, ".e3.high"), limits[2], "Upper 95% limit")
+}`,
+
+  report_norm_share: String.raw`# One group against a published proportion. yes: TRUE for patients in the category
+report_norm_share <- function(id, yes, norm, exact) {
+  yes <- yes[!is.na(yes)]; k <- sum(yes); n <- length(yes)
+  test <- if (exact) binom.test(k, n, norm) else suppressWarnings(prop.test(k, n, norm, correct = FALSE))
+  report(paste0(id, ".n"), n, "Patients with a recorded value")
+  if (!exact) report(paste0(id, ".statistic"), (k / n - norm) / sqrt(norm * (1 - norm) / n), "z")
+  report(paste0(id, ".p"), test$p.value, "P value")
+  report(paste0(id, ".e1"), k / n - norm, "Proportion minus the published value")
+  report(paste0(id, ".e1.low"), test$conf.int[1] - norm, "Lower 95% limit")
+  report(paste0(id, ".e1.high"), test$conf.int[2] - norm, "Upper 95% limit")
+  report(paste0(id, ".e2"), k / n, "Proportion")
+  report(paste0(id, ".e2.low"), test$conf.int[1], "Lower 95% limit")
+  report(paste0(id, ".e2.high"), test$conf.int[2], "Upper 95% limit")
+}`,
+
+  report_backward: String.raw`# Backward selection. Removes one variable at a time from the full model and refits on the same patients.
+# limit: the P value above which a variable is removed; NULL removes by the AIC, as step() does
+report_backward <- function(id, fit, keep = character(0), limit = NULL, wald = FALSE) {
+  everything <- attr(terms(fit), "term.labels"); left <- everything
+  refit <- function(v) update(fit, reformulate(c("1", v), "."))
+  size <- function(m) sum(!is.na(coef(m)))
+  loglik <- function(m) as.numeric(logLik(m))
+  aic <- function(m) 2 * size(m) - 2 * loglik(m)
+  wald_chi <- function(v) {                     # all categories of one variable together
+    others <- refit(setdiff(left, v)); m <- refit(c(setdiff(left, v), v))
+    b <- coef(m); b <- b[!is.na(b)]
+    new <- setdiff(names(b), names(coef(others)))
+    if (length(new)) sum(b[new] * solve(vcov(m)[new, new, drop = FALSE], b[new])) else 0
+  }
+  report(paste0(id, ".aic"), aic(fit), "AIC of the full model")
+  now <- fit; step <- 0
+  repeat {
+    can_go <- setdiff(left, keep)
+    if (length(can_go) == 0) break
+    without <- lapply(can_go, function(v) refit(setdiff(left, v)))
+    df <- size(now) - sapply(without, size)
+    chi <- if (wald) sapply(can_go, wald_chi) else pmax(0, 2 * (loglik(now) - sapply(without, loglik)))
+    p <- pchisq(chi, df, lower.tail = FALSE); a <- sapply(without, aic)
+    if (any(df == 0)) out <- max(which(df == 0))      # it repeats what the others say
+    else if (is.null(limit)) { out <- which(a <= min(a) + 1e-9)[1]; if (a[out] >= aic(now) - 1e-9) break }
+    else { out <- which(p >= max(p) - 1e-9)[1]; if (p[out] <= limit) break }
+    step <- step + 1; at <- paste0(id, ".step", step); name <- can_go[out]
+    report(paste0(at, ".variable"), match(name, everything), paste("Removed:", name))
+    report(paste0(at, ".df"), df[out], "Degrees of freedom")
+    if (df[out] > 0) {
+      report(paste0(at, ".statistic"), chi[out], if (wald) "Wald chi-square" else "Likelihood ratio chi-square")
+      report(paste0(at, ".p"), p[out], "P value")
+    }
+    report(paste0(at, ".aic"), a[out], "AIC without it")
+    left <- setdiff(left, name); now <- without[[out]]
+  }
+  report(paste0(id, ".left"), length(left), "Variables left in the model")
+}`,
+
   report_counts: String.raw`# Number and percentage of each category, in each group and in everyone
 report_counts <- function(id, x, group) {
   one <- function(v, at) {
@@ -436,6 +509,25 @@ report_model <- function(id, fit, robust = FALSE) {
   }
 }`,
 };
+/** The same for a model with a repeated predictor. drop1() would put the repeated column back in place of the one it removes. */
+const TERMS = RAW.report_model.slice(RAW.report_model.indexOf("    each <- drop1("), RAW.report_model.indexOf("  }\n  if (binary) report_fit("));
+RAW.report_model_repeats = RAW.report_model.replace("report_model <- function", "report_model_repeats <- function").replace(TERMS, () => String.raw`    # Columns that repeat the others stay out while each predictor is tested
+    X <- model.matrix(fit); owner <- attr(X, "assign"); ok <- !is.na(coef(fit))
+    X <- X[, ok, drop = FALSE]; owner <- owner[ok]
+    for (k in seq_along(terms)) {
+      df <- sum(owner == k); Z <- X[, owner != k, drop = FALSE]
+      if (df == 0) next
+      if (linear) {
+        more <- sum(lm.fit(Z, fit$model[[1]])$residuals^2) - deviance(fit)
+        p <- pf(more / df / (deviance(fit) / df.residual(fit)), df, df.residual(fit), lower.tail = FALSE)
+      } else {
+        less <- if (!cox) glm.fit(Z, fit$y, family = fit$family, control = list(epsilon = 1e-12))$deviance - fit$deviance
+                else 2 * (fit$loglik[2] - if (ncol(Z)) coxph(fit$y ~ Z, ties = "efron", eps = 1e-12)$loglik[2] else fit$loglik[1])
+        p <- pchisq(less, df, lower.tail = FALSE)
+      }
+      report(paste0(id, ".term", k, ".p"), p, paste("Whole variable:", terms[k]))
+    }
+`);
 export const HELPERS: Record<string, Helper> = Object.fromEntries(Object.entries({ ...RAW, ...MEASURE_HELPERS }).map(([k, code]) => [k, { code }]));
 
 /** Helper functions called in `body`, each once, dependencies first. */

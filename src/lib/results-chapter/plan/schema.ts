@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AnalysisPlan, AnalysisSpec, Column, Derivation, Filter } from "../types";
+import type { AnalysisPlan, AnalysisSpec, Column, Derivation, Filter, Norm } from "../types";
 import { enteredAsNumber, isCategorical, isNumeric, toContext, type PlanColumn, type PlanContext, type PlanData } from "./context";
 import { SMALL_REFERENCE } from "./references";
 import { splitChoices } from "./questions";
@@ -8,7 +8,7 @@ import { columnsUsed, parseExpression, type Expr } from "../run/expression";
 // ── Shape ──────────────────────────────────────────────────────────────────
 const cellValue = z.union([z.string(), z.number()]);
 const columnKind = z.enum(["continuous", "ordinal", "binary", "nominal", "date", "id", "text"]);
-const summaryStyle = z.enum(["mean_sd", "median_iqr", "mean_se", "auto"]);
+const summaryStyle = z.enum(["mean_sd", "median_iqr", "mean_se", "both", "auto"]);
 const groupTest = z.enum([
   "auto", "student_t", "welch_t", "mann_whitney", "anova", "welch_anova", "kruskal",
   "chi_square", "chi_square_yates", "fisher",
@@ -21,14 +21,34 @@ const filterSchema = z.strictObject({
   value: z.union([cellValue, z.array(cellValue)]).optional(),
 });
 
-const derivationSchema = z.strictObject({
+export const derivationSchema = z.strictObject({
   id: z.string(),
   label: z.string(),
   kind: columnKind,
   expression: z.string(),
   unit: z.string().optional(),
   levels: z.array(z.strictObject({ value: cellValue, label: z.string() })).optional(),
+  cut: z
+    .strictObject({
+      at: z.enum(["median", "tertiles", "quartiles", "mean_sd"]),
+      sd: z.array(z.number()).optional(),
+      equal: z.enum(["lower", "upper"]).optional(),
+      among: z.array(filterSchema).optional(),
+    })
+    .optional(),
 });
+
+const normSchema = z.strictObject({
+  value: z.number(),
+  level: cellValue.optional(),
+  source: z.string().optional(),
+  test: z.enum(["auto", "one_sample_t", "signed_rank", "exact_binomial", "z_proportion"]).optional(),
+});
+
+const backwardSchema = z.discriminatedUnion("by", [
+  z.strictObject({ by: z.literal("p"), removeAbove: z.number(), test: z.enum(["lr", "wald"]).optional() }),
+  z.strictObject({ by: z.literal("aic") }),
+]);
 
 const base = {
   id: z.string(),
@@ -44,6 +64,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     type: z.literal("describe"),
     variables: ids,
     summary: summaryStyle.optional(),
+    norms: z.record(z.string(), normSchema).optional(),
   }),
   z.strictObject({
     ...base,
@@ -87,6 +108,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     multivariable: z.boolean().optional(),
     keep: ids.optional(),
     select: z.strictObject({ below: z.number() }).optional(),
+    backward: backwardSchema.optional(),
     firth: z.boolean().optional(),
   }),
   z.strictObject({
@@ -355,14 +377,15 @@ class Reviewer {
       this.error(`${name}: that id already belongs to a column or an earlier derivation. Choose a new id.`);
       return;
     }
-    const levels = derivation.levels ?? (derivation.kind === "binary" ? NO_YES : undefined);
+    const levels = derivation.cut ? this.cutLevels(name, derivation) : (derivation.levels ?? (derivation.kind === "binary" ? NO_YES : undefined));
     let present = this.n;
     try {
       const tree = parseExpression(derivation.expression, [...this.columns.values()].map(this.asColumn));
       const read = columnsUsed(tree);
       if (read.length === 0) this.error(`${name}: the expression uses no column.`);
       this.comparedValues(name, tree);
-      this.derivedLevels(name, derivation, tree, levels);
+      if (!derivation.cut) this.derivedLevels(name, derivation, tree, levels);
+      else if (tree.type !== "number") this.error(`${name}: "cut" divides a number into groups, but the expression does not give a number. Write the measurement itself, for example "age".`);
       this.sources.set(derivation.id, new Set(read.flatMap((id) => [...(this.sources.get(id) ?? [id])])));
       if (!skipsMissing(tree)) present = Math.min(present, ...read.map((id) => this.columns.get(id)?.present ?? this.n));
     } catch (error) {
@@ -383,6 +406,24 @@ class Reviewer {
       levels: levels?.map((level) => ({ ...level })),
       present,
     });
+  }
+
+  /** Groups 1, 2, 3... of a cut made by the program, with the counts such a cut gives. */
+  private cutLevels(name: string, { cut, kind, levels }: Derivation): PlanColumn["levels"] {
+    if (!cut) return undefined;
+    const { at, sd = [], among = [] } = cut;
+    if (at === "mean_sd" && (sd.length === 0 || sd.some((x, i) => i > 0 && x <= sd[i - 1]))) this.error(`${name}: a "mean_sd" cut needs "sd", the cut-offs in SDs from the mean, smallest first, such as [-1, 1] or [2].`);
+    if (at !== "mean_sd" && cut.sd !== undefined) this.error(`${name}: "sd" belongs to a "mean_sd" cut only. Remove it.`);
+    const count = at === "median" ? 2 : at === "tertiles" ? 3 : at === "quartiles" ? 4 : sd.length + 1;
+    if (kind !== "ordinal" && !(kind === "binary" && count === 2)) this.error(`${name}: a cut into ${count} groups has kind "ordinal"${count === 2 ? ' or "binary"' : ""}, not "${kind}".`);
+    const values = Array.from({ length: count }, (_, i) => i + 1);
+    if (levels && levels.map((l) => String(l.value)).join() !== values.join()) this.error(`${name}: the groups of this cut have the values ${values.join(", ")}, lowest first. Name exactly those in levels, or leave levels out.`);
+    for (const { columnId } of among) if (!this.columns.has(columnId)) this.error(`${name}: "among" names "${columnId}", which does not exist.${this.suggest(columnId)}`);
+    return values.map((value) => ({
+      value,
+      label: levels?.find((l) => String(l.value) === String(value))?.label ?? `group ${value}`,
+      ...(at === "mean_sd" ? {} : { count: Math.floor(this.n / count) }),
+    }));
   }
 
   private readonly asColumn = (column: PlanColumn): Column => ({
@@ -454,7 +495,9 @@ class Reviewer {
   private analysis(spec: AnalysisSpec): void {
     switch (spec.type) {
       case "describe": {
-        const variables = this.useAll(spec, spec.variables, "variable", 1);
+        const norms = Object.entries(spec.norms ?? {});
+        const variables = this.useAll(spec, spec.variables, "variable", norms.length > 0 ? 0 : 1);
+        for (const [id, norm] of norms) this.norm(spec, id, norm);
         if (spec.summary && spec.summary !== "auto" && variables.length > 0 && !variables.some(isNumeric)) {
           this.error(`${tag(spec)}: summary "${spec.summary}" asks for averages, but every variable is a category (${variables.map((v) => v.id).join(", ")}). Leave summary out to get counts and percentages.`);
         }
@@ -516,6 +559,18 @@ class Reviewer {
       case "agreement":
         return this.agreement(spec);
     }
+  }
+
+  private norm(spec: AnalysisSpec, id: string, { value, level, source, test = "auto" }: Norm): void {
+    const column = this.use(spec, id, "norm");
+    if (!column) return;
+    if (source === undefined || source.trim() === "") this.warn(`${tag(spec)}: the published value for "${column.label}" has no source. Ask the resident where it comes from.`);
+    if (!isNumeric(column) || level !== undefined) {
+      if (value < 0 || value > 1) this.error(`${tag(spec)}: the published value for "${id}" is a proportion and lies between 0 and 1, not ${value}.`);
+      if (level === undefined) this.error(`${tag(spec)}: say which "level" of "${id}" the published proportion counts. Its levels are ${listLevels(column)}.`);
+      else this.knownLevel(`${tag(spec)} norm`, column, level);
+      if (test === "one_sample_t" || test === "signed_rank") this.error(`${tag(spec)}: ${test} compares measurements. Use exact_binomial, z_proportion or auto for "${id}".`);
+    } else if (test === "exact_binomial" || test === "z_proportion") this.error(`${tag(spec)}: ${test} compares proportions, but "${id}" is a measurement. Use one_sample_t, signed_rank or auto.`);
   }
 
   private rocModels(spec: Extract<AnalysisSpec, { type: "roc" }>): void {
@@ -658,6 +713,12 @@ class Reviewer {
     for (const id of spec.keep ?? []) if (!spec.predictors.includes(id)) this.error(`${tag(spec)}: "keep" names "${id}", which is not a predictor. Add it to predictors.`);
     if (spec.select && !(spec.select.below > 0 && spec.select.below <= 1)) this.error(`${tag(spec)}: select.below is a P value, for example 0.1 or 0.05.`);
     if (spec.select && spec.multivariable === false) this.error(`${tag(spec)}: "select" chooses predictors for the multivariable model, so multivariable cannot be false.`);
+    if (spec.backward) {
+      if (family !== "logistic" && family !== "cox") this.error(`${tag(spec)}: backward selection is available for logistic and cox models only. Remove "backward" and keep the full model.`);
+      if (spec.firth) this.error(`${tag(spec)}: backward selection cannot be combined with firth. Remove one of them.`);
+      if (spec.multivariable === false) this.error(`${tag(spec)}: "backward" removes predictors from the multivariable model, so multivariable cannot be false.`);
+      if (spec.backward.by === "p" && !(spec.backward.removeAbove > 0 && spec.backward.removeAbove < 1)) this.error(`${tag(spec)}: backward.removeAbove is a P value, for example 0.1.`);
+    }
     if (spec.firth && family !== "logistic") this.error(`${tag(spec)}: firth is for logistic regression only.`);
     this.sampleSize(spec, predictors);
     if (spec.multivariable !== false) {
