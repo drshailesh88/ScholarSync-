@@ -153,7 +153,8 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
     if (RATIOS.test(leaf)) ratios.push(a);
     if (Number.isInteger(v)) { numbers.add(String(a)); counts.add(String(a)); }
     if (/^p$|_p$|^p_|pValue$|pAdjusted$/.test(leaf)) { addText(formatNumber(v, "p")); return; }
-    for (const d of [1, 2, 3]) numbers.add(a.toFixed(d));
+    // The writer uses up to five decimals when a limit lies close to zero.
+    for (const d of [1, 2, 3, 4, 5]) numbers.add(a.toFixed(d));
     if (a >= 10) numbers.add(a.toFixed(0));
     if (a <= 1 && a > 0) for (const d of [0, 1]) numbers.add((a * 100).toFixed(d));
   };
@@ -260,14 +261,20 @@ export function checkProse(text: string, outputs: readonly AnalysisOutput[], cle
     const s = m[0];
     if (/\bno (?:difference|association|correlation|relationship|effect)\b/i.test(s))
       add("no difference", m.index, 'Say "no significant difference was found": absence of evidence is not evidence of absence.');
-    const ps = [...s.matchAll(/\bP\s*([=<])\s*(0?\.\d+)/gi)];
-    if (ps.length !== 1) continue;
-    const p = Number(ps[0][2]) - (ps[0][1] === "<" ? 1e-9 : 0);
-    // "Outcome without treatment differed significantly" is a positive claim, so the word must be near.
-    const negative = /\b(?:(?:not|none|neither|nor|no)\s+(?:\S+\s+){0,6}|without\s+(?:\S+\s+)?)(?:\w+ly\s+)?significan/i.test(s) || /\b(?:non-?significant|insignificant)/i.test(s);
-    const positive = !negative && /\bsignifican/i.test(s);
-    if (positive && !isSignificant(p)) add(ps[0][0], m.index, "The sentence says significant, but its P value is 0.05 or more.");
-    if (negative && isSignificant(p)) add(ps[0][0], m.index, "The sentence says not significant, but its P value is below 0.05.");
+    // An overall test and a test for trend share a sentence, and each claim is held against its own P value.
+    const pair = /\bP\s*[=<]\s*0?\.\d+/i.exec(s);
+    const trend = [...s.matchAll(/\bP for trend\s*[=<>]\s*0?\.\d+/gi)];
+    const parts = trend.length === 1 && pair && pair.index < trend[0].index ? [s.slice(0, pair.index + pair[0].length), s.slice(pair.index + pair[0].length)] : [s];
+    for (const part of parts) {
+      const ps = [...part.matchAll(/\bP(?: for trend)?\s*([=<])\s*(0?\.\d+)/gi)];
+      if (ps.length !== 1) continue;
+      const p = Number(ps[0][2]) - (ps[0][1] === "<" ? 1e-9 : 0);
+      // "Outcome without treatment differed significantly" is a positive claim, so the word must be near.
+      const negative = /\b(?:(?:not|none|neither|nor|no)\s+(?:\S+\s+){0,6}|without\s+(?:\S+\s+)?)(?:\w+ly\s+)?significan/i.test(part) || /\b(?:non-?significant|insignificant)/i.test(part);
+      const positive = !negative && /\bsignifican/i.test(part);
+      if (positive && !isSignificant(p)) add(ps[0][0], m.index, "The sentence says significant, but its P value is 0.05 or more.");
+      if (negative && isSignificant(p)) add(ps[0][0], m.index, "The sentence says not significant, but its P value is below 0.05.");
+    }
   }
   return { ok: problems.length === 0, problems: problems.sort((a, b) => a.index - b.index) };
 }

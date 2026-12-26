@@ -1,6 +1,6 @@
 /** Runs regression, survival, ROC and diagnostic analyses on the engine. */
 import { compareTests, diagnosticAccuracy } from "../stats/diagnostic";
-import { linearRegression, logisticRegression, poissonRegression, riskRatioRegression, type CoefficientRow, type TermRow } from "../stats/regression";
+import { linearRegression, logisticRegression, poissonRegression, riskRatioRegression, tooLargeOf, type CoefficientRow, type TermRow } from "../stats/regression";
 import { compareRoc, rocAnalysis } from "../stats/roc";
 import { backwardSelection } from "../stats/selection";
 import { Refusal } from "../stats/design";
@@ -53,9 +53,15 @@ export function runRegression(spec: SpecOf<"regression">, raw: Dataset): KeyedRe
   ];
   const finished = (model: StatResult, terms: string[]): KeyedResult[] => (back ? backward(spec, whole, model, terms, back, reference, fit) : [{ key: "multi", result: spec.backward && !suits ? { ...model, warnings: [...model.warnings, "Backward selection was asked for, but it works here only for ordinary logistic and Cox regression. Every variable was kept in the model."] } : model }]);
   const out: KeyedResult[] = [];
-  if (uni) for (const p of predictors) out.push({ key: `uni_${p}`, result: withChoices(fit([p]), "one predictor at a time, each using every patient with that predictor and the outcome recorded", ...aside) });
+  const oneByOne = (...why: string[]): KeyedResult[] => predictors.map((p) => ({ key: `uni_${p}`, result: withChoices(fit([p]), "one predictor at a time, each using every patient with that predictor and the outcome recorded", ...why, ...aside) }));
+  if (uni) out.push(...oneByOne());
   if (!multi && uni) return out;
-  if (!select) return [...out, ...finished(withChoices(fit(predictors), ...scores(predictors), ...aside), predictors)];
+  if (!select) {
+    const model = withChoices(fit(predictors), ...scores(predictors), ...aside);
+    // A refused model must not leave the reader with nothing.
+    if (!uni && !single && tooLargeOf(model)) out.push(...oneByOne("added because the model with every predictor was refused and is too large for the data"));
+    return [...out, ...finished(model, predictors)];
+  }
   // Screening by P value, because the plan asked for it.
   const screened = predictors.map((id) => ({ id, p: wholeP(out.find((r) => r.key === `uni_${id}`)?.result, id), kept: spec.keep?.includes(id) ?? false }));
   const enters = (s: (typeof screened)[number]): boolean => s.kept || (s.p !== null && s.p < select.below);

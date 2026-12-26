@@ -182,25 +182,77 @@ export function aliasedDetails(design: Design): Record<string, unknown> {
   return { aliased: design.aliased };
 }
 
+/** Why a model was refused as too large. In `details.tooLarge` of the refusal. */
+export interface TooLarge {
+  /** The events (logistic: the rarer outcome; linear: the patients) the model rests on, and their name. */
+  cases: number;
+  noun: string;
+  factors: number;
+  /** Coefficients the factors need: a factor with several categories needs one for each after the first. */
+  terms: number;
+  /** How many the cases can carry by the usual rule, and at the very most here. */
+  usual: { perTerm: number; carry: number };
+  limit: { perTerm: number; carry: number };
+}
+export const tooLargeOf = (r: StatResult | undefined): TooLarge | undefined => (r?.status === "refused" ? (r.details.tooLarge as TooLarge | undefined) : undefined);
+
+export function tooLarge(cases: number, noun: string, factors: number, terms: number, limit: number): TooLarge {
+  return { cases, noun, factors, terms, usual: { perTerm: 10, carry: Math.floor(cases / 10) }, limit: { perTerm: limit, carry: Math.floor(cases / limit) } };
+}
+const plural = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : "s"}`;
+export const casesText = (t: TooLarge): string => `${t.cases} ${t.cases === 1 ? t.noun.replace(/^(event|patient)s/, "$1") : t.noun}`;
+/** What the cases can carry, without saying which factors to choose. */
+export function carriedText(t: TooLarge): string {
+  const most = t.limit.carry;
+  if (!most) return "That is too few even for one factor.";
+  if (!t.usual.carry) return `That is too few by the usual ${t.usual.perTerm} for each factor, and enough for ${most} at the very most.`;
+  return `At the usual ${t.usual.perTerm} for each factor, that is enough for ${plural(t.usual.carry, "factor")}${most > t.usual.carry ? `, and at the very most for ${most}` : ""}.`;
+}
+/** What the resident can do; the choice of factors stays with them. */
+function adviceText(t: TooLarge): string {
+  if (!t.limit.carry) return "Describe the data or compare groups instead.";
+  if (t.factors === 1) return "Join some of its categories, on medical grounds, or compare groups instead.";
+  if (t.limit.carry === 1) return "No adjusted model is possible with these patients: use the results of each factor alone.";
+  return "Choose fewer factors, on medical grounds and not by their results here, and run the analysis again.";
+}
+export const COUNTS_AS = "a factor with several categories counts once for each category after the first";
+function tooLargeText(t: TooLarge, size: string): string {
+  return [
+    `The model is too big for the data: ${size}.`,
+    t.terms > t.factors ? `(${COUNTS_AS[0].toUpperCase()}${COUNTS_AS.slice(1)}, so ${t.factors === 1 ? "this one factor counts" : `the ${t.factors} factors count`} as ${t.terms}.)` : "",
+    carriedText(t),
+    "A larger model fits the quirks of these patients and would not hold in others.",
+    adviceText(t),
+  ].filter(Boolean).join(" ");
+}
+
+/** A model that failed for another reason, such as perfect separation, may have been too large as well: then say so too. */
+export function alsoTooLarge(cases: number, noun: string, factors: number, terms: number, limit = 5): { text: string; details: { tooLarge?: TooLarge } } {
+  if (factors < 2 || cases >= limit * terms) return { text: "", details: {} };
+  const t = tooLarge(cases, noun, factors, terms, limit);
+  return {
+    text: ` The model was also too big for the data: ${casesText(t)} for ${factors} factors${terms > factors ? `, which count as ${terms} (${COUNTS_AS})` : ""}. ${carriedText(t)} ${adviceText(t)}`,
+    details: { tooLarge: t },
+  };
+}
+
 /** Refuse, or warn about, a model with too few events for its predictors. */
 export function eventsPerVariable(
   events: number,
   nonEvents: number,
   parameters: number,
   n: number,
-  what: { rarer: string; allow?: boolean; refuseBelow?: number },
+  what: { rarer: string; factors: number; allow?: boolean; refuseBelow?: number },
   warnings: string[],
 ): StatResult["assumptions"][number] {
   const limiting = Math.min(events, nonEvents);
   const epv = limiting / parameters;
-  const text = `${limiting} ${what.rarer} for ${parameters} predictor term${parameters === 1 ? "" : "s"}: ${epv.toFixed(1)} per term`;
+  const text = `${limiting} ${limiting === 1 ? what.rarer.replace(/^(event|patient)s/, "$1") : what.rarer} for ${parameters} predictor term${parameters === 1 ? "" : "s"}: ${epv.toFixed(1)} per term`;
   const refuseBelow = what.refuseBelow ?? 5;
   if (epv < refuseBelow) {
-    const max = Math.max(0, Math.floor(limiting / 10));
-    const message = `The model is too big for the data: ${text}. At least 10 is the usual advice and under 5 is unreliable, because such a model fits the quirks of these patients and would not hold in others. ${
-      max >= 1 ? `With ${limiting} ${what.rarer}, use at most ${max} predictor term${max === 1 ? "" : "s"}.` : "Describe the data or compare groups instead."
-    }`;
-    if (!what.allow) throw new Refusal(message, n, { eventsPerVariable: epv, events, nonEvents, parameters });
+    const why = tooLarge(limiting, what.rarer, what.factors, parameters, refuseBelow);
+    const message = tooLargeText(why, text);
+    if (!what.allow) throw new Refusal(message, n, { eventsPerVariable: epv, events, nonEvents, parameters, tooLarge: why });
     warnings.push(message);
   } else if (epv < 10)
     warnings.push(`Few events for the size of the model: ${text} (10 or more is the usual advice). Read the estimates with caution.`);
@@ -273,8 +325,9 @@ export function linearRegression(dataset: Dataset, options: LinearOptions): Stat
     const ratio = n / k;
     const sizeText = `${n} patients for ${k} predictor term${k === 1 ? "" : "s"}: ${ratio.toFixed(1)} per term`;
     if (ratio < 3) {
-      const message = `The model is too big for the data: ${sizeText}. It would describe the quirks of these patients, not a pattern that holds in others. Use fewer predictors (10 or more patients for each is the usual advice).`;
-      if (!options.allowOverfit) throw new Refusal(message, n, { missing });
+      const why = tooLarge(n, "patients", options.predictors.length, k, 3);
+      const message = tooLargeText(why, sizeText);
+      if (!options.allowOverfit) throw new Refusal(message, n, { missing, tooLarge: why });
       warnings.push(message);
     } else if (ratio < 10) warnings.push(`Few patients for the size of the model: ${sizeText} (10 or more is the usual advice).`);
 
@@ -797,14 +850,17 @@ export function logisticRegression(dataset: Dataset, options: LogisticOptions): 
     // Separation first: it explains more than "too few events" does.
     const plain = fitGlm(x, y, binomialFamily, { maxIterations: 60 });
     const separated = !plain.converged ? separationMessage(dataset, design, y, coding, outcome.label, plain) : null;
-    if (separated && !options.firth)
-      throw new Refusal(separated.message, n, { separation: { kind: separated.kind, terms: separated.terms }, missing, events, nonEvents: n - events });
+    const rarer = events <= n - events ? "events" : "patients without the event";
+    if (separated && !options.firth) {
+      const also = alsoTooLarge(Math.min(events, n - events), rarer, options.predictors.length, p - 1);
+      throw new Refusal(`${separated.message}${also.text}`, n, { separation: { kind: separated.kind, terms: separated.terms }, missing, events, nonEvents: n - events, ...also.details });
+    }
     const epv = eventsPerVariable(
       events,
       n - events,
       p - 1,
       n,
-      { rarer: events <= n - events ? "events" : "patients without the event", allow: options.allowOverfit, refuseBelow: options.firth ? 2 : 5 },
+      { rarer, factors: options.predictors.length, allow: options.allowOverfit, refuseBelow: options.firth ? 2 : 5 },
       warnings,
     );
     const fitOptions: FitOptions = options.firth ? { firth: true, maxIterations: 1000 } : {};
@@ -1169,7 +1225,7 @@ export function poissonRegression(dataset: Dataset, options: CountOptions): Stat
     const df = residualDf(design);
     const warnings = [...design.warnings];
     const total = y.reduce((s, v) => s + v, 0);
-    const size = eventsPerVariable(total, Infinity, p - 1, n, { rarer: "events", allow: options.allowOverfit }, warnings);
+    const size = eventsPerVariable(total, Infinity, p - 1, n, { rarer: "events", factors: options.predictors.length, allow: options.allowOverfit }, warnings);
     const one = matrix(n, 1, new Float64Array(n).fill(1));
     const start = (d: Matrix) => {
       const g = new Float64Array(d.cols);
@@ -1259,7 +1315,7 @@ export function riskRatioRegression(dataset: Dataset, options: RiskRatioOptions)
     if (events === 0 || events === n)
       throw new Refusal(`Among the ${n} patients with complete data, ${events === 0 ? "none" : "all"} had "${coding.event.label}".`, n);
     const warnings = [...design.warnings];
-    const size = eventsPerVariable(events, n - events, p - 1, n, { rarer: events <= n - events ? "events" : "patients without the event", allow: options.allowOverfit }, warnings);
+    const size = eventsPerVariable(events, n - events, p - 1, n, { rarer: events <= n - events ? "events" : "patients without the event", factors: options.predictors.length, allow: options.allowOverfit }, warnings);
     const start = new Float64Array(p);
     start[0] = Math.log(events / n) * Math.sqrt(n);
     const fit = fitGlm(x, y, poissonFamily, { start });
@@ -1336,7 +1392,7 @@ export function negativeBinomialRegression(dataset: Dataset, options: CountOptio
     const df = residualDf(design);
     const warnings = [...design.warnings];
     const total = y.reduce((s, v) => s + v, 0);
-    const size = eventsPerVariable(y.filter((v) => v > 0).length, Infinity, p - 1, n, { rarer: "patients with a count above zero", allow: options.allowOverfit }, warnings);
+    const size = eventsPerVariable(y.filter((v) => v > 0).length, Infinity, p - 1, n, { rarer: "patients with a count above zero", factors: options.predictors.length, allow: options.allowOverfit }, warnings);
 
     const solve = (d: Matrix): { fit: GlmFit; theta: number; se: number } => {
       let exposure = 0;

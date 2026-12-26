@@ -37,6 +37,7 @@ import {
   aliasedDetails,
   columnsWithout,
   droppable,
+  alsoTooLarge,
   eventsPerVariable,
   generalisedVif,
   levelCounts,
@@ -901,15 +902,16 @@ export function coxRegression(dataset: Dataset, options: CoxOptions): StatResult
         for (const l of levelCounts(dataset, design, i, event) ?? [])
           if (l.events === 0) empty.push(`none of the ${l.n} patients with "${t.label}" = "${l.label}" had the event`);
       });
+      const also = alsoTooLarge(events, "events", options.predictors.length, p);
       throw new Refusal(
         `A hazard ratio cannot be estimated because ${
           empty.length > 0 ? empty.join("; ") : "one predictor, or a combination of them, orders the events perfectly"
-        }. The ratio would be zero or infinite. Compare the groups with a Kaplan-Meier plot and log-rank test, combine categories, or leave the variable out.`,
+        }. The ratio would be zero or infinite. Compare the groups with a Kaplan-Meier plot and log-rank test, combine categories, or leave the variable out.${also.text}`,
         n,
-        { events, missing },
+        { events, missing, ...also.details },
       );
     }
-    const size = eventsPerVariable(events, Infinity, p, n, { rarer: "events", allow: options.allowOverfit }, warnings);
+    const size = eventsPerVariable(events, Infinity, p, n, { rarer: "events", factors: options.predictors.length, allow: options.allowOverfit }, warnings);
     const conc = concordance(fit.eta, time, event);
     if (conc && conc.c >= 0.99 && events < 50) {
       const message = `This model orders the patients almost perfectly (concordance ${conc.c.toFixed(3)}) with only ${events} events. That is a sign of overfitting, or of a predictor that is part of the outcome itself, so it is not shown.`;

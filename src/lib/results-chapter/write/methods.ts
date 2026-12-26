@@ -9,6 +9,7 @@ import { RULES } from "../run/choose";
 import { cutsOf, TOO_CERTAIN, type Backward, type Selection } from "../run/context";
 import { backwardRule } from "./backward";
 import { summaryDetails } from "../run/summaries";
+import { trendOf } from "../run/trend";
 import { rocModel } from "../run/rocModels";
 import { packagesUsed } from "../r/generate";
 import { listText } from "./format";
@@ -83,7 +84,17 @@ export function methodsText(outputs: readonly AnalysisOutput[]): string {
   }
   const simulated = between.find((u) => u.r.method === "fisher" && u.r.details.exact === false);
   if (simulated) out.push("For large tables the P value of Fisher's exact test was found by simulation.");
-  if (groups.has("trend") || [...groups].some((m) => /cochran_armitage/.test(m))) out.push("Trend across ordered groups was tested with the Cochran-Armitage test.");
+  const trends = between.filter((u) => trendOf(u.r));
+  if (trends.length) {
+    const has = names(trends);
+    const how = [
+      has.has("linear_contrast") || has.has("welch_linear_contrast") ? `a linear contrast between the means${has.has("welch_linear_contrast") ? (has.has("linear_contrast") ? " (Welch's version where equal variances could not be assumed)" : " (Welch's version)") : ""}` : "",
+      has.has("jonckheere_terpstra") ? "the Jonckheere-Terpstra test (ranks)" : "",
+      has.has("cochran_armitage") ? `the Cochran-Armitage test (proportions${trends.some((u) => u.r.method === "cochran_armitage" && u.r.details.exact === true) ? "; exact P value when expected counts were too small" : ""})` : "",
+      has.has("linear_by_linear") ? "the linear-by-linear association test (ordered categories)" : "",
+    ].filter(Boolean);
+    out.push(`Where the groups had an order, the trend across them was tested beside the overall test with ${listText(how, "or")}; the kind of test followed the overall test and never its result, and both P values are given.${how.length > 1 || !has.has("jonckheere_terpstra") ? ` The groups were taken as equally spaced${has.has("jonckheere_terpstra") ? ", except in the test of ranks, which uses only their order" : ""}.` : ""}`);
+  }
   if ([...groups].some((m) => m === "risk_measures")) out.push("Odds ratios for two-by-two tables are given with 95% confidence intervals.");
 
   // Repeated measurements.

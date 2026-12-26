@@ -133,6 +133,7 @@ function extras(r: StatResult, add: Add): void {
       add(`g${i + 1}.follow_up`, g.medianFollowUp.value);
     });
   for (const a of alternativesOf(r)) add(`alt.${a.method}.p`, a.p);
+  if (r.method === "jonckheere_terpstra") add("J", r.details.J as number);
   if (r.method === "incidence_rate")
     (r.details.groups as { events: number; time: number }[]).forEach((g, i) => { add(`g${i + 1}.events`, g.events); add(`g${i + 1}.time`, g.time); });
   if (/^pairwise_(chi_square|chi_square_yates|fisher)$/.test(r.method))

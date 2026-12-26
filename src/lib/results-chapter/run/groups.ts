@@ -10,6 +10,7 @@ import { columnOf, isCategorical, isCodedOrder, isScore, levelOfRow, levelsOf, n
 import { unique } from "./models";
 import { againstNorm } from "./norms";
 import { isBlank } from "./prepare";
+import { runTrends } from "./trend";
 import { allRows, categorySummary, numericSummary, splitRows, type GroupOfRows, type NumericSummaryDetails } from "./summaries";
 
 type Style = NumericSummaryDetails["style"];
@@ -68,7 +69,7 @@ export function runCompare(spec: SpecOf<"compare_groups">, data: Dataset): Keyed
     ...(ungrouped ? [`${ungrouped} patient${ungrouped === 1 ? "" : "s"} without a recorded ${group.label} left out`] : []),
     ...(empty.length ? [`no patients in: ${empty.map((l) => l.label).join(", ")}`] : []),
   ];
-  return unique(spec.variables).flatMap((id): KeyedResult[] => {
+  const compared = unique(spec.variables).flatMap((id): KeyedResult[] => {
     const column = columnOf(data, id);
     const bad = id === spec.group ? `"${column.label}" is the grouping itself.` : unusable(column);
     if (bad) return [{ key: id, result: refuse("compare_groups", column.label, 0, bad) }];
@@ -87,6 +88,7 @@ export function runCompare(spec: SpecOf<"compare_groups">, data: Dataset): Keyed
       main.warnings.push(`${group.label} was made from ${column.label}, so the groups must differ in it. Its P value means nothing.`);
     return out.map((r) => (r.key === id ? { ...r, result: { ...r.result, choices: [...r.result.choices, ...aside], ...(replaced ? { details: { ...r.result.details, replaced } } : {}) } } : r));
   });
+  return spec.ordered ? [...compared, ...runTrends(spec, data, group, groups, compared, valuesFor)] : compared;
 }
 
 const TEST_NAMES: Record<Named, string> = {

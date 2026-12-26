@@ -343,6 +343,47 @@ export function cases(): Case[] {
         { id: "a1", title: "Norms", type: "describe", variables: ["hp"], summary: "both", norms: { hp: { value: 120 }, mpg: { value: 18 }, disp: { value: 200 }, wt: { value: 3 }, am: { value: 0.6, level: 1 }, cyl: { value: 0.2, level: 4 } } },
       ]),
     },
+    {
+      name: "trend real data", dataset: infert,
+      plan: plan("What changes with education?", "case_control", [
+        { id: "a1", title: "By education", type: "compare_groups", group: "education", variables: ["age", "parity", "induced", "spontaneous", "case"], ordered: true },
+        { id: "a2", title: "By education, tests named", type: "compare_groups", group: "education", variables: ["age", "parity", "induced", "case"], ordered: true, tests: { age: "anova", parity: "kruskal", induced: "kruskal", case: "fisher" }, posthoc: "holm" },
+      ]),
+    },
+    {
+      name: "trend grades", dataset: asah,
+      plan: plan("What changes with the grade?", "cohort", [
+        { id: "a1", title: "By WFNS grade", type: "compare_groups", group: "wfns", variables: ["age", "s100b", "ndka", "gender", "outcome"], ordered: true },
+        { id: "a2", title: "In women", type: "compare_groups", group: "wfns", variables: ["age", "outcome"], ordered: true, tests: { age: "welch_t" }, filter: [{ columnId: "gender", op: "==", value: "Female" }] },
+      ]),
+    },
+    {
+      name: "trend gaps and names", dataset: cars,
+      plan: plan("Do heavier engines cost miles?", "cross_sectional", [
+        { id: "a1", title: "By cylinders", type: "compare_groups", group: "cyl", variables: ["mpg", "hp", "wt", "am", "gear"], ordered: true },
+        { id: "a2", title: "By gearbox", type: "compare_groups", group: "am", variables: ["mpg"], ordered: true },
+      ]),
+    },
+    {
+      name: "trend refused", dataset: veteran,
+      plan: plan("Does the cell type matter?", "rct", [{ id: "a1", title: "By cell type", type: "compare_groups", group: "celltype", variables: ["age", "karno", "prior"], ordered: true }]),
+    },
+    ...[3, 8, 14, 21].map((seed) => orderedGroups(seed)),
+    {
+      name: "models too large", dataset: birthwt,
+      plan: plan("What predicts low birth weight in these few?", "cohort", [
+        { id: "a1", title: "Irritable uterus", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke", "ptl"], univariable: true, multivariable: true, filter: [{ columnId: "ui", op: "==", value: 1 }] },
+        { id: "a2", title: "Only the full model asked for", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke"], univariable: false, multivariable: true, filter: [{ columnId: "ui", op: "==", value: 1 }] },
+        { id: "a3", title: "Backward", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "lwt", "race", "smoke"], backward: { by: "p", removeAbove: 0.1 }, filter: [{ columnId: "ui", op: "==", value: 1 }] },
+        { id: "a4", title: "Weight in few", type: "regression", family: "linear", outcome: "bwt", predictors: ["age", "lwt", "race", "smoke"], filter: [{ columnId: "ht", op: "==", value: 1 }] },
+      ]),
+    },
+    {
+      name: "cox models too large", dataset: veteran,
+      plan: plan("What predicts survival in these few?", "rct", [
+        { id: "a1", title: "Treated before", type: "regression", family: "cox", time: "time", outcome: "status", predictors: ["trt", "karno", "age"], univariable: false, filter: [{ columnId: "prior", op: "==", value: 1 }, { columnId: "celltype", op: "==", value: "adeno" }] },
+      ]),
+    },
   ];
 }
 
@@ -391,6 +432,44 @@ function borderlinePlan(): AnalysisPlan {
     { id: "a3", title: "Ranks named", type: "compare_groups", group: "arm", variables: ids("m"), test: "mann_whitney" },
     ...ids("p").map((p, i): AnalysisSpec => ({ id: `b${i + 1}`, title: `Pair ${i + 1}`, type: "paired", measures: [p, `q${i + 1}`], ...(i % 2 ? { group: "arm" } : {}) })),
   ]);
+}
+
+/** Three to eight periods with weak trends, ties, tiny periods, empty cells and values missing. */
+export function orderedGroups(seed: number): Case {
+  let state = seed * 7919 + 1;
+  const next = (): number => { state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff; return (state >>> 8) / 0x7fffff; };
+  const bell = (): number => { let t = 0; for (let k = 0; k < 6; k++) t += next(); return (t - 3) * 1.4; };
+  for (let i = 0; i < 5; i++) next();
+  const k = 3 + (seed % 6);
+  const most = seed % 3 === 0 ? 6 : seed % 3 === 1 ? 14 : 40;
+  const sizes = Array.from({ length: k }, () => 1 + Math.floor(next() * most));
+  sizes[Math.floor(next() * k)] += 8;
+  const slope = [0, 0.3, -0.5, 0.8][seed % 4];
+  const never = Math.floor(next() * k);
+  const rows = sizes.flatMap((n, g) => Array.from({ length: n }, () => {
+    const lift = slope * (g - (k - 1) / 2);
+    const row: Record<string, number | null> = {
+      period: g + 1, hb: Number((11 + 1.2 * bell() + lift / 2).toFixed(1)), bp: Number((120 + (6 + 3 * g) * bell() + 6 * lift).toFixed(4)), crp: Number(Math.exp(1.5 + bell() + lift / 2).toFixed(1)),
+      died: g !== never && next() < 0.3 + 0.12 * lift ? 1 : 0, stage: Math.min(3, Math.max(0, Math.floor(next() * 4 + lift / 2))), sites: Math.min(2, Math.max(0, Math.floor(next() * 3 + lift / 2))), blood: Math.floor(next() * 3),
+      late: g === 1 || next() < 0.2 ? null : Number((30 + 5 * bell() + 2 * lift).toFixed(2)),
+    };
+    return row;
+  }));
+  const column = (id: string, label: string, kind: ColumnKind, levels?: Level[], unit?: string): Column => ({ id, label, kind, levels, unit, missing: rows.filter((r) => r[id] === null).length, sourceIndex: -1 });
+  const variables = ["hb", "bp", "crp", "died", "stage", "sites", "blood", "late"];
+  return {
+    name: `trend made up ${seed}`,
+    dataset: { name: "Periods", rows, columns: [
+      column("period", "Period", "ordinal", sizes.map((_, g) => ({ value: g + 1, label: `${2001 + 3 * g}-${2003 + 3 * g}` }))), column("hb", "Haemoglobin", "continuous", undefined, "g/dL"), column("bp", "Systolic pressure", "continuous", undefined, "mmHg"),
+      column("crp", "CRP", "continuous", undefined, "mg/L"), column("died", "Death", "binary", yes), column("stage", "Stage", "ordinal", codes(0, "I", "II", "III", "IV")), column("sites", "Sites", "nominal", codes(0, "0", "1", "2")),
+      column("blood", "Blood group", "nominal", codes(0, "A", "B", "O")), column("late", "Late reading", "continuous"),
+    ] },
+    plan: plan("What changed over the years?", "cohort", [
+      { id: "a1", title: "By period", type: "compare_groups", group: "period", variables, ordered: true },
+      { id: "a2", title: "By period, tests of means", type: "compare_groups", group: "period", variables: ["hb", "bp", "died"], tests: { hb: "anova", bp: "welch_anova", died: "fisher" }, ordered: true },
+      { id: "a3", title: "By period, ranks", type: "compare_groups", group: "period", variables: ["bp", "stage"], test: "kruskal", ordered: true },
+    ]),
+  };
 }
 
 /** Wards of 14, 12, 9 and 1; the last ward has no value of "late". */

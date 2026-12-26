@@ -221,6 +221,17 @@ export type AnalysisSpec =
       /** Test for one variable, by column id; wins over `test`. */
       tests?: Record<string, GroupTest>;
       posthoc?: "none" | "tukey" | "bonferroni" | "dunn" | "holm" | "games_howell";
+      /**
+       * True when the groups have an order that matters: periods, stages, doses,
+       * grades. The order is that of the levels of `group`, first to last. Every
+       * variable then gets a test for trend beside its overall test, in the same
+       * table and sentence, whichever of the two is significant. Needs three or
+       * more groups with patients. `group` should be "ordinal"; a "nominal" one is
+       * accepted only when the numbers in its labels rise or fall from level to
+       * level (2001-2005, 2006-2010; Stage I, II, III). Otherwise the trend is
+       * refused with the reason and the overall test stands alone.
+       */
+      ordered?: boolean;
     })
   /** Same patients measured more than once; columns in time order. */
   | (SpecBase & {

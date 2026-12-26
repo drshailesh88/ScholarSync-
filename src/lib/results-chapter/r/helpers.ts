@@ -262,6 +262,91 @@ report_pairs <- function(id, x, group, method, adjust = "bonferroni") {
   }
 }`,
 
+  report_trend_means: String.raw`# Trend across ordered groups: linear contrast between the means
+report_trend_means <- function(id, x, group, scores, equal) {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  n <- tapply(x, group, length); m <- tapply(x, group, mean); v <- tapply(x, group, var); v[n == 1] <- 0
+  w <- (scores - mean(scores)) / sum((scores - mean(scores))^2)          # weight of each group mean
+  if (equal) { df <- sum(n - 1); part <- w^2 * sum((n - 1) * v) / df / n }
+  else { part <- w^2 * v / n; df <- sum(part)^2 / sum(part^2 / (n - 1)) }  # each group keeps its own variance
+  slope <- sum(w * m); se <- sqrt(sum(part))
+  report(paste0(id, ".n"), length(x), "Patients in the test")
+  report(paste0(id, ".statistic"), slope / se, "Test statistic t for trend")
+  report(paste0(id, ".df"), df, "Degrees of freedom")
+  report(paste0(id, ".p"), 2 * pt(-abs(slope / se), df), "P for trend")
+  report(paste0(id, ".e1"), slope, "Average change for one step in the order")
+  report(paste0(id, ".e1.se"), se, "Standard error")
+  report(paste0(id, ".e1.low"), slope - qt(0.975, df) * se, "Lower 95% limit")
+  report(paste0(id, ".e1.high"), slope + qt(0.975, df) * se, "Upper 95% limit")
+}`,
+
+  report_trend_ranks: String.raw`# Trend across ordered groups: Jonckheere-Terpstra test
+report_trend_ranks <- function(id, x, group, exact) {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  by <- split(x, group); n <- lengths(by); t <- as.numeric(table(x)); N <- length(x)
+  J <- 0
+  for (i in seq_along(by)[-1]) for (a in by[seq_len(i - 1)]) J <- J + sum(outer(a, by[[i]], "<")) + sum(outer(a, by[[i]], "==")) / 2
+  expected <- (N^2 - sum(n^2)) / 4
+  two <- function(v) sum(v * (v - 1)); three <- function(v) sum(v * (v - 1) * (v - 2)); five <- function(v) sum(v * (v - 1) * (2 * v + 5))
+  variance <- (five(N) - five(n) - five(t)) / 72 + three(n) * three(t) / (36 * three(N)) + two(n) * two(t) / (8 * two(N))
+  z <- (J - expected) / sqrt(variance)
+  p <- 2 * pnorm(-abs(z))
+  if (exact) {                                   # J is a sum of Mann-Whitney counts: each group against all before it
+    chance <- 1
+    for (i in seq_along(n)[-1]) {
+      m <- sum(n[seq_len(i - 1)]); u <- dwilcox(0:(m * n[i]), m, n[i]); new <- numeric(length(chance) + length(u) - 1)
+      for (j in seq_along(u)) { at <- j - 1 + seq_along(chance); new[at] <- new[at] + chance * u[j] }
+      chance <- new
+    }
+    p <- min(1, 2 * min(sum(chance[1:(J + 1)]), sum(chance[(J + 1):length(chance)])))
+  }
+  report(paste0(id, ".n"), N, "Patients in the test")
+  report(paste0(id, ".statistic"), z, "Test statistic z for trend")
+  report(paste0(id, ".J"), J, "Jonckheere-Terpstra J")
+  report(paste0(id, ".p"), p, "P for trend")
+  report(paste0(id, ".e1"), cor(as.integer(group), x, method = "kendall"), "Kendall's tau-b between the order of the groups and the values")
+}`,
+
+  report_trend_share: String.raw`# Trend in a proportion across ordered groups: Cochran-Armitage test. yes: TRUE for patients with the event
+report_trend_share <- function(id, yes, group, scores, exact) {
+  keep <- !is.na(yes); yes <- yes[keep]; group <- droplevels(group[keep])
+  events <- as.numeric(tapply(yes, group, sum)); n <- as.numeric(table(group)); N <- sum(n)
+  test <- suppressWarnings(prop.trend.test(events, n, scores))
+  centred <- scores - sum(n * scores) / N
+  slope <- sum(events * centred) / sum(n * centred^2)
+  p <- test$p.value
+  if (exact) {                                   # every way to share out the events, group sizes held fixed
+    x <- if (2 * sum(events) <= N) events else n - events
+    m <- sum(x); s <- scores - scores[1]; width <- m * max(s) + 1
+    chance <- matrix(0, m + 1, width); chance[1, 1] <- 1
+    for (i in seq_along(n)) {
+      new <- matrix(0, m + 1, width)
+      for (k in 0:min(n[i], m)) {
+        rows <- seq_len(m + 1 - k); cols <- seq_len(max(0, width - k * s[i]))
+        new[rows + k, cols + k * s[i]] <- new[rows + k, cols + k * s[i]] + dbinom(k, n[i], m / N) * chance[rows, cols]
+      }
+      chance <- new
+    }
+    last <- chance[m + 1, ]; middle <- m * sum(n * s)
+    p <- min(1, sum(last[abs((seq_len(width) - 1) * N - middle) >= abs(sum(x * s) * N - middle)]) / sum(last))
+  }
+  report(paste0(id, ".n"), N, "Patients in the test")
+  report(paste0(id, ".statistic"), sign(slope) * sqrt(as.numeric(test$statistic)), "Test statistic z for trend")
+  report(paste0(id, ".p"), p, "P for trend")
+  report(paste0(id, ".e1"), slope, "Change in the proportion for one step in the order")
+}`,
+
+  report_trend_order: String.raw`# Trend of ordered categories across ordered groups: linear-by-linear association
+report_trend_order <- function(id, x, group, scores) {
+  keep <- !is.na(x); x <- x[keep]; group <- droplevels(group[keep])
+  r <- cor(x, scores[as.integer(group)]); chi <- (length(x) - 1) * r^2
+  report(paste0(id, ".n"), length(x), "Patients in the test")
+  report(paste0(id, ".statistic"), chi, "Chi-square for trend")
+  report(paste0(id, ".df"), 1, "Degrees of freedom")
+  report(paste0(id, ".p"), pchisq(chi, 1, lower.tail = FALSE), "P for trend")
+  report(paste0(id, ".e1"), r, "Correlation between the two orders")
+}`,
+
   report_chisq: String.raw`# Chi-square test on a table of counts
 report_chisq <- function(id, counts, yates) {
   test <- suppressWarnings(chisq.test(counts, correct = yates))

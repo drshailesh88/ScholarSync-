@@ -1,5 +1,5 @@
 /** Tables for regression, survival and ROC analyses. */
-import type { CoefficientRow, TermRow } from "../stats/regression";
+import { tooLargeOf, type CoefficientRow, type TermRow } from "../stats/regression";
 import type { CutoffPerformance } from "../stats/roc";
 import type { ResultTable, StatResult, TableCell } from "../types";
 import { backwardOf, columnOf, isCategorical, isScore, labelWithUnit, levelsOf, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
@@ -64,15 +64,15 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
 
   // The P values of a selected model were not planned tests, so none is marked as significant.
   const marked = (r: StatResult | undefined): boolean => !(full && r === multi);
-  const cells = (r: StatResult | undefined, tried: boolean, predictor: string, level?: string | number): TableCell[] => {
+  const cells = (r: StatResult | undefined, tried: boolean, predictor: string, level?: string | number, refusedAsTooLarge = false): TableCell[] => {
     const e = effectOf(rowFor(r, predictor, level));
-    if (!e) return tried ? [blank("Not estimable"), blank("–")] : [blank("–"), blank("–")];
+    if (!e) return tried ? [blank(refusedAsTooLarge ? "Not fitted" : "Not estimable"), blank("–")] : [blank("–"), blank("–")];
     return [estimateCell(e.value, e.ci, digitsForEffect(e)), pCell(e.p, marked(r))];
   };
   const pair = (predictor: string, level?: string | number): TableCell[] => [
-    ...(anyUni ? cells(unis.get(predictor), true, predictor, level) : []),
+    ...(anyUni ? cells(unis.get(predictor), true, predictor, level, tooLargeOf(resultOf(results, `uni_${predictor}`)) !== undefined) : []),
     ...(full ? (screened(predictor) ? cells(full, true, predictor, level) : [blank("–"), blank("–")]) : []),
-    ...(hasMulti ? (entered(predictor) ? cells(multi, true, predictor, level) : [blank("–"), blank("–")]) : []),
+    ...(hasMulti ? (entered(predictor) ? cells(multi, true, predictor, level, tooLargeOf(resultOf(results, "multi")) !== undefined) : [blank("–"), blank("–")]) : []),
   ];
 
   const rows: TableCell[][] = [];
@@ -134,7 +134,7 @@ export function regressionTables({ spec, data, results }: Finished<SpecOf<"regre
   notes.push(first.method === "firth_logistic" ? "Firth's penalised logistic regression; profile penalised likelihood confidence intervals and penalised likelihood ratio P values." : modelMethodNote(spec.family, effect));
   const refused = results.filter((r) => r.result.status === "refused");
   for (const r of refused)
-    notes.push(`${r.key === "multi" ? `${full ? "Selected" : "Multivariable"} model not shown` : `${columnOf(data, r.key.slice(4)).label}, univariable: not estimable`}. ${r.result.refusal ?? ""}`);
+    notes.push(`${r.key === "multi" ? `${full ? "Selected" : "Multivariable"} model not ${tooLargeOf(r.result) ? "fitted" : "shown"}` : `${columnOf(data, r.key.slice(4)).label}, univariable: not ${tooLargeOf(r.result) ? "fitted" : "estimable"}`}. ${r.result.refusal ?? ""}`);
   notes.push(missingNote([...new Set([spec.outcome, ...(spec.time ? [spec.time] : []), ...predictors])].map((id) => columnOf(data, id))));
   const what = effect.ratio || spec.family !== "linear" ? "Factors associated with" : "Predictors of";
   return [

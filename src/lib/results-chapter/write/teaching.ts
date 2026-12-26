@@ -7,15 +7,16 @@ import type { AnalysisOutput, Dataset, Estimate, StatResult, TeachingNote } from
 import type { CoefficientRow } from "../stats/regression";
 import { backwardOf, cutsOf, normKey, predictorsOf } from "../run/context";
 import { rocModel } from "../run/rocModels";
+import { trendOf } from "../run/trend";
 import { ciName, ciText, effectDigits, formatNumber, inSentence, intervalDigits, isSignificant, listText, pText } from "./format";
 import { groupPhrase, sampleOf } from "./narrative";
 import { personTime, rateDigits } from "./survivalTables";
 import { alternativesOf } from "../run/alternatives";
 import { theTest } from "./cells";
-import { APPARENT, BACKWARD, BORDERLINE, lessonFor, SAMPLE_CUT, SCREENING, type Lesson } from "./lessons";
+import { APPARENT, BACKWARD, BORDERLINE, lessonFor, SAMPLE_CUT, SCREENING, TREND, type Lesson } from "./lessons";
 
 type Keyed = AnalysisOutput["results"][number];
-const SUPPORT = /_(summary|posthoc|risk)$|^posthoc$|^g\d+_posthoc$|__in_g\d+$/;
+const SUPPORT = /_(summary|posthoc|risk)$|__trend$|^posthoc$|^g\d+_posthoc$|__in_g\d+$/;
 
 /** `data` holds the column labels, new columns included. */
 export function teachingNote(output: AnalysisOutput, data?: Dataset): TeachingNote | null {
@@ -33,6 +34,7 @@ export function teachingNote(output: AnalysisOutput, data?: Dataset): TeachingNo
   if (!lessons.length) return null;
   const several = lessons.length > 1;
   const extra = [
+    ...(ok.some((r) => trendOf(r.result)) ? [TREND] : []),
     ...(ok.some((r) => r.result.details.selection) ? [SCREENING] : []),
     ...(backwardOf(ok) ? [BACKWARD] : []),
     ...(cutsOf(ok).length ? [SAMPLE_CUT] : []),

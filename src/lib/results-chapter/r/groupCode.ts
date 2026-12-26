@@ -1,10 +1,11 @@
 /** R for describing patients and comparing groups. */
-import type { StatResult } from "../types";
-import { columnOf, isCategorical, isScore, levelsOf, normKey, numbersOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
+import type { Dataset, StatResult } from "../types";
+import { columnOf, isCategorical, isScore, levelsOf, NO_TREND, normKey, numbersOf, okResult, resultOf, trendKey, type Finished, type KeyedResult, type SpecOf } from "../run/context";
 import { isBlank } from "../run/prepare";
 import { alternativesOf } from "../run/alternatives";
 import { leftOutOf } from "../run/groups";
 import { summaryDetails } from "../run/summaries";
+import { trendOf } from "../run/trend";
 import { publishedOf } from "../run/norms";
 import { frameName, note, ref, rLabel, rString, rValue, settled } from "./rcode";
 
@@ -104,7 +105,37 @@ export function compareCode({ spec, data, results }: Finished<SpecOf<"compare_gr
     if (post && /^pairwise_/.test(post.method))
       lines.push(note(post.label), `report_category_pairs(${rString(`${key}_posthoc`)}, counts, test = ${rString(post.method.replace("pairwise_", ""))}, adjust = ${rString(String(post.details.adjust))}${post.details.simulated === true ? ", simulate = TRUE" : ""})`);
     else if (post) lines.push(note(post.label), `report_pairs(${rString(`${key}_posthoc`)}, ${post.method === "dunn" ? ranked : x}, group, method = ${rString(post.method)}${post.method === "dunn" ? `, adjust = ${rString(post.choices.some((c) => /Holm/.test(c)) ? "holm" : "bonferroni")}` : ""})`);
+    const rising = trendCode(spec, data, results, id, { x, ranked, at });
+    if (rising) lines.push(rising);
     out.push(lines.join("\n"));
   }
+  const all = resultOf(results, NO_TREND);
+  if (all) out.push(note(`No test for trend. ${all.refusal ?? ""}`));
   return out;
+}
+
+/** The test for trend of one variable, after its overall test. */
+function trendCode(spec: SpecOf<"compare_groups">, data: Dataset, results: readonly KeyedResult[], id: string, r: { x: string; ranked: string; at: string }): string | null {
+  const key = trendKey(id);
+  const result = resultOf(results, key);
+  if (!result) return null;
+  const column = columnOf(data, id);
+  const t = trendOf(result);
+  if (!t) return note(`${column.label}: no test for trend. ${result.refusal ?? ""}`);
+  const name = rString(`${spec.id}.${key}`);
+  const scores = `c(${t.scores.join(", ")})`;
+  const exact = YES_NO(result.details.exact === true);
+  const code = (): string => {
+    switch (result.method) {
+      case "linear_contrast": case "welch_linear_contrast": return `report_trend_means(${name}, ${r.x}, group, scores = ${scores}, equal = ${YES_NO(result.method === "linear_contrast")})`;
+      case "jonckheere_terpstra": return `report_trend_ranks(${name}, ${r.ranked}, group, exact = ${exact})`;
+      case "linear_by_linear": return `report_trend_order(${name}, as.integer(${r.at}), group, scores = ${scores})`;
+      default: {
+        const level = levelsOf(data, column).find((l) => l.label === t.about.high);
+        // A missing value stays missing: NA == "yes" is NA.
+        return `report_trend_share(${name}, ${r.at} == ${rLabel(data, column, level?.value ?? t.about.high ?? "")}, group, scores = ${scores}, exact = ${exact})`;
+      }
+    }
+  };
+  return `${note(`Trend from ${t.about.first} to ${t.about.last}: ${result.label}`)}\n${code()}`;
 }

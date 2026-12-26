@@ -453,6 +453,11 @@ export const BACKWARD: Pick<Lesson, "caution" | "viva"> = {
   caution: "Backward selection starts with every factor and removes the least useful one at a time. The model that is left looks more certain than it is, because the same patients chose the factors and tested them: its P values are too small and its confidence intervals too narrow. Read the full model beside it, and trust a finding more when both models show it.",
   viva: [{ question: "What is wrong with backward selection?", answer: "The factors that stay are the ones that happened to look strong in these patients, so their effects are overstated and their P values are too small. A slightly different sample could leave a different model. That is why the full model is shown beside it. Factors known to matter, such as age, should be kept whatever their P value." }],
 };
+/** Said when groups with an order were also tested for a trend. */
+export const TREND: Pick<Lesson, "caution" | "viva"> = {
+  caution: "The groups have an order, so two questions were asked. The overall test asks whether any group differs from the others and ignores the order. The test for trend asks whether the values rise or fall along the order. It can find a steady rise that the overall test misses, and it can miss a difference that goes up and then down again. Report both, whatever they show.",
+  viva: [{ question: "Why can the overall test and the test for trend disagree?", answer: "They ask different questions. The overall test spreads its power over every possible kind of difference. The test for trend spends all of it on one: a steady rise or fall. So a small steady rise can give a significant trend and no significant overall difference, and a peak in the middle group can do the opposite. Choosing the smaller of the two P values afterwards would be wrong." }],
+};
 /** Said when groups were cut at a value taken from the sample. */
 export const SAMPLE_CUT: Pick<Lesson, "caution" | "viva"> = {
   caution: "The groups were made at a cut-off taken from these patients. Another sample would have another cut-off, so do not use it as a clinical threshold.",

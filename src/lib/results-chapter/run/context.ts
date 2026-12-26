@@ -38,6 +38,10 @@ export const TOO_CERTAIN = "A model chosen this way looks more certain than it i
 export const cutsOf = (results: readonly KeyedResult[]): SampleCutOff[] => (results[0]?.result.details.sample as Sample | undefined)?.cuts ?? [];
 /** In the results of "describe": the test against a published value. */
 export const normKey = (id: string): string => `${id}__norm`;
+/** In the results of "compare_groups" with ordered groups: the test for trend of one variable ... */
+export const trendKey = (id: string): string => `${id}__trend`;
+/** ... or, refused, the reason why no variable has one. */
+export const NO_TREND = "__trend";
 
 export function columnOf(data: Dataset, id: string): Column {
   return data.columns.find((c) => c.id === id) ?? { id, label: id, kind: "text", missing: 0, sourceIndex: -1 };

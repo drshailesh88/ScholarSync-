@@ -1,7 +1,7 @@
 /** Chooses and draws the figures for each finished analysis. */
 import type { ResultFigure, StatResult } from "../types";
 import { rocModel } from "../run/rocModels";
-import { backwardOf, columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, TOO_CERTAIN, trendKey, type Finished, type SpecOf } from "../run/context";
 import { coded, correlationPairs, pairKey } from "../run/measures";
 import { splitRows, summaryDetails } from "../run/summaries";
 import { linearRegression } from "../stats/regression";
@@ -9,6 +9,7 @@ import { barChart, blandAltman, boxPlot, forestPlot, histogram, kaplanMeier, lin
 import { ciName, formatNumber, inSentence, listText, pText, rangeText } from "./format";
 import { digitsFor } from "./groupTables";
 import { COEFFICIENT } from "./measureTables";
+import { trendP } from "./trend";
 import { cutText, digitsForEffect, effectName, effectOf, regressionDetails, rocDetails, rowFor } from "./modelTables";
 import { accuracyDetails, survivalGroups, timeUnitOf } from "./survivalTables";
 
@@ -36,6 +37,10 @@ export function compareFigures({ spec, data, results, primary }: Finished<SpecOf
   return mainFirst(tested, primary).flatMap((id): ResultFigure[] => {
     const column = columnOf(data, id);
     const test = okResult(results, id);
+    const trend = okResult(results, trendKey(id));
+    // The overall test alone would hide a rise that only the trend shows.
+    const note = [testAndP(test), ...(trend?.p === undefined ? [] : [trendP(trend.p)])].join("; ");
+    const said = `${sentence(test)}${sentence(trend)}`;
     const d = summaryDetails(okResult(results, `${id}_summary`));
     if (!d) return [];
     const meta = { id: `${spec.id}_${id}_figure`, title: `${column.label} by ${inSentence(group.label)}` };
@@ -45,8 +50,8 @@ export function compareFigures({ spec, data, results, primary }: Finished<SpecOf
         return s ? [{ name: g.label, values: numbersOf(g.rows, id), q1: s.q1, median: s.median, q3: s.q3 }] : [];
       });
       return boxes.length < 2 ? [] : [boxPlot(
-        { ...meta, legend: `Each point is one patient. Boxes show the median and the middle half of the values; whiskers reach the furthest value within 1.5 box lengths.${sentence(test)}` },
-        { groups: boxes, xLabel: group.label, yLabel: labelWithUnit(column), note: testAndP(test) },
+        { ...meta, legend: `Each point is one patient. Boxes show the median and the middle half of the values; whiskers reach the furthest value within 1.5 box lengths.${said}` },
+        { groups: boxes, xLabel: group.label, yLabel: labelWithUnit(column), note },
       )];
     }
     const levels = levelsOf(data, column).filter((l) => d.overall.counts.some((c) => c.value === l.value && c.count > 0));
@@ -54,18 +59,18 @@ export function compareFigures({ spec, data, results, primary }: Finished<SpecOf
       const c = g.counts.find((x) => x.value === value);
       return c && c.percent !== null ? { value: c.percent, low: (c.ci?.low ?? 0) * 100, high: (c.ci?.high ?? 0) * 100 } : null;
     };
-    const legend = `Error bars are 95% confidence intervals (Wilson).${sentence(test)}`;
+    const legend = `Error bars are 95% confidence intervals (Wilson).${said}`;
     if (isYesNo(levelsOf(data, column))) {
       const event = levelsOf(data, column)[1];
       return [barChart({ ...meta, legend: `Percentage of patients in each group. ${legend}` }, {
         categories: d.groups.map((g) => g.label), series: [{ name: eventLabel(column, event), values: d.groups.map((g) => bar(g, event.value)) }],
-        xLabel: group.label, yLabel: `${eventLabel(column, event)} (%)`, percent: true, note: testAndP(test),
+        xLabel: group.label, yLabel: `${eventLabel(column, event)} (%)`, percent: true, note,
       })];
     }
     if (levels.length > 8 || d.groups.length > 5) return [];
     return [barChart({ ...meta, legend: `Percentage of each group in each category. ${legend}` }, {
       categories: levels.map((l) => l.label), series: d.groups.map((g) => ({ name: groupHeading(group, g.label), values: levels.map((l) => bar(g, l.value)) })),
-      xLabel: column.label, yLabel: "Patients (%)", percent: true, note: testAndP(test),
+      xLabel: column.label, yLabel: "Patients (%)", percent: true, note,
     })];
   }).slice(0, MAX_FIGURES);
 }

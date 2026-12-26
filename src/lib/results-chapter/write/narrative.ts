@@ -4,13 +4,15 @@
  * significance comes from the P value beside it.
  */
 import type { Column, Dataset, Estimate, Interval, Level, StatResult } from "../types";
-import { backwardOf, columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, normKey, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, type Finished, type SpecOf } from "../run/context";
+import { backwardOf, columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, NO_TREND, normKey, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, trendKey, type Finished, type SpecOf } from "../run/context";
 import { CHANGE, correlationPairs, pairKey } from "../run/measures";
 import { wholeP } from "../run/models";
 import { publishedOf } from "../run/norms";
 import { rocModel } from "../run/rocModels";
 import { describeFilters } from "../run/prepare";
+import { trendOf } from "../run/trend";
 import type { Sample } from "../run/runAnalysis";
+import { carriedText, casesText, COUNTS_AS, tooLargeOf, type TooLarge } from "../stats/regression";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
 import { statisticText } from "./cells";
 import { ciText, formatNumber, limitsText, inSentence, intervalDigits, isSignificant, listText, pText, wasOrWere, withUnit } from "./format";
@@ -18,6 +20,7 @@ import { backwardText } from "./backward";
 import { digitsFor, givenDecimals, levelTitle, pairRows, publishedText } from "./groupTables";
 import { changeOf, COEFFICIENT, groupParts, isMixed, mixedDetails, type MixedContrast, type RmEffectRow } from "./measureTables";
 import { cutText, digitsForEffect, effectName, effectOf, regressionDetails, rocDetails, rowFor } from "./modelTables";
+import { hasGap, trendClause, trendP } from "./trend";
 import { eventName, personTime, rateDigits, ratesOf, survivalGroups, timeUnitOf, type PairwiseLogRank } from "./survivalTables";
 
 const count = (n: number): string => formatNumber(n, "count");
@@ -88,6 +91,9 @@ export function nameOf(f: Finished, key: string): string {
   if (key === "multi") return okResult(f.results, "full") ? "The model after backward selection" : "The multivariable model";
   if (key.endsWith("__norm")) { const c = f.data.columns.find((x) => normKey(x.id) === key); if (c) return `The comparison of ${inSentence(c.label)} with a published value`; }
   if (key.startsWith("uni_") && column) return `The univariable model for ${inSentence(column.label)}`;
+  if (key === NO_TREND) return "The test for trend";
+  const rising = f.data.columns.find((c) => trendKey(c.id) === key);
+  if (rising) return `The test for trend in ${inSentence(rising.label)}`;
   if (key === "logrank" || key === "km") return "The survival analysis";
   if (key === "rates") return "The event rate";
   const part = /^(.+?)__(.+?)__in_g\d+$/.exec(key);
@@ -102,7 +108,24 @@ export function nameOf(f: Finished, key: string): string {
 export const notReported = (name: string): string => `${capital(name)} ${!name.startsWith("The ") && wasOrWere(name) === "were" ? "are" : "is"} not reported.`;
 /** Sentences about results the engine declined to give. */
 export function refusalSentences(f: Finished): string[] {
-  return f.results.filter((r) => r.result.status === "refused").map((r) => `${notReported(nameOf(f, r.key))} ${firstSentence(r.result.refusal ?? "")}`);
+  return f.results.filter((r) => r.result.status === "refused").map((r) => {
+    const large = f.spec.type === "regression" ? tooLargeOf(r.result) : undefined;
+    return `${notReported(nameOf(f, r.key))} ${large ? tooLargeSentences(f, r.key, large, /^(?:Backward selection starts[^.]*\. )?The model is too big/.test(r.result.refusal ?? "") ? "" : firstSentence((r.result.refusal ?? "").replace(/^Backward selection starts[^.]*\. /, ""))) : firstSentence(r.result.refusal ?? "")}`;
+  });
+}
+/** What a refused model asked for, what the events can carry, and what the results shown instead mean. */
+function tooLargeSentences(f: Finished, key: string, t: TooLarge, other: string): string {
+  const had = `only ${casesText(t)}`;
+  const asked = t.factors > 1 ? `It was to hold ${t.factors} factors${t.terms > t.factors ? `, which count as ${t.terms} (${COUNTS_AS}),` : ""} but had ${had}.`
+    : `${t.terms > 1 ? `Its categories count as ${t.terms} factors, but there` : "There"} ${t.cases === 1 ? "was" : "were"} ${had}.`;
+  if (key !== "multi") return `${asked} ${carriedText(t)}`;
+  const alone = f.results.some((r) => r.key.startsWith("uni_") && r.result.status === "ok");
+  return [
+    other, asked, carriedText(t),
+    f.spec.type === "regression" && f.spec.backward ? "Backward selection starts from that model, so it was not done either." : "",
+    alone ? "The results given are for each factor alone and are not adjusted for the others." : "",
+    t.factors < 2 ? "" : t.limit.carry > 1 ? "An adjusted model needs fewer factors, chosen on medical grounds and not by their results here." : "There were too few for any adjusted model.",
+  ].filter(Boolean).join(" ");
 }
 export function sampleOf(f: Pick<Finished, "results">): Sample | undefined {
   return f.results[0]?.result.details.sample as Sample | undefined;
@@ -200,18 +223,23 @@ function compareText({ spec, data, results, primary }: Finished<SpecOf<"compare_
     ? ` Every difference is given as ${names[1]} minus ${names[0]}.` : "";
   const lead = `${tableRef(`${spec.id}_table`)} compares ${listText(first.groups.map((g, i) => `${names[i]} (n = ${count(g.size)})`))}.${direction}`;
   const tested = ids.flatMap((id) => { const r = okResult(results, id); return r ? [{ id, column: columnOf(data, id), r }] : []; });
-  const yes = tested.filter((t) => isSignificant(t.r.p));
-  const no = tested.filter((t) => !isSignificant(t.r.p));
+  const trend = (id: string): StatResult | undefined => okResult(results, trendKey(id));
+  const trends = ids.some((id) => trend(id));
+  const found = (t: (typeof tested)[number]): boolean => isSignificant(t.r.p) || isSignificant(trend(t.id)?.p);
+  const yes = tested.filter(found);
+  const no = tested.filter((t) => !found(t));
   const inFull = tested.length <= 4;
-  const withP = (list: typeof tested, word: "and" | "or"): string => listText(list.map((t) => `${inSentence(t.column.label)} (${pText(t.r.p ?? 1)})`), word);
+  const withP = (list: typeof tested, word: "and" | "or"): string => listText(list.map((t) => `${inSentence(t.column.label)} (${[pText(t.r.p ?? 1), ...(trend(t.id) ? [trendP(trend(t.id)?.p ?? 1)] : [])].join("; ")})`), word);
   // The main outcome is never the one left to the list.
   const main = yes.filter((t) => t.id === primary);
   const full = inFull ? tested : yes.length > MANY ? [...main, ...yes.filter((t) => t.id !== primary)].slice(0, TOLD) : yes;
   const sentences = full.map((t) => variableSentence(t.id, t.column, t.r, data, names, results, group));
   const more = inFull ? [] : yes.filter((t) => !full.includes(t));
-  if (more.length) sentences.push(`Significant differences were also found in ${withP(more, "and")}.`);
+  // With a trend beside it, each verdict is said of its own test.
+  if (more.length && trends) for (const t of more) sentences.push(`For ${inSentence(t.column.label)}, ${isSignificant(t.r.p) ? "the groups differed significantly" : "no significant difference between the groups was found"}${inBrackets(evidence(t.r))}${trendTail(t.id, t.column, t.r, data, names, results, group)}.`);
+  else if (more.length) sentences.push(`Significant differences were also found in ${withP(more, "and")}.`);
   if (!inFull && no.length)
-    sentences.push(no.length > MANY ? "No significant difference between the groups was found in the other variables, whose P values are given in the table." : `No significant difference between the groups was found in ${withP(no, "or")}.`);
+    sentences.push(no.length > MANY ? `No significant difference between the groups${trends ? " and no significant trend" : ""} was found in the other variables, whose P values are given in the table.` : `No significant difference between the groups${trends ? " and no significant trend" : ""} was found in ${withP(no, "or")}.`);
   const out = [[lead, ...sentences].join(" ")];
   const after = ids.flatMap((id) => {
     const r = okResult(results, `${id}_posthoc`);
@@ -221,18 +249,30 @@ function compareText({ spec, data, results, primary }: Finished<SpecOf<"compare_
   return out;
 }
 
+/** ", and there was a significant rising trend from … to … (…)", for groups with an order. */
+function trendTail(id: string, column: Column, overall: StatResult, data: Dataset, names: string[], results: Finished["results"], group: Column): string {
+  const r = okResult(results, trendKey(id));
+  const t = trendOf(r);
+  const d = summaryDetails(okResult(results, `${id}_summary`));
+  if (!r || !t || !d) return "";
+  const step = r.estimates.find((e) => e.name === "change_per_step");
+  const size = step ? amount(step, digitsFor(data, column, d.kind === "numeric" ? d.overall.summary?.sd : 0), column.unit) : null;
+  return trendClause(r, t, isSignificant(overall.p), (label) => names[d.groups.findIndex((g) => g.label === label)] ?? groupPhrase(data, group, label), (label) => levelName(column, label), size ? [`average change ${hasGap(t) ? "for each step in the order" : "from one group to the next"} ${size.value}`, ...size.ci] : []);
+}
+
 function variableSentence(id: string, column: Column, r: StatResult, data: Dataset, names: string[], results: Finished["results"], group: Column): string {
   const d = summaryDetails(okResult(results, `${id}_summary`));
   const label = inSentence(column.label);
   const yes = isSignificant(r.p);
   if (!d) return "";
+  const trend = trendTail(id, column, r, data, names, results, group);
   if (d.kind === "numeric") {
     const digits = digitsFor(data, column, d.style === "median_iqr" ? d.overall.summary?.iqr : d.overall.summary?.sd);
     const none = names.filter((_, i) => !d.groups[i].summary);
     const nobody = none.length ? ` (nobody in ${listText(none, "or")} had a recorded value)` : "";
     const opening = `The ${middleName(d.style)} ${label} ${wasOrWere(label)} ${listText(d.groups.flatMap((g, i) => (g.summary ? [`${centre(g, d.style, digits, column.unit)} in ${names[i]}`] : [])))}${nobody}`;
     if (d.groups.length > 2)
-      return `${opening}; ${yes ? "the groups differed significantly" : "no significant difference between the groups was found"}${inBrackets(evidence(r))}.`;
+      return `${opening}; ${yes ? "the groups differed significantly" : "no significant difference between the groups was found"}${inBrackets(evidence(r))}${trend}.`;
     const e = r.estimates.find((x) => DIFFERENCE.test(x.name));
     const size = e ? amount(e, digits, column.unit) : null;
     const bracket = inBrackets([...(size ? [`${e?.name === "mean_difference" ? "mean difference" : "median difference"} ${size.value}`, ...size.ci] : []), ...evidence(r)]);
@@ -252,11 +292,11 @@ function variableSentence(id: string, column: Column, r: StatResult, data: Datas
     const size = or ? amount(or, 2) : null;
     // The ratio compares the second group with the first.
     const bracket = inBrackets([...evidence(r), ...(size ? [`odds ratio for ${names[1]} ${size.value}`, ...size.ci] : [])]);
-    return `${shown} ${values}; ${yes ? (d.groups.length > 2 ? "the proportions differed significantly" : "the difference was statistically significant") : "no significant difference was found"}${bracket}.`;
+    return `${shown} ${values}; ${yes ? (d.groups.length > 2 ? "the proportions differed significantly" : "the difference was statistically significant") : "no significant difference was found"}${bracket}${trend}.`;
   }
   return yes
-    ? `The distribution of ${label} differed significantly between the groups${inBrackets(evidence(r))}${largestGap(label, d.groups, names)}.`
-    : `No significant difference in the distribution of ${label} was found between the groups${inBrackets(evidence(r))}.`;
+    ? `The distribution of ${label} differed significantly between the groups${inBrackets(evidence(r))}${trend}${largestGap(label, d.groups, names)}.`
+    : `No significant difference in the distribution of ${label} was found between the groups${inBrackets(evidence(r))}${trend}.`;
 }
 /** The category whose share differs most, as the example worth quoting. */
 function largestGap(label: string, groups: CategoryGroup[], names: string[]): string {

@@ -1,6 +1,6 @@
 # How a test is chosen
 
-For a statistician to review. These rules apply only when neither the resident nor the Methods chapter names a test. The code is in `choose.ts`, `groups.ts`, `measures.ts`, `norms.ts`, `cuts.ts` and `models.ts`; a test keeps the thresholds below equal to the code.
+For a statistician to review. These rules apply only when neither the resident nor the Methods chapter names a test. The code is in `choose.ts`, `groups.ts`, `trend.ts`, `measures.ts`, `norms.ts`, `cuts.ts` and `models.ts`; a test keeps the thresholds below equal to the code.
 
 A named test always wins, with four exceptions, each stated under the table: a test for measurements named for categories (or the reverse), a two-group test named for three or more groups, a test of means when a group has one patient, and chi-square when expected counts are too small.
 
@@ -30,6 +30,26 @@ A **score** is an ordered scale of more than 6 numbers, such as pain from 0 to 1
 - **Codes 0, 1, 2 without names** (three or more): taken as an order and compared by ranks, with a warning that asks what they stand for.
 - **Named ordered categories** (mild, moderate, severe): compared as proportions, by chi-square or Fisher. A rank test is used when it is named.
 
+## Trend across ordered groups
+
+Only when the plan says that the groups have an order (periods, stages, doses, grades). The order is that of the group's category list. Every variable then gets a test for trend beside the overall test. Both are always printed, in the same table row and the same sentence, whatever their P values. The direction is always stated.
+
+| Overall test used | Test for trend |
+|---|---|
+| ANOVA | linear contrast between the means, pooled variance |
+| Welch's ANOVA | linear contrast, each group keeping its own variance (Satterthwaite df) |
+| Kruskal-Wallis | Jonckheere-Terpstra |
+| Chi-square or Fisher, variable with two categories | Cochran-Armitage |
+| Chi-square or Fisher, variable with ordered categories | linear-by-linear association, (N − 1)r² |
+| Chi-square or Fisher, variable whose categories have no order | none, and the footnote says so |
+
+- **The kind of trend test follows the kind of overall test, never its result.** There is no choice between the two.
+- **Scores:** groups are equally spaced (1, 2, 3, ...). A group with no patients or left out of the test keeps its place, so the step across it counts as two. Jonckheere-Terpstra uses the order only.
+- **Exact P values:** Cochran-Armitage is exact when the overall test is Fisher or an expected count is too small; the two-sided P adds up every result at least as far from the expected trend. Jonckheere-Terpstra is exact without ties in up to 100 patients (twice the smaller tail). Otherwise both use the normal approximation, corrected for ties, without continuity correction.
+- **Unordered groups are refused.** The column must be marked as ordered categories. A column marked as names is accepted only when the plan calls it ordered and the numbers in its labels rise or fall all the way (2001-2005, 2006-2010). "Ward 1, Ward 2, Ward 3" passes that check, so the plan must not call such groups ordered.
+- **At least three groups** with patients are needed. If the overall test was refused, there is no trend test.
+- If the numbers in the labels of ordered groups do not run in order, or the groups were cut from the variable itself, a warning says so.
+
 ## After a significant overall test
 
 | Overall test | Pairs of groups |
@@ -58,6 +78,17 @@ The usual alternatives are also calculated: Student or ANOVA, Welch and the rank
 ## Direction
 
 Every difference is the second group minus the first, or the later occasion minus the earlier. Every odds, risk or hazard ratio is the second group against the first, or a category against its stated reference.
+
+## Models too large for the data
+
+What counts is the number of events (Cox, Poisson), of the rarer outcome (logistic, risk ratio) or of patients (linear). A factor with several categories counts once for each category after the first.
+
+- Fewer than 5 for each factor (linear: 3; Firth: 2): the model is refused. From there to 10: shown, with a warning.
+- The text, the footnote and the warning say what was refused, how many events there were, and how many factors they can carry: events ÷ 10 by the usual rule, events ÷ 5 at the very most. They advise fewer factors, chosen on medical grounds. The program never says which.
+- The table prints "Not fitted" for such a model. "Not estimable" is kept for models that failed for another reason.
+- The results for each factor alone stay. If the plan did not ask for them, they are added when the full model is refused as too large, so that something is shown; the text says they are not adjusted.
+- If the outcome is also perfectly predicted, both reasons are given.
+- If no more than one factor can be carried, the text says that no adjusted model is possible.
 
 ## Backward selection
 

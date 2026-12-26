@@ -6,6 +6,7 @@ import { publishedOf, type Published } from "../run/norms";
 import { leftOutOf, type Replaced } from "../run/groups";
 import { summaryDetails, type CategoryGroup, type NumericGroup, type NumericSummaryDetails } from "../run/summaries";
 import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, statisticCell, table, testNote, theTest, type Abbreviation } from "./cells";
+import { hasTrends, trendCells, trendHead, trendNotes } from "./trend";
 import { dataDecimals, formatNumber, inSentence, limitsText, listText, rangeText, summaryDigits } from "./format";
 
 /** Decimals used for every summary of one variable, so its row lines up. */
@@ -181,13 +182,14 @@ export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_
   const styles = new Set<string>();
   const tests = new Map<string, string[]>();
   const refusals: string[] = [];
+  const trends = hasTrends(spec, results);
   let categories = false;
   const rows = spec.variables.flatMap((id) => {
     const column = columnOf(data, id);
     const r = resultOf(results, id);
     if (r?.status === "ok") tests.set(r.label, [...(tests.get(r.label) ?? []), column.label]);
     if (r?.status === "refused") refusals.push(`${column.label} was not tested: ${r.refusal ?? "the test could not be done"}`);
-    const tail = [statisticCell(okResult(results, id)), r?.status === "ok" ? pCell(r.p) : blank("–")];
+    const tail = [statisticCell(okResult(results, id)), r?.status === "ok" ? pCell(r.p) : blank("–"), ...(trends ? trendCells(data, results, id) : [])];
     const v = variableRows(data, column, resultOf(results, `${id}_summary`), withOverall, tail);
     if (v.numeric) v.numeric.forEach((s) => styles.add(s));
     else categories = true;
@@ -197,11 +199,12 @@ export function compareTables({ spec, data, results }: Finished<SpecOf<"compare_
   const out = [
     table(
       `${spec.id}_table`, spec.title || `Characteristics of the patients by ${inSentence(group.label)}`,
-      [[head("Characteristic", { align: "left" }), ...(withOverall ? [count("All patients", first.overall.size)] : []), ...first.groups.map((g) => count(groupHeading(group, g.label), g.size)), head("Test statistic"), head("P value")]],
+      [[head("Characteristic", { align: "left" }), ...(withOverall ? [count("All patients", first.overall.size)] : []), ...first.groups.map((g) => count(groupHeading(group, g.label), g.size)), head("Test statistic"), head("P value"), ...(trends ? trendHead() : [])]],
       rows,
       [
         spreadNote(styles),
         testNote(tests),
+        ...trendNotes(spec, data, results),
         ...replacedNotes(spec, data, results),
         ...spec.variables.map((id) => alternativesNote(columnOf(data, id).label, okResult(results, id))),
         ...leftOutNotes(spec, data, results),

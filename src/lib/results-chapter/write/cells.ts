@@ -78,13 +78,13 @@ export function testNote(tests: Map<string, string[]>, always = false): string |
 }
 /** Labels read as names mid-sentence: "chi-square test", "Welch's t test". */
 export function testName(label: string): string {
-  return /^(Welch|Student|Fisher|Mann|Kruskal|Wilcoxon|McNemar|Cochran|Friedman|Pearson|Spearman|Kendall|Kaplan|Cox|Poisson|Cohen|Bland|Cronbach|Tukey|Dunn|Games|Bonferroni|Holm|DeLong|Firth|ROC|AUC|Levene|Shapiro)/.test(label)
+  return /^(Welch|Student|Fisher|Mann|Kruskal|Wilcoxon|McNemar|Cochran|Friedman|Pearson|Spearman|Kendall|Kaplan|Cox|Poisson|Cohen|Bland|Cronbach|Tukey|Dunn|Games|Bonferroni|Holm|DeLong|Firth|ROC|AUC|Levene|Shapiro|Jonckheere)/.test(label)
     ? label
     : label.charAt(0).toLowerCase() + label.slice(1);
 }
 
 /** "Welch's ANOVA", but "the one-way ANOVA". */
-export const theTest = (label: string): string => (/^\S+'s /.test(label) || !/(tests?|ANOVA)( \(.*\))?$/.test(label) ? testName(label) : `the ${testName(label)}`);
+export const theTest = (label: string): string => (/^\S+'s /.test(label) || !/(tests?(?: for trend)?|ANOVA|contrast between the means)( \(.*\))?$/.test(label) ? testName(label) : `the ${testName(label)}`);
 
 export function table(id: string, title: string, header: TableCell[][], rows: TableCell[][], footnotes: (string | null | undefined)[]): ResultTable {
   return { id, title, header, rows, footnotes: footnotes.filter((f): f is string => !!f) };
