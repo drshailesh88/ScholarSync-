@@ -26,13 +26,17 @@ describe("docxTables", () => {
     expect(text).not.toMatch(/Ramesh|not read/);
     expect(tableHeadings(text).text).toBe("Table 2. Outcome by group & age\nColumns: Outcome | Groups: Cases | Groups: Controls\n- Age < 60 years\n- Death\nNote: Fisher's exact test");
   });
-  it("says so when there is no table, no Word file, or far too much", async () => {
+  it("says so when there is no table or no Word file", async () => {
     await expect(docxTables(await buffer([new Paragraph("No tables here")]))).rejects.toThrow(/No tables/);
     await expect(docxTables(new TextEncoder().encode("plain text, not a zip file at all").buffer)).rejects.toThrow(/\.docx/);
     await expect(docxTables(new ArrayBuffer(0))).rejects.toThrow(/\.docx/);
-    const bomb = await new JSZip().file("word/document.xml", new Uint8Array(90 * 1024 * 1024)).generateAsync({ type: "arraybuffer", compression: "DEFLATE" });
-    await expect(docxTables(bomb)).rejects.toThrow(/too large/);
     const other = await new JSZip().file("xl/workbook.xml", "<x/>").generateAsync({ type: "arraybuffer" });
     await expect(docxTables(other)).rejects.toThrow(/\.docx/);
   });
+  // Packing 90 MB is the slow part, and a busy test machine needs more than the usual five seconds.
+  it("stops unpacking a small file that grows far too large", async () => {
+    const bomb = await new JSZip().file("word/document.xml", new Uint8Array(90 * 1024 * 1024)).generateAsync({ type: "arraybuffer", compression: "DEFLATE", compressionOptions: { level: 1 } });
+    expect(bomb.byteLength).toBeLessThan(1024 * 1024);
+    await expect(docxTables(bomb)).rejects.toThrow(/too large/);
+  }, 60_000);
 });
