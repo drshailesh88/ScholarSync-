@@ -73,7 +73,7 @@ describe("answers for the second plan", () => {
     // Codes nobody has confirmed are not passed off as answered.
     expect(givenAnswers(study, plan, codedColumns(sheet(), plan, {})).map((a) => a.question)).toEqual(["Which patients count?"]);
     const asked: unknown[] = [];
-    const planner = async (input: PlannerInput): Promise<PlanResult> => (asked.push([input.answers, input.draft]), { plan, source: "model", warnings: [], provisional: [], calls: 1 });
+    const planner = async (input: PlannerInput): Promise<PlanResult> => (asked.push([input.answers, input.draft]), { plan, source: "model", warnings: [], provisional: [], tables: [], calls: 1 });
     await choosePlan(study, cleaned, planner, new AbortController().signal);
     await choosePlan({ ...study, plan }, cleaned, planner, new AbortController().signal, answers);
     expect(asked).toEqual([[undefined, undefined], [answers, plan]]);

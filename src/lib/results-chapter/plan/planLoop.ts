@@ -3,6 +3,7 @@ import { autoPlan } from "./autoplan";
 import { toContext } from "./context";
 import { addToPlan, asDrafted, buildSettingsPrompt, dropInventedNorms, followReporting, keepRecordedValues, missingSettings } from "./finish";
 import { withHeadings } from "./headings";
+import { buildExamplePrompt, exampleAdditions, headingsOf, inTableOrder, MISSING_ROWS, missingRowsQuestion, tableAnswers, tableWarnings, withoutExample, type TableAnswer } from "./plannedTables";
 import { buildPlannerPrompt, buildRepairPrompt, studyText, type PlannerInput } from "./prompt";
 import { joinChoices, provisionalResults, splitChoices, tidyQuestions, withQuestions, type GivenAnswer, type PlanQuestion, type Provisional } from "./questions";
 import { settleReferences } from "./references";
@@ -18,6 +19,8 @@ export interface PlanResult {
   warnings: string[];
   /** Analyses resting on code meanings that nobody has confirmed; their results must be marked so. */
   provisional: Provisional[];
+  /** Which analysis fills which planned table, and what none can fill; empty when no tables were given. */
+  tables: TableAnswer[];
   /** Requests made to the model. */
   calls: number;
 }
@@ -26,7 +29,9 @@ const REPAIRS = 2;
 
 export async function makePlan(given: PlannerInput, callModel: CallModel): Promise<PlanResult> {
   const context = toContext(given.profile);
-  const input: PlannerInput = given.draft ? { ...given, draft: asDrafted(given.draft, context) } : given;
+  const headings = headingsOf(given);
+  const source = given.tables?.source ?? "own";
+  const input: PlannerInput = given.draft ? { ...given, draft: asDrafted(withoutExample(given.draft), context) } : given;
   const named = [input.question, input.methods ?? "", ...(input.answers ?? []).map((a) => `${a.question} ${a.answer}`)].join("\n");
   const asked = answered(input.draft?.questions ?? [], input.answers ?? []);
   const study = { text: `${input.question}\n${input.methods ?? ""}`, answers: input.answers, covariates: !input.methods?.trim() };
@@ -34,13 +39,22 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
     const fresh = plan.questions.filter((q) => !asked.some((old) => old.id === q.id || old.question === q.question));
     return { ...nameTestsByKind(plan, context), questions: tidyQuestions([...asked, ...fresh]) };
   };
-  const finished = (plan: AnalysisPlan): AnalysisPlan => withHeadings(withQuestions(settleReferences(withSummary(plan), context, named), context, study), context);
+  // Rows of the resident's own tables that the sheet cannot fill are asked about once.
+  const withRows = (plan: AnalysisPlan, reported: unknown): AnalysisPlan =>
+    source !== "own" || plan.questions.some((q) => q.id === MISSING_ROWS) ? plan : { ...plan, questions: [...missingRowsQuestion(tableAnswers(headings, reported, plan, given.profile)), ...plan.questions] };
+  const finished = (plan: AnalysisPlan, reported: unknown): AnalysisPlan => withHeadings(withQuestions(settleReferences(withSummary(withRows(plan, reported)), context, named), context, study), context);
   const settled = (plan: AnalysisPlan): AnalysisPlan => followReporting(keepRecordedValues(dropInventedNorms(plan, study), context, study), context, study);
   // Questions answered this time are confirmed, whatever id the page knows them by.
   const confirmed = Object.fromEntries(asked.flatMap((q) => { const given = answerTo(q, input.answers ?? []); return given === undefined ? [] : [[q.id, given]]; }));
-  const result = (plan: AnalysisPlan, source: PlanResult["source"], warnings: string[]): PlanResult => ({
-    plan, source, calls, warnings: [...warnings, ...messages(reviewPlan(plan, context), "warning")], provisional: provisionalResults(plan, context, confirmed),
-  });
+  const result = (written: AnalysisPlan, by: PlanResult["source"], warnings: string[], reported?: unknown): PlanResult => {
+    const tables = tableAnswers(headings, reported, written, given.profile);
+    const plan = source === "own" ? inTableOrder(written, tables) : written;
+    return {
+      plan, source: by, tables, calls,
+      warnings: [...warnings, ...tableWarnings(source, tables), ...messages(reviewPlan(plan, context), "warning")],
+      provisional: provisionalResults(plan, context, confirmed),
+    };
+  };
   const first = buildPlannerPrompt(input);
   // One short request more, only when the Methods or an answer name a setting that the plan does not use.
   const withSettings = async (plan: AnalysisPlan): Promise<AnalysisPlan> => {
@@ -53,9 +67,30 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
       return plan;
     }
   };
+  // An example of tables may add to a plan that is otherwise done; whatever goes wrong here, that plan stands.
+  const withExample = async (plan: AnalysisPlan): Promise<{ plan: AnalysisPlan; tables?: unknown }> => {
+    if (source !== "example" || headings.length === 0) return { plan };
+    calls += 1;
+    let reply: string;
+    try {
+      reply = await callModel(first.system, buildExamplePrompt(studyText(input), plan, headings));
+    } catch {
+      return { plan };
+    }
+    const { additions, tables } = exampleAdditions(reply);
+    const { plan: more, added } = addToPlan(plan, additions, context);
+    const extra = withHeadings(settleReferences(withSummary({ ...more, analyses: more.analyses.filter((a) => added.includes(a.id)) }), context, named), context);
+    let now = plan;
+    for (const spec of extra.analyses) {
+      const next = withQuestions({ ...now, derivations: extra.derivations, analyses: [...now.analyses, spec] }, context, study);
+      // Codes that an addition rests on are asked about too, but never in place of a question of the plan itself.
+      if (now.questions.every((q) => next.questions.some((x) => x.id === q.id)) && messages(reviewPlan(next, context), "error").length === 0) now = next;
+    }
+    return { plan: now, tables };
+  };
   let prompt = first;
   let calls = 0;
-  let best: { plan: AnalysisPlan; issues: PlanIssue[] } | undefined;
+  let best: { plan: AnalysisPlan; issues: PlanIssue[]; tables?: unknown } | undefined;
   let failure = "";
 
   while (calls <= REPAIRS) {
@@ -68,7 +103,7 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
       break;
     }
     const read = parsePlan(reply);
-    const parsed = read.ok ? { ok: true as const, plan: tidy(read.plan) } : read;
+    const parsed = read.ok ? { ok: true as const, plan: tidy(read.plan), tables: read.tables } : read;
     if (!parsed.ok) {
       failure = "The planning model did not return a readable plan.";
       prompt = buildRepairPrompt(first, reply, parsed.errors);
@@ -76,14 +111,17 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
     }
     const issues = reviewPlan(parsed.plan, context);
     const errors = messages(issues, "error");
-    if (errors.length === 0) return result(settled(await withSettings(finished(parsed.plan))), "model", []);
+    if (errors.length === 0) {
+      const done = await withExample(await withSettings(finished(parsed.plan, parsed.tables)));
+      return result(settled(done.plan), "model", [], source === "own" ? parsed.tables : done.tables);
+    }
     failure = "The planning model's plan did not fit the data.";
-    if (!best || errors.length <= messages(best.issues, "error").length) best = { plan: parsed.plan, issues };
+    if (!best || errors.length <= messages(best.issues, "error").length) best = { plan: parsed.plan, issues, tables: parsed.tables };
     prompt = buildRepairPrompt(first, reply, [...errors, ...messages(issues, "warning")]);
   }
 
   const salvaged = best && withoutBroken(best.plan, best.issues, context);
-  if (salvaged) return result(settled(finished(salvaged.plan)), "trimmed", salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`));
+  if (salvaged) return result(settled(finished(salvaged.plan, best?.tables)), "trimmed", salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`), best?.tables);
   return result(autoPlan(context, input.question, input.design), "auto", [
     `${failure} A basic plan was made from the column names instead${input.methods?.trim() ? ", and it does not follow your Methods" : ""}. Check the group, the outcome and every analysis before you use it.`,
   ]);

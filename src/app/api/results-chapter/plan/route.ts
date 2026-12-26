@@ -18,6 +18,8 @@ const requestSchema = z.strictObject({
   design: z.string().max(500).optional(),
   methods: z.string().max(30_000).optional(),
   answers: z.array(z.strictObject({ question: z.string().max(1_000), answer: z.string().max(1_000) })).max(20).optional(),
+  /** Headings of planned tables, as tableHeadings() returned them; they are stripped once more here. */
+  tables: z.strictObject({ source: z.enum(["own", "example"]), text: z.string().max(60_000) }).optional(),
   /** The plan whose questions were answered: sent back to be revised. */
   draft: analysisPlanSchema.optional(),
   profile: plannerProfileSchema,
@@ -54,6 +56,7 @@ export async function POST(req: Request) {
       revised: parsed.data.draft !== undefined,
       questions: result.plan.questions.length,
       provisional: result.provisional.length,
+      tables: result.tables.length,
       design: result.plan.design,
       analyses: result.plan.analyses.length,
       columns: parsed.data.profile.columns.length,

@@ -174,7 +174,7 @@ const schemaMatchesContract: Same<z.infer<typeof analysisPlanSchema>, AnalysisPl
 void schemaMatchesContract;
 
 // ── Reading a model's reply ────────────────────────────────────────────────
-export type ParsedPlan = { ok: true; plan: AnalysisPlan } | { ok: false; errors: string[] };
+export type ParsedPlan = { ok: true; plan: AnalysisPlan; tables?: unknown } | { ok: false; errors: string[] };
 
 /** Finds the JSON in a reply (code fences and stray prose allowed) and checks its shape. */
 export function parsePlan(reply: string): ParsedPlan {
@@ -190,8 +190,10 @@ export function parsePlan(reply: string): ParsedPlan {
     const why = error instanceof Error ? error.message : String(error);
     return { ok: false, errors: [`The reply is not valid JSON (${why}). Return one complete JSON object and nothing else.`] };
   }
-  const parsed = analysisPlanSchema.safeParse(withoutNulls(raw));
-  if (parsed.success) return { ok: true, plan: parsed.data };
+  // The record of planned tables travels with the plan but is not part of it.
+  const { tables, ...plan } = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const parsed = analysisPlanSchema.safeParse(withoutNulls(plan));
+  if (parsed.success) return { ok: true, plan: parsed.data, tables };
   return {
     ok: false,
     errors: parsed.error.issues.slice(0, 30).map((issue) => {

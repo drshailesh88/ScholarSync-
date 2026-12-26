@@ -4,7 +4,9 @@
  */
 import type { DatasetProfile } from "../ingest/profile";
 import type { AnalysisPlan } from "../types";
+import type { PlannedTable } from "./tableHeadings";
 import { profileToText } from "./profileText";
+import { headingsOf, OWN_TABLES, tablesText, type PlannedTables } from "./plannedTables";
 import { MAX_QUESTIONS } from "./questions";
 
 export interface PlannerInput {
@@ -15,6 +17,8 @@ export interface PlannerInput {
   methods?: string;
   /** From profileDataset(). */
   profile: DatasetProfile;
+  /** Headings of the tables that the resident has planned. Those of an example play no part here: makePlan() shows them to the finished plan. */
+  tables?: PlannedTables;
   /** Answers to an earlier plan's questions. */
   answers?: { question: string; answer: string }[];
   /** The plan that asked those questions, so that it is revised and not written afresh. */
@@ -32,18 +36,23 @@ export function buildPlannerPrompt(input: PlannerInput): PlannerPrompt {
     : input.methods?.trim()
       ? "Write the analysis plan as one JSON object. Follow the Methods to the letter wherever the data allow."
       : "Write the analysis plan as one JSON object.";
-  return { system: SYSTEM, user: `${studyText(input)}\n\n${task}` };
+  const tables = ownHeadings(input).length > 0 ? `${OWN_TABLES}\n\n` : "";
+  return { system: SYSTEM, user: `${studyText(input)}\n\n${tables}${task}` };
 }
+
+const ownHeadings = (input: PlannerInput): PlannedTable[] => (input.tables?.source === "own" ? headingsOf(input) : []);
 
 /** Everything known about the study, without the task: also the start of the message about gaps. */
 export function studyText(input: PlannerInput): string {
   const methods = input.methods?.trim();
+  const tables = ownHeadings(input);
   return [
     section("study_question", input.question.trim()),
     input.design?.trim() ? section("design_stated_by_the_resident", input.design.trim()) : "",
     methods
       ? section("methods", methods)
       : "<methods>\nNot given. Choose the analysis yourself as described under \"When Methods are not given\".\n</methods>",
+    tables.length > 0 ? section("planned_tables", tablesText(tables)) : "",
     input.draft ? section("your_draft_plan", JSON.stringify(input.draft)) : "",
     input.answers?.length
       ? section(
