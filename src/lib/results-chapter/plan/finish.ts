@@ -36,16 +36,19 @@ Backward or stepwise selection: return {"id": the logistic or cox model it is me
 Groups cut at this sample's own median, tertiles, quartiles or SDs: a derivation whose expression is the measurement itself, with kind "ordinal", or "binary" for two groups, and "cut": {"at": "median" | "tertiles" | "quartiles" | "mean_sd", "sd": [cut-offs in SDs from the mean, for mean_sd only], "equal": "lower" | "upper"}; the groups have the values 1, 2, 3, lowest first. The median used to describe a measurement is not a cut-off.
 Published values to compare the sample with: a describe analysis with "norms": {column id: {"value": number, "level": the level counted, for a category, "source": "as given"}}. The number must stand in the question, the Methods or an answer. Never supply one from memory.`;
 
+/** What the extra request may also do about an analysis that the text names. */
+const ABSENT = `An analysis that the text names, or that a question of the plan assumes away: add it whenever the sheet can carry it, as one table for all the items it covers. If the sheet cannot carry it, say so in "leftOut": {"what": the analysis in a few words, "why": the reason in a few words}.`;
+
 /** The message for the extra request; the system text is the planner's own. `study` is the user text the plan was made from. */
 export function buildSettingsPrompt(study: string, plan: AnalysisPlan, missing: readonly string[]): string {
   const { questions, ...rest } = plan;
-  void questions;
+  const asked = questions.filter((q) => missing.some((note) => note.includes(`"${q.id}"`)));
   return [
     study,
-    `<finished_plan>\n${JSON.stringify(rest)}\n</finished_plan>`,
-    `<possible_gaps>\n${SETTINGS}\n${missing.map((note) => `- ${note}`).join("\n")}\n</possible_gaps>`,
+    `<finished_plan>\n${JSON.stringify({ ...rest, questions: asked })}\n</finished_plan>`,
+    `<possible_gaps>\n${SETTINGS}\n${ABSENT}\n${missing.map((note) => `- ${note}`).join("\n")}\n</possible_gaps>`,
     `The plan in <finished_plan> stands. A program listed possible gaps in it; it cannot judge which of them matter, so you do. Return only what must be added, as one JSON object:
-{"derivations": [new derivations], "analyses": [new analyses], "extend": [{"id": "id of an analysis in the plan", "variables": ["columns to add to its variables"]}], "change": [{"id": "id of a regression in the plan", "backward": {...}}]}
+{"derivations": [new derivations], "analyses": [new analyses], "extend": [{"id": "id of an analysis in the plan", "variables": ["columns to add to its variables"]}], "change": [{"id": "id of a regression in the plan", "backward": {...}, "predictors": [the full list, only when a note above asks for it]}], "leftOut": [{"what", "why"}], "assumed": {"id of a question in the plan": "the option that now holds"}}
 Each list may be empty, and all of them empty is a good answer when the plan is complete. Do not repeat anything the plan already has. Prefer "extend" to a new table. A result that no reader of this study would look for makes the chapter worse, not better. Follow every rule about ids, tests, sample size and headings given above. Nothing else in the reply.`,
   ].join("\n\n");
 }
@@ -54,11 +57,13 @@ const additionsSchema = z.object({
   derivations: z.array(derivationSchema).default([]),
   analyses: z.array(analysisSchema).default([]),
   extend: z.array(z.object({ id: z.string(), variables: z.array(z.string()) })).default([]),
-  change: z.array(z.object({ id: z.string(), backward: backwardSchema })).default([]).catch([]),
+  change: z.array(z.object({ id: z.string(), backward: backwardSchema.optional().catch(undefined), predictors: z.array(z.string()).optional().catch(undefined) })).default([]).catch([]),
+  leftOut: z.unknown().optional(),
+  assumed: z.record(z.string(), z.string()).default({}).catch({}),
 });
 
 /** Adds what the model returned and keeps only what fits the data; the plan as it was is never harmed. */
-export function addToPlan(plan: AnalysisPlan, reply: string, data: PlanData): { plan: AnalysisPlan; added: string[] } {
+export function addToPlan(plan: AnalysisPlan, reply: string, data: PlanData): { plan: AnalysisPlan; added: string[]; leftOut?: unknown } {
   const context = toContext(data);
   const read = additionsSchema.safeParse(jsonIn(reply));
   if (!read.success) return { plan, added: [] };
@@ -72,9 +77,13 @@ export function addToPlan(plan: AnalysisPlan, reply: string, data: PlanData): { 
     if (sound(next)) now = next;
   }
   const added: string[] = [];
-  for (const { id, backward } of read.data.change) {
-    const next = { ...now, analyses: now.analyses.map((a) => (a.id === id && a.type === "regression" ? withBackward(a, backward) : a)) };
-    if (sound(next)) {
+  for (const { id, backward, predictors } of read.data.change) {
+    const change = (a: Regression): Regression => {
+      const model = predictors && predictors.length > 0 ? withPredictors(a, [...new Set(predictors)]) : a;
+      return backward ? withBackward(model, backward) : model;
+    };
+    const next = { ...now, analyses: now.analyses.map((a) => (a.id === id && a.type === "regression" ? change(a) : a)) };
+    if (JSON.stringify(next) !== JSON.stringify(now) && sound(next)) {
       now = next;
       added.push(id);
     }
@@ -97,10 +106,16 @@ export function addToPlan(plan: AnalysisPlan, reply: string, data: PlanData): { 
   const used = new Set(now.analyses.flatMap(columnsOf));
   const fresh = new Set(read.data.derivations.map((d) => d.id));
   const needed = (id: string): boolean => used.has(id) || now.derivations.some((d) => d.id !== id && new RegExp(`\\b${id}\\b`).test(d.expression));
-  return { plan: { ...now, derivations: now.derivations.filter((d) => known.has(d.id) || !fresh.has(d.id) || needed(d.id)) }, added };
+  // An assumption changes only when something was added that may carry it, and only to an answer on offer.
+  const questions = now.questions.map((q) => (added.length > 0 && !q.multiple && q.options.includes(read.data.assumed[q.id]) ? { ...q, assumed: read.data.assumed[q.id] } : q));
+  return { plan: { ...now, questions, derivations: now.derivations.filter((d) => known.has(d.id) || !fresh.has(d.id) || needed(d.id)) }, added, leftOut: read.data.leftOut };
 }
 
 type Regression = Extract<AnalysisSpec, { type: "regression" }>;
+function withPredictors(spec: Regression, predictors: string[]): Regression {
+  const reference = Object.fromEntries(Object.entries(spec.reference ?? {}).filter(([id]) => predictors.includes(id)));
+  return { ...spec, predictors, reference, ...(spec.keep ? { keep: spec.keep.filter((id) => predictors.includes(id)) } : {}) };
+}
 function withBackward(spec: Regression, backward: NonNullable<Regression["backward"]>): Regression {
   // The reason may say that stepwise selection had to be left out, which is no longer so.
   const rationale = (spec.rationale ?? "").split(/(?<=[.;])\s+/).filter((s) => !/stepwise|backward/i.test(s)).join(" ");
@@ -120,7 +135,7 @@ function jsonIn(reply: string): unknown {
 
 // ── Values that look impossible ────────────────────────────────────────────
 const MISSING_CODE = /^-?(9+|8+|9+8|7+)(\.0*)?$/;
-const REPEAT = "_checked";
+export const REPEAT = "_checked";
 const TWIN = "_recorded";
 const SAID_SO = " (as recorded, including values that look impossible)";
 const FLAG = " (all values as recorded, including some that look impossible)";

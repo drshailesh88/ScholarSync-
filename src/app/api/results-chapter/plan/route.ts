@@ -17,11 +17,13 @@ const requestSchema = z.strictObject({
   question: z.string().trim().min(10, "Write the study question in a sentence").max(4_000),
   design: z.string().max(500).optional(),
   methods: z.string().max(30_000).optional(),
-  answers: z.array(z.strictObject({ question: z.string().max(1_000), answer: z.string().max(1_000) })).max(20).optional(),
+  answers: z.array(z.strictObject({ question: z.string().max(2_000), answer: z.string().max(1_000) })).max(20).optional(),
   /** Headings of planned tables, as tableHeadings() returned them; they are stripped once more here. */
   tables: z.strictObject({ source: z.enum(["own", "example"]), text: z.string().max(60_000) }).optional(),
   /** The plan whose questions were answered: sent back to be revised. */
   draft: analysisPlanSchema.optional(),
+  /** What that plan left out, as it came with it, so that the list is not lost in the second round. */
+  leftOut: z.array(z.strictObject({ what: z.string().max(1_000), why: z.string().max(1_000) })).max(20).optional(),
   profile: plannerProfileSchema,
 });
 

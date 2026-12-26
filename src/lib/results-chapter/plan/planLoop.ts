@@ -1,6 +1,9 @@
 import type { AnalysisPlan } from "../types";
 import { autoPlan } from "./autoplan";
+import { leaveBlanksOut } from "./blanks";
 import { toContext } from "./context";
+import { gapNotes, isMainOutcome, mergedLeftOut, readLeftOut, stillLeftOut, unexplained, withoutNews, type LeftOut } from "./coverage";
+import { askCutoffs } from "./cutoffs";
 import { addToPlan, asDrafted, buildSettingsPrompt, dropInventedNorms, followReporting, keepRecordedValues, missingSettings } from "./finish";
 import { withHeadings } from "./headings";
 import { buildExamplePrompt, exampleAdditions, headingsOf, inTableOrder, MISSING_ROWS, missingRowsQuestion, tableAnswers, tableWarnings, withoutExample, type TableAnswer } from "./plannedTables";
@@ -8,6 +11,7 @@ import { buildPlannerPrompt, buildRepairPrompt, studyText, type PlannerInput } f
 import { joinChoices, provisionalResults, splitChoices, tidyQuestions, withQuestions, type GivenAnswer, type PlanQuestion, type Provisional } from "./questions";
 import { settleReferences } from "./references";
 import { nameTestsByKind, parsePlan, reviewPlan, type PlanIssue } from "./schema";
+import { modelsAsAdditions, together, withoutUnaskedModels, withTrends } from "./together";
 
 /** Sends one request to any model and returns its text. */
 export type CallModel = (system: string, user: string) => Promise<string>;
@@ -21,6 +25,8 @@ export interface PlanResult {
   provisional: Provisional[];
   /** Which analysis fills which planned table, and what none can fill; empty when no tables were given. */
   tables: TableAnswer[];
+  /** What the question or the Methods ask for and this plan does not do, each with the reason in a few words. makePlan() always fills it. */
+  leftOut?: LeftOut[];
   /** Requests made to the model. */
   calls: number;
 }
@@ -35,36 +41,48 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
   const named = [input.question, input.methods ?? "", ...(input.answers ?? []).map((a) => `${a.question} ${a.answer}`)].join("\n");
   const asked = answered(input.draft?.questions ?? [], input.answers ?? []);
   const study = { text: `${input.question}\n${input.methods ?? ""}`, answers: input.answers, covariates: !input.methods?.trim() };
+  const answers = input.answers ?? [];
+  const all = [study.text, ...answers.map((a) => a.answer)].join("\n");
   const tidy = (plan: AnalysisPlan): AnalysisPlan => {
     const fresh = plan.questions.filter((q) => !asked.some((old) => old.id === q.id || old.question === q.question));
-    return { ...nameTestsByKind(plan, context), questions: tidyQuestions([...asked, ...fresh]) };
+    const named = { ...nameTestsByKind(plan, context), questions: tidyQuestions([...asked, ...fresh]) };
+    return withTrends(withoutUnaskedModels(named, input, context), context, all);
   };
   // Rows of the resident's own tables that the sheet cannot fill are asked about once.
   const withRows = (plan: AnalysisPlan, reported: unknown): AnalysisPlan =>
     source !== "own" || plan.questions.some((q) => q.id === MISSING_ROWS) ? plan : { ...plan, questions: [...missingRowsQuestion(tableAnswers(headings, reported, plan, given.profile)), ...plan.questions] };
-  const finished = (plan: AnalysisPlan, reported: unknown): AnalysisPlan => withHeadings(withQuestions(settleReferences(withSummary(withRows(plan, reported)), context, named), context, study), context);
-  const settled = (plan: AnalysisPlan): AnalysisPlan => followReporting(keepRecordedValues(dropInventedNorms(plan, study), context, study), context, study);
+  const finished = (plan: AnalysisPlan, reported?: unknown): AnalysisPlan => {
+    const mended = askCutoffs(leaveBlanksOut(withRows(plan, reported), context, answers, input.draft), context, all, answers);
+    return withHeadings(withQuestions(settleReferences(withSummary(mended), context, named), context, study), context);
+  };
+  const joinedUp = (plan: AnalysisPlan): AnalysisPlan => (source === "own" && headings.length > 0 ? plan : together(plan));
+  const settled = (plan: AnalysisPlan): AnalysisPlan => joinedUp(modelsAsAdditions(followReporting(keepRecordedValues(dropInventedNorms(plan, study), context, study), context, study), input, context));
   // Questions answered this time are confirmed, whatever id the page knows them by.
   const confirmed = Object.fromEntries(asked.flatMap((q) => { const given = answerTo(q, input.answers ?? []); return given === undefined ? [] : [[q.id, given]]; }));
-  const result = (written: AnalysisPlan, by: PlanResult["source"], warnings: string[], reported?: unknown): PlanResult => {
+  const result = (written: AnalysisPlan, by: PlanResult["source"], warnings: string[], reported?: unknown, leftOut: LeftOut[] = []): PlanResult => {
     const tables = tableAnswers(headings, reported, written, given.profile);
     const plan = source === "own" ? inTableOrder(written, tables) : written;
+    const without = by === "auto" ? [] : mergedLeftOut(leftOut, stillLeftOut(input.leftOut ?? [], input.draft, plan), unexplained(plan, all, leftOut));
     return {
       plan, source: by, tables, calls,
-      warnings: [...warnings, ...tableWarnings(source, tables), ...messages(reviewPlan(plan, context), "warning")],
+      leftOut: without,
+      warnings: [...warnings, ...without.filter(isMainOutcome).map((e) => `${e.what}: ${e.why}`), ...tableWarnings(source, tables), ...messages(reviewPlan(plan, context), "warning")],
       provisional: provisionalResults(plan, context, confirmed),
     };
   };
   const first = buildPlannerPrompt(input);
   // One short request more, only when the Methods or an answer name a setting that the plan does not use.
-  const withSettings = async (plan: AnalysisPlan): Promise<AnalysisPlan> => {
-    const missing = missingSettings(plan, study);
-    if (missing.length === 0) return plan;
+  const withSettings = async (plan: AnalysisPlan, leftOut: LeftOut[]): Promise<{ plan: AnalysisPlan; leftOut: LeftOut[] }> => {
+    const missing = [...missingSettings(plan, study), ...gapNotes(plan, context, all, leftOut)];
+    if (missing.length === 0) return { plan, leftOut };
     calls += 1;
     try {
-      return addToPlan(plan, await callModel(first.system, buildSettingsPrompt(studyText(input), plan, missing)), context).plan;
+      const more = addToPlan(plan, await callModel(first.system, buildSettingsPrompt(studyText(input), plan, missing)), context);
+      // What was added is held to the same rules as the plan itself.
+      const now = more.added.length > 0 ? finished(withTrends(more.plan, context, all)) : more.plan;
+      return { plan: now, leftOut: mergedLeftOut(leftOut, readLeftOut(more.leftOut)) };
     } catch {
-      return plan;
+      return { plan, leftOut };
     }
   };
   // An example of tables may add to a plan that is otherwise done; whatever goes wrong here, that plan stands.
@@ -90,7 +108,7 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
   };
   let prompt = first;
   let calls = 0;
-  let best: { plan: AnalysisPlan; issues: PlanIssue[]; tables?: unknown } | undefined;
+  let best: { plan: AnalysisPlan; issues: PlanIssue[]; tables?: unknown; leftOut: LeftOut[] } | undefined;
   let failure = "";
 
   while (calls <= REPAIRS) {
@@ -103,7 +121,7 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
       break;
     }
     const read = parsePlan(reply);
-    const parsed = read.ok ? { ok: true as const, plan: tidy(read.plan), tables: read.tables } : read;
+    const parsed = read.ok ? { ok: true as const, plan: tidy(read.plan), tables: read.tables, leftOut: readLeftOut(read.leftOut) } : read;
     if (!parsed.ok) {
       failure = "The planning model did not return a readable plan.";
       prompt = buildRepairPrompt(first, reply, parsed.errors);
@@ -112,16 +130,22 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
     const issues = reviewPlan(parsed.plan, context);
     const errors = messages(issues, "error");
     if (errors.length === 0) {
-      const done = await withExample(await withSettings(finished(parsed.plan, parsed.tables)));
-      return result(settled(done.plan), "model", [], source === "own" ? parsed.tables : done.tables);
+      const news = withoutNews(finished(parsed.plan, parsed.tables));
+      const whole = await withSettings(news.plan, mergedLeftOut(parsed.leftOut, news.leftOut));
+      const done = await withExample(whole.plan);
+      return result(settled(done.plan), "model", [], source === "own" ? parsed.tables : done.tables, whole.leftOut);
     }
     failure = "The planning model's plan did not fit the data.";
-    if (!best || errors.length <= messages(best.issues, "error").length) best = { plan: parsed.plan, issues, tables: parsed.tables };
+    if (!best || errors.length <= messages(best.issues, "error").length) best = { plan: parsed.plan, issues, tables: parsed.tables, leftOut: parsed.leftOut };
     prompt = buildRepairPrompt(first, reply, [...errors, ...messages(issues, "warning")]);
   }
 
   const salvaged = best && withoutBroken(best.plan, best.issues, context);
-  if (salvaged) return result(settled(finished(salvaged.plan, best?.tables)), "trimmed", salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`), best?.tables);
+  if (best && salvaged) {
+    const news = withoutNews(finished(salvaged.plan, best.tables));
+    const dropped = salvaged.dropped.map((what) => ({ what, why: "It could not be run on this data." }));
+    return result(settled(news.plan), "trimmed", salvaged.dropped.map((title) => `"${title}" was left out because it could not be run on this data.`), best.tables, mergedLeftOut(dropped, best.leftOut, news.leftOut));
+  }
   return result(autoPlan(context, input.question, input.design), "auto", [
     `${failure} A basic plan was made from the column names instead${input.methods?.trim() ? ", and it does not follow your Methods" : ""}. Check the group, the outcome and every analysis before you use it.`,
   ]);

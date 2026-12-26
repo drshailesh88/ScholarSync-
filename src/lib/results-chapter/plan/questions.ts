@@ -277,7 +277,7 @@ function derivedFrom(plan: AnalysisPlan, context: PlanContext): Map<string, Set<
 }
 
 /** Derivations that some analysis uses, directly or through another. */
-function usedDerivations(plan: AnalysisPlan): Set<string> {
+export function usedDerivations(plan: AnalysisPlan): Set<string> {
   const used = new Set(plan.analyses.flatMap(columnsOf));
   for (const derivation of [...plan.derivations].reverse()) {
     if (used.has(derivation.id)) for (const word of derivation.expression.match(/[a-z][a-z0-9_]*/g) ?? []) used.add(word);

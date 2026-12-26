@@ -75,6 +75,7 @@ export const analysisSchema = z.discriminatedUnion("type", [
     test: groupTest.optional(),
     tests: z.record(z.string(), groupTest).optional(),
     posthoc: z.enum(["none", "tukey", "bonferroni", "dunn", "holm", "games_howell"]).optional(),
+    ordered: z.boolean().optional(),
   }),
   z.strictObject({
     ...base,
@@ -174,7 +175,7 @@ const schemaMatchesContract: Same<z.infer<typeof analysisPlanSchema>, AnalysisPl
 void schemaMatchesContract;
 
 // ── Reading a model's reply ────────────────────────────────────────────────
-export type ParsedPlan = { ok: true; plan: AnalysisPlan; tables?: unknown } | { ok: false; errors: string[] };
+export type ParsedPlan = { ok: true; plan: AnalysisPlan; tables?: unknown; leftOut?: unknown } | { ok: false; errors: string[] };
 
 /** Finds the JSON in a reply (code fences and stray prose allowed) and checks its shape. */
 export function parsePlan(reply: string): ParsedPlan {
@@ -190,10 +191,10 @@ export function parsePlan(reply: string): ParsedPlan {
     const why = error instanceof Error ? error.message : String(error);
     return { ok: false, errors: [`The reply is not valid JSON (${why}). Return one complete JSON object and nothing else.`] };
   }
-  // The record of planned tables travels with the plan but is not part of it.
-  const { tables, ...plan } = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  // The record of planned tables and the list of what is left out travel with the plan but are not part of it.
+  const { tables, leftOut, ...plan } = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const parsed = analysisPlanSchema.safeParse(withoutNulls(plan));
-  if (parsed.success) return { ok: true, plan: parsed.data, tables };
+  if (parsed.success) return { ok: true, plan: parsed.data, tables, leftOut };
   return {
     ok: false,
     errors: parsed.error.issues.slice(0, 30).map((issue) => {

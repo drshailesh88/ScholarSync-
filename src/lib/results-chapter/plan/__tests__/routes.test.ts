@@ -70,6 +70,13 @@ describe("the plan route", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ source: "model", calls: 1, plan: { analyses: [{ id: "main" }] } });
   });
+  it("keeps the list of what is left out through the second round", async () => {
+    const draft = plan([{ id: "main", type: "compare_groups", title: "Infection by group", group: "treatment_group", variables: ["infection"] }]);
+    mocks.call.mockResolvedValue(JSON.stringify({ ...draft, leftOut: [] }));
+    const leftOut = [{ what: "Quality of life", why: "No column for it" }];
+    const res = await planRoute(request({ ...planBody, draft, leftOut, answers: [{ question: "q", answer: "a" }] }));
+    expect(await res.json()).toMatchObject({ leftOut });
+  });
   it("never lets patient rows reach the model", async () => {
     const rows = [{ name: "Asha Rao" }];
     expect((await planRoute(request({ ...planBody, rows }))).status).toBe(400);

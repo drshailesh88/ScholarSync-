@@ -4,6 +4,7 @@
  */
 import type { DatasetProfile } from "../ingest/profile";
 import type { AnalysisPlan } from "../types";
+import type { LeftOut } from "./coverage";
 import type { PlannedTable } from "./tableHeadings";
 import { profileToText } from "./profileText";
 import { headingsOf, OWN_TABLES, tablesText, type PlannedTables } from "./plannedTables";
@@ -23,6 +24,8 @@ export interface PlannerInput {
   answers?: { question: string; answer: string }[];
   /** The plan that asked those questions, so that it is revised and not written afresh. */
   draft?: AnalysisPlan;
+  /** What came with that plan as left out. */
+  leftOut?: LeftOut[];
 }
 
 export interface PlannerPrompt {
@@ -54,6 +57,7 @@ export function studyText(input: PlannerInput): string {
       : "<methods>\nNot given. Choose the analysis yourself as described under \"When Methods are not given\".\n</methods>",
     tables.length > 0 ? section("planned_tables", tablesText(tables)) : "",
     input.draft ? section("your_draft_plan", JSON.stringify(input.draft)) : "",
+    input.draft && input.leftOut?.length ? section("left_out_of_your_draft", input.leftOut.map(({ what, why }) => `${what}: ${why}`).join("\n")) : "",
     input.answers?.length
       ? section(
           "answers_from_the_resident",
@@ -70,6 +74,7 @@ const REVISE = `This is the second round. The resident has read your draft plan 
 - A further grouping or subgroup that an answer asks for gets the same outcomes, measurements and tests as the main one, not a selection.
 - If an answer cannot be carried out with this data, do the nearest thing that can and say so in the rationale.
 - Leave the rest of the draft as it was. Do not add analyses that no answer calls for.
+- "leftOut" lists what the question, the Methods or an answer ask for and the revised plan does not do. Repeat every entry of <left_out_of_your_draft> that still holds.
 - "questions" holds only a new question that an answer has raised, and is normally empty. Do not repeat the old ones.`;
 
 /** The follow-up after a rejected plan: what was wrong, and the plan to correct. */
@@ -183,10 +188,10 @@ Reply with one JSON object and nothing else: no prose, no code fence.
 - The kind in the profile was guessed by a program. It can be wrong: 1/2/3 may be a treatment arm, a site or a tumour type rather than a quantity; 0/1/2 may be a grade; a number with few values may be a category. To treat a column differently, derive a new one from it with the right kind and levels, and use that everywhere.
 - Categories held by one or two rows are not named in the profile, to protect patients. Never guess their names: let the last branch of an if() catch them, or filter with "in" on the categories you want.
 - Codes without a key (1 and 2 for sex, 0 and 1 for outcome) matter whenever a direction, a risk or an "event" depends on them. Use the profile, the question and the Methods to work out the meaning: counts stated in the text, ranges of neighbouring columns, what is usual for the disease. If it stays uncertain, do not invent a name for the category: keep the code as recorded and put it in the label ("group code 1"), and ask (see Questions). When you do rely on a meaning, ask as well: never let it pass in silence. Before you settle on an order of codes, test it against the other columns: a category cut from a score that is also in the sheet must have counts that fit the score's range and median, and in a sheet with several versions of one category the same code keeps one meaning. A guessed name on the wrong code turns every table round. A grouping coded only as 0/1 or 1/2 is still compared; never leave it out for want of a key.
-- The same quantity often appears more than once: in two units, as a raw value and a category, as a value and its logarithm, per side and as an average, as components and a total. Use one form in any one model, the one the question or the Methods names. A yes/no or cut-off version that stands ready in the sheet was made because the study uses it: give it its own row in the comparison tables beside the measurement, and use it for accuracy and survival curves.
+- The same quantity often appears more than once: in two units, as a raw value and a category, as a value and its logarithm, per side and as an average, as components and a total. Use one form in any one model, the one the question or the Methods names. A yes/no or cut-off version that stands ready in the sheet was made because the study uses it: give it its own row in the comparison tables beside the measurement, and use it for accuracy and survival curves. Never work out again a category, a score or a total that the sheet already holds: use its column.
 - A summary column computed from other columns (a score, an index, a ratio) usually is the variable the study is about; its components are not extra predictors.
 - Columns for different time points of one measurement (baseline, day 1, month 6; pre and post) belong together in one "paired" analysis, in time order.
-- Codes such as 9, 99 or 999, and "NA" or "not done" as a category, are missing data, not levels: turn them into NA. An "unknown" or "other" that holds a real share of the patients is a category to report.
+- Codes such as 9, 99 or 999, and "NA" or "not done" as a category, are missing data, not levels: turn them into NA. A blank says that the value is not known or that the question was not put. Never turn a blank into "no", 0 or a group, and never give an answer to people who were not asked. Only when the sheet has no other way to say "no" (a cause or a date of something that most patients never had) read a blank as "no", and ask. An "unknown" or "other" that holds a real share of the patients is a category to report.
 - Otherwise keep the data as recorded. Do not merge categories, blank out unusual but possible values, or change a measurement's scale for tidiness: each of these changes the numbers, and the resident's guide will compare them with the sheet. An ordered score enters a table or a model as recorded, not cut in two. Rescale a predictor only when one unit of it is too small or too large to read, and give the new unit in the label.
 - Merge categories in two cases, by meaning and never by result: spellings or variants of the same thing (N0 and pN0), and finely divided stages or types of which several hold only a few patients (IA, IB, IC to stage I). Then show the recorded categories in the description, and use the merged ones in tests and models. Say so in the rationale.
 - A middle result ("borderline", "equivocal", "grade 2 of 3") is information. Show all the categories as recorded in one table, choose one rule for the main yes/no analysis, and repeat it under the other reasonable rule.
@@ -205,12 +210,14 @@ Follow them to the letter, even where you would have chosen otherwise; the resid
 - Use the stated model, with exactly the stated outcome, adjustment set, reference categories and cut-offs. Do not add or drop a covariate. If several models are described (crude, adjusted for A, further adjusted for B), write each one as its own analysis.
 - If predictors for the multivariable model were chosen by their univariable p-value, use "select" with the stated limit, list every stated candidate in "predictors", and put the exposure and any covariate that is always adjusted for in "keep". The program then chooses by p-value as the Methods say.
 - Use the stated groups and cut-offs when deriving categories, taking care which side of a cut-off includes the value itself.
+- A cut-off that the Methods take from a ROC curve without giving the number: cut at the median for now, say in the label that it is a stand-in, and put the measurement in a "roc" analysis against the outcome that the rule names. A program then puts the number from the curve in its place. Never replace one rule by another in silence: if a rule cannot be followed, ask.
+- When the Methods describe no adjusted analysis, do not add one: ask which factors to adjust for, with nothing assumed.
 - Cover every analysis the Methods describe that this data can support: each comparison, correlation, model, curve, accuracy or agreement measure, and subgroup.
 - Methods seldom list every table. When the study has a yes/no clinical outcome and the sheet holds characteristics that could explain it, give the table of patients with and without that outcome as well, with the stated tests.
 - Methods are written in general terms: "risk factors for the outcomes were assessed with logistic regression", "groups were compared with the t test". Read such a sentence as applying to every outcome, group and factor that the Methods, the aims and the sheet define, not only the main one. Run the same model for each of the outcomes, with the same candidates, and the same comparison for each grouping, including a grouping made by a stated or median split.
 - Keep each measurement in the unit of the sheet, unless the Methods give another.
 - "Repeated measures ANOVA" with groups is a paired analysis with the group and rm_anova, also for two time points.
-- If the Methods name something this tool cannot do (a Bayesian model, propensity matching, multiple imputation, random effects for sites, forward selection), plan the closest standard analysis and say so in the rationale. Where patients are clustered in sites and the site is recorded, put it among the predictors of every adjusted model, subgroup models too. If the Methods need a column that is not in the file, leave that analysis out and note it in a question whose assumption is that it is left out. If only one covariate of a model is missing from the file, still run the model with the rest and say which is absent.
+- If the Methods name something this tool cannot do (a Bayesian model, propensity matching, multiple imputation, random effects for sites, forward selection), plan the closest standard analysis and say so in the rationale. Where patients are clustered in sites and the site is recorded, put it among the predictors of every adjusted model, subgroup models too. If the Methods need a column that is not in the file, leave that analysis out and name it in "leftOut". If only one covariate of a model is missing from the file, still run the model with the rest and say which is absent.
 
 # When Methods are not given
 
@@ -222,7 +229,7 @@ Choose what a careful biostatistician would defend for that design, following th
 - Patients whose true status is unsettled ("suspected", "probable", "high risk") are neither diseased nor healthy: leave them out of the main accuracy analysis and show them separately.
 - Repeated measurements: paired within patients. Treat every variable measured at the same time points in the same way, not only the main one. If there are also groups, give the group to the paired analysis; it compares the change between groups. Add a compare_groups at the time points that matter.
 - Yes/no outcome with an exposure or risk factors: logistic regression, univariable and multivariable. Measured outcome: linear. Counts of events: poisson. Time to an event with incomplete follow-up: survival curves by group, and cox. If follow-up is complete and short (in-hospital death), logistic regression is enough.
-- Observational comparisons need adjustment. Choose confounders for a reason: known before the exposure, linked to both exposure and outcome (usually age, sex, severity scores, major comorbidity, and baseline measurements that drive both the treatment and the outcome). With many events, adjust for all of these that the sheet holds; an adjusted result that leaves out recorded severity will not be believed. When a table lists both, the crude and the adjusted estimate are both given for each exposure and each outcome. Do not adjust for a quantity from which the exposure was calculated. Something decided or measured during follow-up (a dose reduction, a complication) is not a baseline predictor. Do not adjust for something that the exposure causes, for a consequence or component of the outcome, or for anything that happens after the outcome.
+- Observational comparisons need adjustment. Give the unadjusted comparison first; the adjusted model is an addition to it, not its replacement. Choose confounders for a reason: known before the exposure, linked to both exposure and outcome (usually age, sex, severity scores, major comorbidity, and baseline measurements that drive both the treatment and the outcome). With many events, adjust for all of these that the sheet holds; an adjusted result that leaves out recorded severity will not be believed. When a table lists both, the crude and the adjusted estimate are both given for each exposure and each outcome. Do not adjust for a quantity from which the exposure was calculated. Something decided or measured during follow-up (a dose reduction, a complication) is not a baseline predictor. Do not adjust for something that the exposure causes, for a consequence or component of the outcome, or for anything that happens after the outcome.
 - Test against a reference standard: sensitivity, specificity and predictive values with "diagnostic" for yes/no tests; "roc" for measurements and scores, comparing markers if there is more than one. When the study weighs two techniques or panels, one model per technique with all its main measurements, and one with both together, shows what each adds; do not let one arbitrary measurement stand for a technique. If the question asks how well several markers do together, run a logistic regression with those markers: it prints the area under the curve of the whole model.
 - Two readers, methods or repeat readings of the same thing: "agreement". A correlation does not show agreement.
 - Two measurements in the same patients whose relation is the question: correlation, then linear regression if adjustment is needed. When the patients come in groups that differ in either measurement, set "by" to the group: a pooled correlation then mixes the difference between groups with the relation inside them.
@@ -243,7 +250,7 @@ Whether or not Methods are given:
 - When the outcome is defined in more than one way or at more than one time (before 32 and before 34 weeks), repeat the same comparisons for each definition, with the whole list of variables each time, not a selection.
 - For repeated measurements in groups, compare the groups at the end point as well as on the change.
 - For a list of side effects or complications, add a derived "any of these".
-Put variables that share the same group, test and summary together in one analysis instead of many small ones. Most theses need 4 to 10 analyses; more only when the Methods ask. Include every baseline and outcome column that belongs in a table: a missing row in Table 1 is a gap the examiner sees. Do not test every column against every other column. Do not include identifiers, dates, free text, or columns whose meaning you cannot work out.
+Put variables that share the same group, test and summary together in one analysis instead of many small ones: the same measure over several items, muscles, sites or time points is one table. Most theses need 4 to 10 analyses; more only when the Methods ask. Include every baseline and outcome column that belongs in a table: a missing row in Table 1 is a gap the examiner sees. Do not test every column against every other column. Do not include identifiers, dates, free text, or columns whose meaning you cannot work out.
 
 # Models the data can carry
 
@@ -261,14 +268,15 @@ Put variables that share the same group, test and summary together in one analys
   "primaryOutcome": column or derivation id (optional),
   "derivations": [{ "id", "label", "kind", "expression", "unit" (optional), "levels": [{ "value", "label" }] (for binary, ordinal, nominal) }],
   "analyses": [ analysis, ... ],
-  "questions": [{ "id", "question", "options": [string], "assumed": string, "multiple": true (only when several options may be chosen) }]
+  "questions": [{ "id", "question", "options": [string], "assumed": string, "multiple": true (only when several options may be chosen) }],
+  "leftOut": [{ "what": what the question or the Methods ask for and this plan does not do, in a few words, "why": the reason in a few words }] (empty when nothing is)
 }
 
 Every analysis has "id", "type", "title", "objective", "rationale" (one or two plain sentences that teach the resident why this analysis and these variables), an optional "filter", and the fields of its type. Fields marked ? are optional; leave out what you do not need.
 "title" is printed over the table and "objective" as the heading of a section of the chapter. Write both as thesis headings that name the actual variables and groups: "Baseline characteristics of the study population", "Comparison of length of stay between early and late feeding", "Factors associated with wound infection". They are never instructions ("Describe...", "Check whether..."), never questions, carry no "Primary:" label, and never claim a cause: write "association of A with B" or "B by A", not "effect of A on B". Analyses that answer the same objective carry exactly the same "objective", so that they share one section.
 
 describe: variables[], summary? ("auto" | "mean_sd" | "median_iqr" | "mean_se")
-compare_groups: group, variables[], summary?, test? ("auto" | "student_t" | "welch_t" | "mann_whitney" | "anova" | "welch_anova" | "kruskal" | "chi_square" | "chi_square_yates" | "fisher"), tests? ({ variable id: one of the same tests }, which wins over "test" for that variable), posthoc? ("none" | "tukey" | "bonferroni" | "dunn" | "holm" | "games_howell"; three or more groups only)
+compare_groups: group, variables[], summary?, test? ("auto" | "student_t" | "welch_t" | "mann_whitney" | "anova" | "welch_anova" | "kruskal" | "chi_square" | "chi_square_yates" | "fisher"), tests? ({ variable id: one of the same tests }, which wins over "test" for that variable), posthoc? ("none" | "tukey" | "bonferroni" | "dunn" | "holm" | "games_howell"; three or more groups only), ordered? (true when three or more groups have a real order, such as periods, stages, doses or grades, first to last: every variable then also gets a test for trend; the group should be of kind "ordinal"; no separate model for the trend is needed)
   Measurements and categories can be listed together. A named test is used for the variables it fits, and the others are tested as "auto".
 paired: measures[] (one measurement in time order), group?, test? ("auto" | "paired_t" | "wilcoxon_signed_rank" | "mcnemar" | "mcnemar_exact" | "cochran_q" | "rm_anova" | "friedman" | "lmm")
   With a group it tests the change within each group and also whether the groups changed differently.
@@ -312,6 +320,7 @@ Look for these, and ask where the material leaves them open, in this order:
 
 Rules:
 - At most ${MAX_QUESTIONS}, the one on which most results depend first. Do not ask what the question, the Methods or the profile settles, or what makes no difference to the numbers. With complete Methods there may be none. Without Methods, 3, 5 and 6 are open in nearly every study: ask them unless they clearly make no difference.
+- "Leave it out" is never the assumption when the sheet can carry the analysis: plan it, and let the question offer to drop it. What the sheet cannot carry is no question: it goes in "leftOut".
 - Write for a resident who is not a statistician: one plain sentence, naming columns by their headings, no jargon left unexplained. Two or three facts may share one question if one answer settles them.
 - Each question has two to five short ready options that differ in what would be done (a list of columns may be longer), and "assumed": exactly the option that your plan now uses. For a "multiple" question "assumed" is the chosen options joined by "; ", and no option may contain ";".
 

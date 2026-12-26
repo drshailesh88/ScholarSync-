@@ -56,7 +56,7 @@ const INSTRUCTION =
   /^(to\s+)?(describe|compare|check|adjust|identify|estimate|evaluate|assess|examine|determine|show|explore|investigate|analy[sz]e|build|predict|quantify|report|summari[sz]e|find|see|look|allow|control for|answer|confirm|repeat|measure (the|how|whether)|test (whether|if|the|for|each)|screen (the|for|each|candidate))\b/i;
 const QUESTION = /\?|^(how|whether|what|which|does|do|did|is|are|can)\b/i;
 const CAUSAL =
-  /\b(?<!side |adverse |random |fixed )(effects?|impact|influence|benefits?) (of|on)\b|\b(caus(es|ed by|ing)|leads? to|led to|results? in|resulted in|due to|improves?|improved by|reduces|increases|decreases|prevents|protects|worsens|affects|affecting|influences|influencing)\b(?! of (death|failure|fever|infertility|mortality|admission|bleeding))/i;
+  /\b(?<!side |adverse |random |fixed )(effects?|impact|influence|benefits?) (of|on)\b|\b(caus(es(?! (of|and|or)\b|[,;:.]|$)|ed by|ing)|leads? to|led to|results? in|resulted in|due to|improves?|improved by|reduces|increases|decreases|prevents|protects|worsens|affects|affecting|influences|influencing)\b(?! of (death|failure|fever|infertility|mortality|admission|bleeding))/i;
 
 export function isThesisHeading(text: string): boolean {
   const heading = text.trim();
