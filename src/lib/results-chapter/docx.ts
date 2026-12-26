@@ -42,6 +42,7 @@ import {
 } from "@/components/export/docx-table";
 import { stripEntryNumber } from "@/components/export/reference-text";
 import { cleanText } from "@/components/export/tiptap-to-docx";
+import { firstSection } from "./opening";
 import type { ChapterBlock, ResultFigure, ResultTable, ResultsChapter, TableCell } from "./types";
 
 export type { SvgRasterizer } from "@/components/export/docx-images";
@@ -264,7 +265,10 @@ function layOut(chapter: ResultsChapter, options: ChapterContentOptions): Chapte
   if (blocks[0]?.type === "heading" && sameText(blocks[0].text, title)) blocks.shift();
   if (options.includeMethods && chapter.methodsParagraph.trim()) {
     const level = highestLevel(blocks);
-    blocks.unshift(
+    // Below the notices: what is wrong with the chapter is read before how it was made.
+    blocks.splice(
+      firstSection({ title, blocks }),
+      0,
       { type: "heading", level, text: "Statistical analysis" },
       { type: "paragraph", text: chapter.methodsParagraph }
     );

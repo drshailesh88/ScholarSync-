@@ -4,6 +4,7 @@
  */
 import { SMALL_CELL, type DatasetProfile } from "../ingest/profile";
 import type { ColumnKind, Dataset, Level } from "../types";
+import { oneLine } from "./oneLine";
 
 export interface PlanLevel extends Level {
   count?: number;
@@ -15,6 +16,8 @@ export interface PlanColumn {
   kind: ColumnKind;
   unit?: string;
   levels?: PlanLevel[];
+  /** Some rare categories are not listed. */
+  hidden?: boolean;
   /** Rows with a value. */
   present: number;
   /** Different values seen. */
@@ -27,6 +30,8 @@ export interface PlanColumn {
 export interface PlanContext {
   n: number;
   columns: PlanColumn[];
+  /** The rows themselves, in the browser only: what they alone can show is checked there. */
+  dataset?: Dataset;
 }
 
 /** Anything that describes the data: the cleaned dataset, its profile, or a context made earlier. */
@@ -44,11 +49,12 @@ function isDataset(data: Dataset | DatasetProfile): data is Dataset {
 function contextFromProfile(profile: DatasetProfile): PlanContext {
   return {
     n: profile.rows,
-    columns: profile.columns.map(({ id, label, kind, unit, levels, missing, distinct, min, median, max }) => ({
+    columns: profile.columns.map(({ id, label, kind, unit, levels, hiddenLevels, missing, distinct, min, median, max }) => ({
       id, label, kind, unit, distinct, min, median, max,
       present: profile.rows - missing,
-      // A hidden count is below SMALL_CELL; the largest it can be is used, so checks do not refuse wrongly.
-      levels: levels?.map((level) => ({ ...level, count: level.count ?? SMALL_CELL - 1 })),
+      ...(hiddenLevels ? { hidden: true } : {}),
+      // Names as the planner reads them. A hidden count is below SMALL_CELL; the largest it can be is used, so checks do not refuse wrongly.
+      levels: levels?.map((level) => ({ value: typeof level.value === "string" ? oneLine(level.value) : level.value, label: oneLine(level.label), count: level.count ?? SMALL_CELL - 1 })),
     })),
   };
 }
@@ -56,6 +62,7 @@ function contextFromProfile(profile: DatasetProfile): PlanContext {
 function contextFromDataset(dataset: Dataset): PlanContext {
   return {
     n: dataset.rows.length,
+    dataset,
     columns: dataset.columns.map((column) => {
       const counts = new Map<string, number>();
       let min = Infinity;

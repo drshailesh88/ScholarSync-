@@ -230,11 +230,12 @@ describe("tables in the screens", { timeout: 60_000 }, () => {
     expect(callPlanner).toHaveBeenCalledTimes(1);
   });
 
-  it.each([["no planner here", null], ["a planner that fails", vi.fn().mockRejectedValue(new Error("offline"))]])("says on the basic plan and in the chapter that the tables were not followed: %s", async (_, callPlanner) => {
+  it.each([["no planner here", null], ["a planner that fails", vi.fn().mockRejectedValue(new Error("offline"))]])("says on the simple plan and in the chapter that the tables were not followed: %s", async (_, callPlanner) => {
     show(callPlanner);
     await start("My own empty tables");
     await press("Clean the sheet");
     await press("Choose the tests");
+    if (callPlanner) await press("Go on with the simple plan");
     await step("confirm");
     await press("Use these");
     await step("plan");

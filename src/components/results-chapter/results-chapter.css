@@ -908,6 +908,43 @@
   gap: 0.15rem;
   overflow-wrap: anywhere;
 }
+.rc-heading-rows {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-inline-size: 44rem;
+}
+.rc-heading-rows .rc-option {
+  display: flex;
+  min-inline-size: 0;
+}
+.rc-heading-rows .rc-option > span {
+  display: grid;
+  gap: 0.1rem;
+  min-inline-size: 0;
+}
+.rc-heading-rows small {
+  display: inline-block;
+  color: var(--rc-caution);
+  font-weight: 600;
+}
+.rc-option-still {
+  cursor: default;
+}
+.rc-left-out {
+  display: grid;
+  gap: 0.5rem;
+}
+.rc-left-out > p {
+  margin: 0;
+  max-inline-size: 44rem;
+}
+.rc-heading-rows .rc-option span span {
+  color: var(--rc-soft);
+  overflow-wrap: anywhere;
+}
 .rc-impossible {
   display: grid;
   gap: 1.35rem;
@@ -1687,4 +1724,8 @@ button.rc-levels {
     box-shadow: none;
     padding: 0;
   }
+}
+/* A note that stands before the heading of a step. */
+.rc-main > .rc-notice {
+  margin-block-end: 1.75rem;
 }

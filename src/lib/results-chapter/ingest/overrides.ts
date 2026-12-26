@@ -14,6 +14,10 @@ export type Correction =
   /** Leaves a patient out, or takes the patient back in. `row` is the 1-based row of the original sheet. */
   | { type: "drop_row"; row: number }
   | { type: "keep_row"; row: number }
+  /** "These are patients": rows (1-based) read as headings, notes or sums. */
+  | { type: "patient_rows"; sheet: string; rows: number[] }
+  /** "These are not": takes that back, or confirms rows that are headings or left out already. Never leaves out a patient; that is `drop_row`. */
+  | { type: "not_patient_rows"; sheet: string; rows: number[] }
   /** Keeps the first or last row of every repeated patient; "keep_all" takes that back. */
   | ({ type: "keep_one" } & KeepOne)
   | { type: "keep_all" }
@@ -50,6 +54,13 @@ export function addCorrection(overrides: Overrides, c: Correction): Overrides {
       return { ...overrides, dropRows: [...(overrides.dropRows ?? []).filter((r) => r !== c.row), c.row] };
     case "keep_row":
       return { ...overrides, dropRows: (overrides.dropRows ?? []).filter((r) => r !== c.row) };
+    case "patient_rows":
+    case "not_patient_rows": {
+      const others = (rows: Overrides["patientRows"] = []) => rows.filter((r) => r.sheet !== c.sheet || !c.rows.includes(r.row));
+      const these = [...new Set(c.rows)].map((row) => ({ sheet: c.sheet, row }));
+      const yes = c.type === "patient_rows";
+      return { ...overrides, patientRows: [...others(overrides.patientRows), ...(yes ? these : [])], notPatientRows: [...others(overrides.notPatientRows), ...(yes ? [] : these)] };
+    }
     case "keep_one":
       // A new choice starts afresh: rows kept by hand under the old one are forgotten.
       return { ...overrides, keepOne: { by: c.by, ...(c.columnId ? { columnId: c.columnId } : {}), keep: c.keep }, undo: (overrides.undo ?? []).filter((u) => u.rule !== "copy_removed") };
@@ -61,6 +72,8 @@ export function addCorrection(overrides: Overrides, c: Correction): Overrides {
     case "undo":
       // Undoing the user's own removal takes the row back in.
       if (c.change.rule === "user_row_removed" && c.change.row !== null) return addCorrection(overrides, { type: "keep_row", row: c.change.row });
+      if (c.change.rule === "user_row_kept") return { ...overrides, patientRows: (overrides.patientRows ?? []).filter((r) => r.row !== c.change.row) };
+      if (c.change.rule === "user_row_not_patient") return { ...overrides, notPatientRows: (overrides.notPatientRows ?? []).filter((r) => r.row !== c.change.row || (c.change.before !== null && c.change.before !== r.sheet)) };
       return { ...overrides, undo: [...(overrides.undo ?? []).filter((u) => !sameRef(u, c.change)), c.change] };
     case "redo":
       return { ...overrides, undo: (overrides.undo ?? []).filter((u) => !sameRef(u, c.change)) };

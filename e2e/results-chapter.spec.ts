@@ -23,6 +23,16 @@ async function openWithSheet(page: Page) {
   await page.getByLabel("What is your study question?").fill(QUESTION);
 }
 
+/** Downloads the Word file and reads what is written in it. */
+async function takeWordFile(page: Page) {
+  await page.getByRole("button", { name: "Get the files" }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download Word file" }).click();
+  const file = await download;
+  const xml = await (await JSZip.loadAsync(await readFile(await file.path()))).file("word/document.xml")?.async("string");
+  return { name: file.suggestedFilename(), text: (xml ?? "").replace(/<[^>]+>/g, "") };
+}
+
 test.describe("Results chapter", () => {
   test.beforeEach(async ({ page }) => {
     await navigateTo(page, "/results");
@@ -34,7 +44,7 @@ test.describe("Results chapter", () => {
   test("a spreadsheet becomes a chapter, and no patient row is sent", async ({ page }) => {
     const sent: string[] = [];
     page.on("request", (request) => sent.push(request.postData() ?? ""));
-    // Without a planner the page makes a basic plan itself.
+    // Without a planner the page makes a simple plan itself.
     await page.route("**/api/results-chapter/plan", (route) => route.fulfill({ status: 503, json: { error: "No planner in tests" } }));
 
     await openWithSheet(page);
@@ -43,9 +53,10 @@ test.describe("Results chapter", () => {
     await expect(page.getByText("Removed to protect your patients")).toBeVisible();
 
     await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("button", { name: "Go on with the simple plan" }).click({ timeout: 30_000 });
     await expect(page.getByRole("heading", { name: "Before the tests are run" })).toBeVisible({ timeout: 30_000 });
     await page.getByRole("button", { name: "Use these" }).click();
-    await expect(page.getByText("A basic plan, made from the column names")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/This is a simpler plan, made from the names of your columns/)).toBeVisible({ timeout: 30_000 });
 
     await page.getByRole("button", { name: /^Run the tests/ }).click();
     const chapter = page.getByRole("article", { name: "Results chapter" });
@@ -109,6 +120,7 @@ test.describe("Results chapter", () => {
     await expect(page.getByRole("heading", { name: "One value cannot be right" })).toBeVisible({ timeout: 30_000 });
     await page.getByRole("button", { name: "Choose the tests" }).click();
 
+    await page.getByRole("button", { name: "Go on with the simple plan" }).click({ timeout: 30_000 });
     await expect(page.getByRole("heading", { name: "Two things only you can say" })).toBeVisible({ timeout: 30_000 });
     const groups = page.getByRole("group", { name: "Which column holds the groups you want to compare?" });
     const outcome = page.getByRole("group", { name: "Which column is the main outcome?" });
@@ -142,6 +154,7 @@ test.describe("Results chapter", () => {
     await openWithSheet(page);
     await page.getByRole("button", { name: "Clean the sheet" }).click();
     await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("button", { name: "Go on with the simple plan" }).click({ timeout: 30_000 });
     await page.getByRole("button", { name: "Use these" }).click();
     await page.getByRole("button", { name: "Add an analysis" }).click();
     await page.getByRole("button", { name: /^Relationship between measurements/ }).click();
@@ -316,15 +329,7 @@ test.describe("Results chapter", () => {
     await expect(chapter.getByText("Table 5.2").first()).toBeVisible({ timeout: 45_000 });
     await expect(chapter.getByText(new RegExp(`^${mark}`))).toHaveCount(2);
     await expect(page.getByText(/^The main outcome is not in this chapter/)).toBeVisible();
-    const wordFile = async () => {
-      await page.getByRole("button", { name: "Get the files" }).click();
-      const download = page.waitForEvent("download");
-      await page.getByRole("button", { name: "Download Word file" }).click();
-      const file = await download;
-      const xml = await (await JSZip.loadAsync(await readFile(await file.path()))).file("word/document.xml")?.async("string");
-      return { name: file.suggestedFilename(), text: (xml ?? "").replace(/<[^>]+>/g, "") };
-    };
-    const first = await wordFile();
+    const first = await takeWordFile(page);
     expect(first.name).toBe("results-chapter-provisional.docx");
     expect(first.text.split(mark)).toHaveLength(3);
 
@@ -334,10 +339,150 @@ test.describe("Results chapter", () => {
     await page.getByRole("button", { name: "Use these" }).click();
     await expect(chapter.getByText("Table 5.2").first()).toBeVisible({ timeout: 45_000 });
     await expect(page.getByText(/Provisional/)).toHaveCount(0);
-    const second = await wordFile();
+    const second = await takeWordFile(page);
     expect(second.name).toBe("results-chapter.docx");
     expect(second.text).not.toContain("Provisional");
     // Saying "yes" changes no number, so nothing more was asked of the planner.
     expect(asked).toHaveLength(1);
+  });
+
+  test("a full plan that takes too long is said plainly, and an answer survives the wait for it", async ({ page }) => {
+    const asked: PlannerInput[] = [];
+    let late = true;
+    await page.route("**/api/results-chapter/plan", async (route) => {
+      const input = route.request().postDataJSON() as PlannerInput;
+      asked.push(input);
+      const id = (label: string) => input.profile.columns.find((c) => c.label === label)?.id ?? "";
+      const reply = { question: QUESTION, design: "rct", questions: [], derivations: [], leftOut: [], analyses: [{ id: "hb", type: "compare_groups", title: "Haemoglobin by group, as the Methods say", group: id("Group"), variables: [id("Hb")], rationale: "The Methods ask for it." }] };
+      const result = await makePlan(input, async () => {
+        if (late) throw new Error("The operation was aborted due to timeout");
+        return JSON.stringify(reply);
+      });
+      await route.fulfill({ json: result });
+    });
+    await openWithSheet(page);
+    await page.getByText("Add the design or your protocol’s methods").click();
+    await page.getByLabel("Statistical methods, as written in your protocol").fill("Haemoglobin was compared between the groups with the t test.");
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+
+    await expect(page.getByRole("heading", { name: "The full plan took too long", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/This is a simpler plan, .* It does not follow your Methods\./)).toBeVisible();
+    await page.getByRole("button", { name: "Go on with the simple plan" }).click();
+    const outcome = page.getByRole("group", { name: "Which column is the main outcome?" });
+    await outcome.getByRole("radio", { name: "Age" }).check();
+    await page.getByRole("button", { name: "Use these" }).click();
+    await page.getByRole("button", { name: "Try again" }).click();
+
+    // After two tries the work goes on, and says so.
+    await expect(page.getByText("The full plan took too long twice", { exact: true })).toBeVisible({ timeout: 30_000 });
+    expect(asked[1].answers).toContainEqual({ question: "Which column is the main outcome?", answer: "Age" });
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    const mark = "The Methods were not followed";
+    await expect(chapter.getByText(mark)).toBeVisible({ timeout: 45_000 });
+    expect((await takeWordFile(page)).text).toContain(mark);
+
+    late = false;
+    await page.getByRole("button", { name: /^Plan/ }).click();
+    await page.getByRole("button", { name: "Ask once more" }).click();
+    await expect(page.getByRole("heading", { name: "Haemoglobin by group, as the Methods say" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    await expect(chapter.getByText("as the Methods say").first()).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByText(mark)).toHaveCount(0);
+    expect((await takeWordFile(page)).text).not.toContain(mark);
+  });
+
+  test("patients read as headings are shown, and come back when the resident says so", async ({ page }) => {
+    // Nothing in rows 2 and 3 says "patient" to a program.
+    const rows = ["Code,Age,Sex,SBP,Hb", "first,young,lady,unread,", "second,old,man,unread,", ...Array.from({ length: 20 }, (_, i) => `${i + 11},${30 + i},${i % 2 ? "M" : "F"},${120 + i},${11 + (i % 5) / 10}`)];
+    await page.getByTestId("results-file").setInputFiles({ name: "headings.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\n")) });
+    await page.getByLabel("What is your study question?").fill("Does blood pressure differ by sex?");
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await expect(page.getByRole("heading", { name: /^20 patients/ })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("heading", { name: "3 rows were read as headings" })).toBeVisible();
+    await page.getByRole("checkbox", { name: /^Row 2/ }).check();
+    await page.getByRole("checkbox", { name: /^Row 3/ }).check();
+    await page.getByRole("button", { name: "These rows are patients" }).click();
+    await expect(page.getByRole("heading", { name: /^22 patients/ })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Rows 2 and 3 are counted as patients")).toBeVisible();
+    await expect(page.getByRole("heading", { name: /rows were read as headings/ })).toHaveCount(0);
+    await page.getByRole("button", { name: "These rows are not patients" }).click();
+    await expect(page.getByRole("heading", { name: /^20 patients/ })).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("rows left out that look like patients are shown, named in the Word file, and can be put back", async ({ page }) => {
+    const rows = ["Case,Age,Sex,Hb,SBP", ...Array.from({ length: 30 }, (_, i) => `P${101 + i},${30 + i},${i % 2 ? "M" : "F"},${10 + (i % 4)},${110 + i}`)];
+    // Two patients with a word in place of their number, and a real line of sums.
+    rows.push("Mean,44,F,11,128", "Total,51,M,12,131", "Total,,,345,3735");
+    await page.getByTestId("results-file").setInputFiles({ name: "left.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\n")) });
+    await page.getByLabel("What is your study question?").fill("Does haemoglobin differ by sex?");
+    await page.route("**/api/results-chapter/plan", (route) => route.fulfill({ status: 503, json: { error: "No planner in tests" } }));
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await expect(page.getByRole("heading", { name: "2 rows that look like patients were left out" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("button", { name: "Go on with the simple plan" }).click({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Use these" }).click();
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    const mark = "2 rows of the sheet look like patients and were left out of this chapter: rows 32 and 33.";
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    await expect(chapter.getByText(mark)).toBeVisible({ timeout: 45_000 });
+    expect((await takeWordFile(page)).text).toContain(mark);
+
+    await page.getByRole("button", { name: /^Clean/ }).click();
+    await page.getByRole("button", { name: "Put these back" }).click();
+    await expect(page.getByRole("heading", { name: /^32 patients/ })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Go to the plan" }).click();
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    await expect(chapter.getByText(/records of 32 patients/).first()).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByText(/left out of this chapter/)).toHaveCount(0);
+  });
+
+  test("everything that is wrong with a chapter is said first, in one order, and never reworded", async ({ page }) => {
+    // Arms in codes nobody has explained, an index that cannot be worked out, and two patients that look like sums.
+    const rows = ["Case,Age,Sex,Arm,Hb,SBP", ...Array.from({ length: 30 }, (_, i) => `P${101 + i},${30 + i},${i % 3 ? "M" : "F"},${1 + (i % 2)},${10 + (i % 4)},${110 + i}`), "Mean,44,F,1,11,128", "Total,51,M,2,12,131"];
+    await page.route("**/api/results-chapter/plan", async (route) => {
+      const input = route.request().postDataJSON() as PlannerInput;
+      const id = (label: string) => input.profile.columns.find((c) => c.label === label)?.id ?? "";
+      const compare = (title: string, variable: string) => ({ id: variable, type: "compare_groups", title, group: id("Arm"), variables: [variable], rationale: "" });
+      const reply = { question: QUESTION, design: "cohort", questions: [], derivations: [{ id: "shock", label: "Shock index", kind: "continuous", expression: `${id("SBP")} / (${id("Age")} - ${id("Age")})` }], leftOut: [], analyses: [compare("Haemoglobin by arm", id("Hb")), compare("Shock index by arm", "shock")] };
+      await route.fulfill({ json: await makePlan(input, async () => JSON.stringify(reply)) });
+    });
+    const reworded: string[] = [];
+    await page.route("**/api/results-chapter/polish", async (route) => {
+      const { paragraphs } = route.request().postDataJSON() as { paragraphs: string[] };
+      reworded.push(...paragraphs);
+      await route.fulfill({ json: { paragraphs: paragraphs.map((text) => ({ text: `Reworded. ${text}`, changed: true })) } });
+    });
+    await page.getByTestId("results-file").setInputFiles({ name: "left.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\n")) });
+    await page.getByLabel("What is your study question?").fill("Does haemoglobin differ between the arms?");
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await page.getByRole("button", { name: "Choose the tests" }).click({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Use these" }).click({ timeout: 30_000 });
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    await expect(chapter.getByText("This chapter is not complete.")).toBeVisible({ timeout: 45_000 });
+
+    await page.getByRole("button", { name: "Smooth the wording" }).click();
+    await expect(chapter.getByText(/^Reworded\./).first()).toBeVisible();
+    expect(reworded.join("\n")).not.toMatch(/not complete|could not be run|Provisional|Rows left out/);
+
+    await page.getByRole("button", { name: "Get the files" }).click();
+    await page.getByLabel("Open with the statistical methods paragraph").check();
+    await page.getByRole("button", { name: /^Chapter/ }).click();
+    const { text } = await takeWordFile(page);
+    const order = ["This chapter is not complete.", "Shock index by arm: ", "Provisional: please confirm the codes.", "Rows left out.", "Statistical analysis", "Study participants", "Reworded."].map((words) => text.indexOf(words));
+    expect(order).not.toContain(-1);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+
+    // Once the resident has said that they are no patients, the note goes and nothing has to be run again.
+    await page.getByRole("button", { name: /^Clean/ }).click();
+    await page.getByRole("button", { name: "These are not patients" }).click();
+    await expect(page.getByRole("heading", { name: /look like patients were left out/ })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: /^30 patients/ })).toBeVisible();
+    await page.getByRole("button", { name: /^Chapter/ }).click();
+    await expect(chapter.getByText("This chapter is not complete.")).toBeVisible();
+    await expect(chapter.getByText(/^Reworded\./).first()).toBeVisible();
+    await expect(page.getByText(/Rows left out|has changed since/)).toHaveCount(0);
   });
 });

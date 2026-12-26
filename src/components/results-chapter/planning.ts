@@ -2,17 +2,16 @@
 import { profileDataset, type IngestResult } from "@/lib/results-chapter/ingest";
 import { autoPlan, NOT_ANSWERED, type GivenRoles } from "@/lib/results-chapter/plan/autoplan";
 import { leaveBlanksOut } from "@/lib/results-chapter/plan/blanks";
-import { toContext } from "@/lib/results-chapter/plan/context";
 import { isMainOutcome, type LeftOut } from "@/lib/results-chapter/plan/coverage";
 import { settleOnRows } from "@/lib/results-chapter/plan/onRows";
 import { applyCovariates, columnsOf, NOT_SURE, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
 import type { PlannedTables } from "@/lib/results-chapter/plan/plannedTables";
-import { reviewPlan } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, AnalysisSpec, Dataset } from "@/lib/results-chapter/types";
 import type { ResultsChapterAdapters } from "./adapters";
 import { askedOn, inWords, isAboutCodes, renameHeadings, type CodedColumn } from "./codes";
 import { isAboutTables, type FollowedTables } from "./planned-tables";
-import type { PlanSource, Study } from "./study";
+import { missReason } from "./simple-plan";
+import type { MissReason, PlanSource, Study } from "./study";
 
 export interface MadePlan {
   plan: AnalysisPlan;
@@ -24,6 +23,8 @@ export interface MadePlan {
   tablesSent: string;
   /** What the question or the Methods ask for and this plan does not do. */
   leftOut: LeftOut[];
+  /** Why this is a simple plan although a full one was asked for. */
+  miss?: MissReason;
 }
 
 /** Only here are the rows at hand, so what the planner could not see is settled here. */
@@ -33,8 +34,7 @@ const settle = (plan: AnalysisPlan, dataset: Dataset, study: Study, answers: Giv
 /** The question with the Methods, for the rules that look for a word in them. */
 export const textOf = ({ question, methods }: Pick<Study, "question" | "methods">): string => `${question}\n${methods}`;
 
-export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles?: GivenRoles): MadePlan {
-  const context = toContext(dataset);
+export function basicPlan(study: Study, dataset: Dataset, roles?: GivenRoles): MadePlan {
   const made = autoPlan(dataset, study.question, study.design || undefined, roles);
   const plan = settle(made, dataset, study);
   return {
@@ -43,18 +43,17 @@ export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles
     tables: null,
     tablesSent: "",
     leftOut: [],
-    warnings: [
-      `${reason ? `${reason} ` : ""}Check the groups, the outcome and each analysis before you use it.`,
-      ...reviewPlan(plan, context).flatMap((i) => (i.severity === "warning" ? [i.message] : [])),
-    ],
+    warnings: ["Check the groups, the outcome and each analysis before you use it."],
   };
 }
 
-/** Asks for a plan, or with `answers` for a revision of the one in `study`. */
+/** Asks for a plan that fits the `answers`: a revision of the one in `study`, or a new one when there is none. */
 export async function choosePlan(study: Study, cleaned: IngestResult, callPlanner: ResultsChapterAdapters["callPlanner"], signal: AbortSignal, tables: PlannedTables | null, answers?: GivenAnswer[]): Promise<MadePlan> {
   const { dataset } = cleaned;
   const tablesSent = tables?.text ?? "";
   if (!callPlanner) return basicPlan(study, dataset);
+  const asked = Date.now();
+  const missed = (said: string): MadePlan => ({ ...basicPlan(study, dataset), tablesSent, miss: missReason(said, Date.now() - asked, signal.aborted) });
   try {
     const made = await callPlanner(
       {
@@ -62,6 +61,7 @@ export async function choosePlan(study: Study, cleaned: IngestResult, callPlanne
         ...(study.design ? { design: study.design } : {}),
         ...(study.methods.trim() ? { methods: study.methods } : {}),
         ...(tables ? { tables } : {}),
+        ...(answers?.length && !study.plan ? { answers } : {}),
         ...(answers && study.plan ? { answers, draft: study.plan, ...(study.leftOut.length > 0 ? { leftOut: study.leftOut } : {}) } : {}),
         profile: profileDataset(dataset),
       },
@@ -79,10 +79,9 @@ export async function choosePlan(study: Study, cleaned: IngestResult, callPlanne
         tablesSent,
       };
     }
-    const reason = `Your question could not be turned into a plan this time, so this one was made from the column names${study.methods.trim() ? " and does not follow your protocol’s methods" : ""}.`;
-    return { ...basicPlan(study, dataset, reason), tablesSent };
-  } catch {
-    return { ...basicPlan(study, dataset, signal.aborted ? undefined : "The planner could not be reached just now, so this plan was made from the column names."), tablesSent };
+    return missed(made.warnings.join(" "));
+  } catch (error) {
+    return missed(error instanceof Error ? error.message : "");
   }
 }
 
@@ -135,19 +134,21 @@ export function givenAnswers(study: Study, questions: AnalysisPlan["questions"],
   });
 }
 
+/** The basic plan as the answers make it, without anything that was changed by hand. */
+export function answeredBasicPlan(study: Study, dataset: Dataset): AnalysisPlan {
+  let next = basicPlan(study, dataset).plan;
+  let so: Study = { ...study, answers: {} };
+  for (const [id, answer] of Object.entries(study.answers)) {
+    next = answerBasicPlan(so, next, dataset, id, answer);
+    so = { ...so, answers: { ...so.answers, [id]: answer } };
+  }
+  return next;
+}
+
 /** Brings a basic plan in line with new names for the codes. A plan changed by hand keeps its analyses. */
 export function renameInBasicPlan(study: Study, plan: AnalysisPlan, before: Dataset, after: Dataset): AnalysisPlan {
-  const answered = (dataset: Dataset): AnalysisPlan => {
-    let next = basicPlan(study, dataset).plan;
-    let so: Study = { ...study, answers: {} };
-    for (const [id, answer] of Object.entries(study.answers)) {
-      next = answerBasicPlan(so, next, dataset, id, answer);
-      so = { ...so, answers: { ...so.answers, [id]: answer } };
-    }
-    return next;
-  };
-  const untouched = JSON.stringify(answered(before)) === JSON.stringify(plan);
-  return untouched ? answered(after) : settle(renameHeadings(plan, before, after), after, study);
+  const untouched = JSON.stringify(answeredBasicPlan(study, before)) === JSON.stringify(plan);
+  return untouched ? answeredBasicPlan(study, after) : settle(renameHeadings(plan, before, after), after, study);
 }
 
 const SEPARATE_KINDS = "Separate kinds with no order";
@@ -206,7 +207,7 @@ export function answerBasicPlan(study: Study, plan: AnalysisPlan, dataset: Datas
   if ((study.answers[questionId] ?? question.assumed) === answer) return plan;
 
   const made = (answers: Study["answers"]): AnalysisPlan => {
-    const fresh = basicPlan(study, dataset, undefined, rolesOf(plan, dataset, answers)).plan;
+    const fresh = basicPlan(study, dataset, rolesOf(plan, dataset, answers)).plan;
     // The two main questions keep their wording and place, so that a mind can be changed.
     const main = plan.questions.filter((q) => q.id === GROUP || q.id === OUTCOME);
     const whole = { ...fresh, questions: [...main, ...fresh.questions.filter((q) => q.id !== GROUP && q.id !== OUTCOME)] };

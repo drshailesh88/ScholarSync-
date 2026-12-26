@@ -53,7 +53,10 @@ describe("writeChapter", () => {
     expect(heads.slice(0, 5)).toEqual(["1 Study participants", "1 Patients", "1 To compare the two arms", "2 Baseline by arm", "2 Pain relief by arm"]);
   });
   it("starts with who was studied and what was missing", () => {
-    expect(paragraphs()[0]).toMatch(/^The records of 80 patients were available for analysis\. Values were missing for haemoglobin \(4\)\./);
+    // The plan has an impossible analysis, so the chapter opens by saying what is missing.
+    expect(paragraphs()[0]).toMatch(/^<b>This chapter is not complete\.<\/b> 1 of the \d+ planned analyses could not be run:$/);
+    expect(paragraphs()[1]).toMatch(/^• Impossible: /);
+    expect(paragraphs()[2]).toMatch(/^The records of 80 patients were available for analysis\. Values were missing for haemoglobin \(4\)\./);
   });
   it("says when an analysis covers only some of the patients", () => {
     expect(paragraphs().join(" ")).toMatch(/limited to 45 of the 80 patients \(Age: at least 50\)/);
@@ -70,7 +73,7 @@ describe("writeChapter", () => {
   it("counts the records that were removed when the cleaning log is given", () => {
     const removed = { row: 9, columnId: null, before: null, after: null, rule: "user_row_removed", reason: "", needsReview: false };
     const again = writeChapter(trial(), plan, outputs, { changes: [removed, { ...removed, row: 12 }, { ...removed, rule: "implausible_value", needsReview: true }] });
-    expect(again.blocks[1]).toMatchObject({ text: expect.stringMatching(/^The records held 82 patients\. 2 records were removed/) as string });
+    expect(again.blocks[3]).toMatchObject({ text: expect.stringMatching(/^The records held 82 patients\. 2 records were removed/) as string });
     expect(again.warnings.join()).toMatch(/1 cleaning change needs your check/);
   });
   it("is the same every time, and after a trip through JSON", () => {

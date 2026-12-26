@@ -17,6 +17,7 @@
  */
 import type { AnalysisOutput, CleanResult, StatResult } from "../types";
 import { formatNumber, isSignificant, rangeText, type NumberStyle } from "./format";
+import { whollyRefused } from "./incomplete";
 import { countsPeople, wordProblems } from "./numberWords";
 
 export interface FillResult {
@@ -173,7 +174,7 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
     if (o.spec.type === "regression" && o.spec.backward?.by === "p") addText(String(o.spec.backward.removeAbove));
     for (const { result } of o.results) {
       if (result.status === "ok") visit(result, "");
-      else { addText(result.refusal ?? ""); visit(result.details.sample, ""); }
+      else { addText(result.refusal ?? ""); visit(result.details.sample, ""); visit(result.details.needed, ""); }
     }
     for (const t of o.tables) {
       [t.title, ...t.footnotes].forEach(addText);
@@ -181,6 +182,9 @@ function allowedNumbers(outputs: readonly AnalysisOutput[], clean?: Pick<CleanRe
     }
     for (const f of o.figures) [f.title, f.legend].forEach(addText);
   }
+  const missing = outputs.filter(whollyRefused).length;
+  // The first line then says how many of the planned analyses are missing.
+  if (missing) [missing, outputs.length].forEach((v) => { numbers.add(String(v)); counts.add(String(v)); });
   if (clean) {
     // The chapter says how many records there were, how many were removed and how many changes need a look.
     const removed = new Set(clean.changes.filter((c) => c.rule === "user_row_removed").map((c) => c.row)).size;

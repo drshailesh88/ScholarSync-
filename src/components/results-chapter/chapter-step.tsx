@@ -8,6 +8,7 @@ import { traceCell, traceIndex, traceProse, type Entry, type LabelOfColumn, type
 import { PROVISIONAL } from "./codes";
 import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
 import { BLANKS_OPEN, listedBlanks, type OpenBlank } from "./open-blanks";
+import { ROWS_LEFT_OUT, sayRowsLeftOut, type RowRef } from "./sheet-rows";
 import { Button, Notice, plural, showPlace, StepHeading } from "./ui";
 
 export interface ChapterStepProps {
@@ -25,6 +26,9 @@ export interface ChapterStepProps {
   /** Blanks counted as an answer without anyone having said so. */
   blanks: OpenBlank[];
   onDecide: () => void;
+  /** Rows that look like patients and are not in this chapter. */
+  rowsOut: RowRef[];
+  onRows: () => void;
   busy: string | null;
   problem: string | null;
   onRewrite: () => void;
@@ -72,6 +76,11 @@ export function ChapterStep(props: ChapterStepProps) {
       {props.impossible.length > 0 && (
         <Notice tone="caution" title={NOT_FINAL} actions={<Button onClick={props.onDecide}>Correct it, leave it out or keep it</Button>}>
           <p>{listed(props.impossible, (v) => `${inShort(v)} (${v.who})`)}. The number was used as typed. The Word file says “Provisional” until you decide.</p>
+        </Notice>
+      )}
+      {props.rowsOut.length > 0 && (
+        <Notice tone="caution" title={ROWS_LEFT_OUT} actions={<Button onClick={props.onRows}>Look at {props.rowsOut.length === 1 ? "this row" : "these rows"}</Button>}>
+          <p>{sayRowsLeftOut(props.rowsOut)} The Word file says so too.</p>
         </Notice>
       )}
       {props.blanks.length > 0 && (

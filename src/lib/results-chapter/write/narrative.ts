@@ -5,7 +5,8 @@
  */
 import type { Column, Dataset, Estimate, Interval, Level, StatResult } from "../types";
 import { backwardOf, columnOf, eventLabel, isPlainYesNo, isYesNo, levelsOf, NO_TREND, normKey, okResult, predictorsOf, resultOf, selectionOf, TOO_CERTAIN, trendKey, type Finished, type SpecOf } from "../run/context";
-import { CHANGE, correlationPairs, pairKey } from "../run/measures";
+import { CHANGE, codeMatch, correlationPairs, isTwoWay, pairKey } from "../run/measures";
+import { directions } from "../run/order";
 import { wholeP } from "../run/models";
 import { publishedOf } from "../run/norms";
 import { rocModel } from "../run/rocModels";
@@ -19,6 +20,7 @@ import { ciText, formatNumber, limitsText, inSentence, intervalDigits, isSignifi
 import { backwardText } from "./backward";
 import { digitsFor, givenDecimals, levelTitle, pairRows, publishedText } from "./groupTables";
 import { changeOf, COEFFICIENT, groupParts, isMixed, mixedDetails, type MixedContrast, type RmEffectRow } from "./measureTables";
+import { whyRefused } from "./incomplete";
 import { cutText, digitsForEffect, effectName, effectOf, regressionDetails, rocDetails, rowFor } from "./modelTables";
 import { hasGap, trendClause, trendP } from "./trend";
 import { eventName, personTime, rateDigits, ratesOf, survivalGroups, timeUnitOf, type PairwiseLogRank } from "./survivalTables";
@@ -110,7 +112,7 @@ export const notReported = (name: string): string => `${capital(name)} ${!name.s
 export function refusalSentences(f: Finished): string[] {
   return f.results.filter((r) => r.result.status === "refused").map((r) => {
     const large = f.spec.type === "regression" ? tooLargeOf(r.result) : undefined;
-    return `${notReported(nameOf(f, r.key))} ${large ? tooLargeSentences(f, r.key, large, /^(?:Backward selection starts[^.]*\. )?The model is too big/.test(r.result.refusal ?? "") ? "" : firstSentence((r.result.refusal ?? "").replace(/^Backward selection starts[^.]*\. /, ""))) : firstSentence(r.result.refusal ?? "")}`;
+    return `${notReported(nameOf(f, r.key))} ${large ? tooLargeSentences(f, r.key, large, /^(?:Backward selection starts[^.]*\. )?The model is too big/.test(r.result.refusal ?? "") ? "" : firstSentence((r.result.refusal ?? "").replace(/^Backward selection starts[^.]*\. /, ""))) : whyRefused(r.result)}`;
   });
 }
 /** What a refused model asked for, what the events can carry, and what the results shown instead mean. */
@@ -339,6 +341,8 @@ function pairedText({ spec, data, results }: Finished<SpecOf<"paired">>): string
   const digits = first.kind === "numeric" ? digitsFor(data, columns[0], first.overall.summary?.sd) : 1;
   const n = first.kind === "numeric" ? first.overall.summary?.n ?? first.overall.size : first.overall.n;
   const levels = levelsOf(data, columns[0]);
+  // Matched by code, the same category can have another name in each column.
+  const second = codeMatch(data, ids) ? listText([...new Set(columns.map((c) => levelsOf(data, c).find((l) => String(l.value) === String(levels[1].value))?.label ?? ""))], "or") : levels[1]?.label;
   const out: string[] = [];
 
   const values = (gi: number | null): string => listText(details.flatMap((d, j) => {
@@ -349,7 +353,7 @@ function pairedText({ spec, data, results }: Finished<SpecOf<"paired">>): string
     return g.counts.length === 2 ? [`${share(g.counts[1])} for ${at}`] : [];
   }));
   const kind = first.kind === "numeric" ? `${first.style === "median_iqr" ? "median" : "mean"} values were`
-    : levels.length === 2 ? (isYesNo(levels) ? "numbers of patients affected were" : `numbers of patients recorded as ${levels[1].label} were`) : null;
+    : levels.length === 2 ? (isYesNo(levels) ? "numbers of patients affected were" : `numbers of patients recorded as ${second} were`) : null;
   const changeWords = (r: StatResult): string => {
     const e = changeOf(r);
     const yes = isSignificant(r.p);
@@ -448,7 +452,8 @@ function correlationText({ spec, data, results }: Finished<SpecOf<"correlation">
   const sentences = all.map((p) => (isSignificant(p.r.p)
     ? `There was a significant ${strength(p.e.value)} ${p.e.value > 0 ? "positive" : "negative"} correlation between ${p.x} and ${p.y}${bracket(p.r, p.e)}.`
     : `No significant correlation was found between ${p.x} and ${p.y}${bracket(p.r, p.e)}.`) + inside(p.key));
-  return [[`The ${all.length === 1 ? "correlation is" : "correlations are"} shown in ${tableRef(`${spec.id}_table`)}.`, ...sentences].join(" ")];
+  const ordered = directions(data, [...new Set(correlationPairs(spec).filter(([x, y]) => okResult(results, pairKey(x, y))).flat())].map((id) => columnOf(data, id)).filter((c) => isTwoWay(data, c)), (list) => listText(list.map((c) => inSentence(c.label)))).map((s) => `${s}.`);
+  return [[`The ${all.length === 1 ? "correlation is" : "correlations are"} shown in ${tableRef(`${spec.id}_table`)}.`, ...ordered, ...sentences].join(" ")];
 }
 
 // ── Regression ─────────────────────────────────────────────────────────────

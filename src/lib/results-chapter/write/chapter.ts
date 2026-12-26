@@ -10,6 +10,7 @@ import { applyFilters, columnsOf, prepare, scaleWarning } from "../run/prepare";
 import { withRocModels } from "../run/rocModels";
 import { generateRScript } from "../r/generate";
 import { formatNumber, inSentence, listText } from "./format";
+import { droppedSentences, incompleteNotice } from "./incomplete";
 import { methodsText } from "./methods";
 import { rocCutMethod, rocCutsUsed, withRocCutNotes } from "./rocCuts";
 import { capital, figureRef, filterSentence, nameOf, narrate, notReported, refusalSentences, sampleOf, tableRef } from "./narrative";
@@ -28,7 +29,9 @@ export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: read
   const whole = prepared.dataset;
   const finished = outputs.map((output) => ({ output, f: finish(output, whole, plan.primaryOutcome) }));
   const rocCuts = rocCutsUsed(plan, dataset, outputs, text);
+  const told = new Set<string>();
   const blocks: ChapterBlock[] = [
+    ...incompleteNotice(outputs),
     { type: "heading", level: 1, text: "Study participants" },
     ...participants(whole, outputs, clean).map((text): ChapterBlock => ({ type: "paragraph", text })),
   ];
@@ -37,7 +40,7 @@ export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: read
     for (const { output, f } of parts) {
       // The title names an analysis when its section holds several, or when nothing else would.
       if ((parts.length > 1 || !output.tables.length) && !same(output.spec.title, heading)) blocks.push({ type: "heading", level: 2, text: output.spec.title });
-      blocks.push(...section(output, f, whole));
+      blocks.push(...section(output, f, whole, told));
     }
   }
   return {
@@ -100,7 +103,7 @@ function participants(whole: Dataset, outputs: readonly AnalysisOutput[], clean?
 }
 
 // ── One analysis ───────────────────────────────────────────────────────────
-function section(output: AnalysisOutput, f: Finished, whole: Dataset): ChapterBlock[] {
+function section(output: AnalysisOutput, f: Finished, whole: Dataset, told: Set<string>): ChapterBlock[] {
   let paragraphs: string[];
   try {
     paragraphs = narrate(f);
@@ -118,7 +121,7 @@ function section(output: AnalysisOutput, f: Finished, whole: Dataset): ChapterBl
   const left = output.tables.filter((t) => !cited.has(tableRef(t.id)));
   if (left.length) paragraphs.push(left.map((t) => `${tableRef(t.id)} shows ${inSentence(t.title)}.`).join(" "));
   if (output.figures.length) paragraphs[Math.max(0, paragraphs.length - 1)] = `${paragraphs[paragraphs.length - 1] ?? ""} ${figureSentence(output)}`.trim();
-  const refused = refusalSentences(f);
+  const refused = [...droppedSentences(output, told), ...refusalSentences(f)];
   if (refused.length) paragraphs.push(refused.join(" "));
 
   const out: ChapterBlock[] = [];

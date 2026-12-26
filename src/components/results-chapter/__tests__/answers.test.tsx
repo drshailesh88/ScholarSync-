@@ -175,7 +175,9 @@ describe("in the screens", { timeout: 60_000 }, () => {
     act(() => option("No, leave these patients out").click());
     callPlanner.mockRejectedValueOnce(new Error("offline"));
     await press("Use these");
+    await press("Go on with the plan from before");
     await step("plan");
+    await until(() => text().includes("New columns worked out"));
     expect(callPlanner.mock.calls[1][0].answers).toContainEqual({ question: expect.stringContaining("Does a blank in"), answer: "No, leave these patients out" });
     expect(text()).toContain("if(is_missing(Reaction), NA");
     // Leaving patients out of a column takes no analysis with it.

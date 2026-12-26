@@ -1,8 +1,10 @@
 /**
  * A category or score that stands ready in the sheet is the one the study
  * used. When the plan works it out again and gets something else for some
- * patients, the sheet's own column is used and the resident is asked. Needs
- * the rows, so it runs in the browser.
+ * patients, the sheet's own column is used and the resident is asked. Two
+ * things come before that: what the resident has answered, and patients who
+ * have a value in the sheet but nothing it could have come from. Needs the
+ * rows, so it runs in the browser.
  */
 import { prepare } from "../run/prepare";
 import { columnsUsed } from "../run/expression";
@@ -20,8 +22,10 @@ export interface Repeat {
   column: Column;
   /** Patients for whom the two differ, those blank in only one of them included. */
   differ: number;
-  /** Of those, patients with nothing to work it out from. */
+  /** Of those, patients with a value in the sheet and nothing at all to work it out from. */
   blank: number;
+  /** Patients with a value in the sheet. */
+  recorded: number;
   patients: number;
   expression: string;
 }
@@ -46,7 +50,7 @@ export function repeatedColumns(plan: AnalysisPlan, dataset: Dataset): Repeat[] 
       const each = levels.map((l) => [...possibleValues(tree, new Map([[only, l.value]]))].map(String).join());
       if (more.length === 0 && levels.length > 0 && new Set(each).size === levels.length) return [];
     }
-    const found = dataset.columns.flatMap((c) => (from.has(c.id) ? [] : compare(d, own, c, rows.map((r) => [r[d.id] ?? null, r[c.id] ?? null, [...from].some((id) => (r[id] ?? null) === null)]))));
+    const found = dataset.columns.flatMap((c) => (from.has(c.id) ? [] : compare(d, own, c, rows.map((r) => ({ own: r[d.id] ?? null, sheet: r[c.id] ?? null, gaps: [...from].filter((id) => (r[id] ?? null) === null).length })), from.size)));
     const best = found.sort((a, b) => a.differ - b.differ)[0];
     // One of its own sources says the same as well as that column does: the likeness is with the source.
     const near = (c: Column): boolean => pairsAlike(rows.map((r) => [r[d.id] ?? null, r[c.id] ?? null])) >= (best ? best.patients - best.differ : Infinity);
@@ -56,19 +60,24 @@ export function repeatedColumns(plan: AnalysisPlan, dataset: Dataset): Repeat[] 
   });
 }
 
-function compare(d: Derivation, own: Column, column: Column, pairs: [Cell, Cell, boolean][]): Repeat[] {
-  const both = pairs.filter((p): p is [string | number, string | number, boolean] => p[0] !== null && p[1] !== null);
-  const only = pairs.filter(([a, b]) => a === null && b !== null);
-  const blank = only.filter(([, , gap]) => gap).length;
+interface Pair { own: Cell; sheet: Cell; gaps: number }
+
+/** `parts` is how many columns the new one is made from; a row's `gaps` are those of them that are blank. */
+function compare(d: Derivation, own: Column, column: Column, found: Pair[], parts: number): Repeat[] {
+  const pairs = found.map((p): [Cell, Cell] => [p.own, p.sheet]);
+  const both = pairs.filter((p): p is [string | number, string | number] => p[0] !== null && p[1] !== null);
+  const only = found.filter((p) => p.own === null && p.sheet !== null);
+  const gap = only.filter((p) => p.gaps > 0).length;
+  const blank = only.filter((p) => p.gaps === parts).length;
   const lost = pairs.filter(([a, b]) => a !== null && b === null).length;
   if (both.length < LEAST || both.length < 0.5 * pairs.filter(([a]) => a !== null).length || lost > 0.1 * pairs.length) return [];
-  const result = (same: number, expression: string): Repeat => ({ derivation: d, column, differ: both.length - same + only.length + lost, blank, patients: pairs.filter(([a, b]) => a !== null || b !== null).length, expression });
+  const result = (same: number, expression: string): Repeat => ({ derivation: d, column, differ: both.length - same + only.length + lost, blank, recorded: pairs.filter(([, b]) => b !== null).length, patients: pairs.filter(([a, b]) => a !== null || b !== null).length, expression });
   if (d.kind === "continuous") {
     if (column.kind !== "continuous" || shared(`${d.label} ${d.id}`, `${column.label} ${column.id}`).length === 0) return [];
     // Values that the plan left out on purpose are no other result.
-    if (both.every(([a, b]) => Number(a) === Number(b)) && blank < only.length + lost) return [];
+    if (both.every(([a, b]) => Number(a) === Number(b)) && gap < only.length + lost) return [];
     const unit = 10 ** -decimals(both.map(([, b]) => Number(b)));
-    const alike = ([a, b]: readonly [Cell, Cell, boolean]): boolean => Math.abs(Number(a) - Number(b)) <= 0.51 * unit + 1e-9 * Math.abs(Number(b));
+    const alike = ([a, b]: readonly [Cell, Cell]): boolean => Math.abs(Number(a) - Number(b)) <= 0.51 * unit + 1e-9 * Math.abs(Number(b));
     const same = both.filter(alike).length;
     // Two counts that are mostly zero agree on the zeros and say nothing by it.
     const usual = commonest(both.map(([, b]) => b));
@@ -117,19 +126,34 @@ function decimals(values: readonly number[]): number {
   return Math.min(6, values.reduce((most, v) => Math.max(most, (String(v).split(".")[1] ?? "").length), 0));
 }
 
-/** A question of the planner's on the same difference. */
-const DIFFER = /blank|missing|calculat|work(ed|ing)? out|recalc|differ|agree|match|same|count|no answer|recorded for/i;
+/** A question on the same difference, the planner's own included. */
+const DIFFER = /blank|missing|calculat|work(ed|ing)? (it |them )?out|should be used|recalc|differ|agree|match|same|count|no answer|recorded for|do not agree|which [^?]*\b(version|one|column|score|values?)\b/i;
+const NOT_THIS = /adjust(ed)? for|allow for|which (other )?factors|stands? for/i;
+const DISAGREE = "Your answers on ";
+const THE_SHEET = /\bas (it is|it stands|they are|recorded|given)\b|\bin the sheet\b|\bsheet['’]s\b|\b(use|keep|take) the (sheet|column|recorded|existing|ready)/i;
+const UNSURE = /^\s*$|not (sure|known|certain)|don.?t know/i;
+
+/** What the resident has said about using the sheet's column: nothing, yes, no, or both. */
+type Said = "nothing" | "unsure" | "sheet" | "own" | "both";
+function saidOf(r: Repeat, answers: readonly GivenAnswer[]): Said {
+  const about = answers.filter((a) => a.question.includes(`"${r.column.label}"`) && DIFFER.test(a.question) && !NOT_THIS.test(a.question));
+  const last = about.filter((a) => a.question.startsWith(DISAGREE));
+  // Any answer but the sheet's column is the resident's own rule, which the planner has read and followed.
+  const each = (last.length > 0 ? last : about).map((a): Said => (UNSURE.test(a.answer) ? "unsure" : THE_SHEET.test(a.answer) ? "sheet" : "own"));
+  const clear = [...new Set(each.filter((x) => x !== "unsure"))];
+  return clear.length > 1 ? "both" : (clear[0] ?? (each.length > 0 ? "unsure" : "nothing"));
+}
 
 /** Uses the sheet's own columns and asks, unless an answer has settled it. */
 export function takeReadyMade(plan: AnalysisPlan, dataset: Dataset, answers: readonly GivenAnswer[] = []): AnalysisPlan {
-  const about = (r: Repeat): GivenAnswer | undefined => answers.find((a) => a.question.includes(`"${r.column.label}"`) && !/adjust|allow for|which (other )?factors/i.test(a.question));
-  const afresh = (a: GivenAnswer | undefined): boolean => a !== undefined && (a.answer === AFRESH || (/missing|leave|afresh|blank/i.test(a.answer) && !/as (it is|they are|recorded)/i.test(a.answer)));
-  const found = repeatedColumns(plan, dataset).filter((r) => !afresh(about(r)));
-  if (found.length === 0) return plan;
+  const repeats = repeatedColumns(plan, dataset).map((r) => ({ ...r, said: saidOf(r, answers) }));
+  // The sheet's own column is only taken for granted when every value in it can have come from somewhere.
+  const found = repeats.filter((r) => r.said === "sheet" || (r.blank === 0 && (r.said === "nothing" || r.said === "unsure")));
+  const open = repeats.filter((r) => r.said === "nothing" || r.said === "both");
+  if (found.length === 0 && open.length === 0) return plan;
   const formula = new Map(found.map((r) => [r.derivation.id, r.expression]));
-  const open = found.filter((r) => about(r) === undefined);
   const own = (q: PlanQuestion): boolean =>
-    /^(codes|covariates|order)_/.test(q.id) || q.multiple === true || answers.some((a) => a.question === q.question) || !open.some((r) => q.question.includes(`"${r.column.label}"`)) || !DIFFER.test(q.question);
+    /^(codes|covariates|order)_/.test(q.id) || q.multiple === true || answers.some((a) => a.question === q.question) || !open.some((r) => q.question.includes(`"${r.column.label}"`)) || !DIFFER.test(q.question) || NOT_THIS.test(q.question);
   const rest = plan.questions.filter(own);
   const place = rest.filter((q) => q.id.startsWith("codes_")).length;
   const inSheet = new Map(found.map((r) => [r.derivation.id, r.column]));
@@ -157,13 +181,33 @@ export function takeReadyMade(plan: AnalysisPlan, dataset: Dataset, answers: rea
   };
 }
 
-function ask(found: readonly Repeat[]): PlanQuestion[] {
-  if (found.length === 0) return [];
-  const list = found.slice(0, 5).map((r) => `"${r.column.label}" (differs for ${r.differ} of ${r.patients} patients${r.blank > 0 ? `; ${r.blank === r.differ ? (r.blank === 1 ? "that one has" : "all of them have") : `${r.blank} of them have`} nothing recorded to work it out from` : ""})`).join(", ");
-  return [{
-    id: READY + found[0].derivation.id,
-    question: `The sheet already has ${list}${found.length > 5 ? ` and ${found.length - 5} more columns` : ""}, but working ${found.length === 1 ? "it" : "them"} out from other columns gives another result for these patients. Which should be used?`,
-    options: [IN_SHEET, AFRESH, "It differs, and I will say how", NOT_SURE],
-    assumed: IN_SHEET,
-  }];
+function ask(open: readonly (Repeat & { said: Said })[]): PlanQuestion[] {
+  const both = open.filter((r) => r.said === "both");
+  const fresh = open.filter((r) => r.said === "nothing");
+  const about = (list: readonly Repeat[], assumed: string): PlanQuestion[] => {
+    if (list.length === 0) return [];
+    const names = list.slice(0, 5).map((r) => `"${r.column.label}" (${numbers(r)})`).join(", ");
+    return [{
+      id: READY + list[0].derivation.id,
+      question: `The sheet already has ${names}${list.length > 5 ? ` and ${list.length - 5} more columns` : ""}, but working ${list.length === 1 ? "it" : "them"} out from other columns gives another result for these patients. Which should be used?`,
+      options: [IN_SHEET, AFRESH, "It differs, and I will say how", NOT_SURE],
+      assumed,
+    }];
+  };
+  return [
+    ...both.map((r) => ({
+      id: `${READY}${r.derivation.id}_again`,
+      question: `${DISAGREE}"${r.column.label}" do not agree: one takes the sheet's column, another works it out from other columns (${numbers(r)}). Which should be used?`,
+      options: [AFRESH, IN_SHEET, NOT_SURE],
+      assumed: AFRESH,
+    })),
+    ...about(fresh.filter((r) => r.blank > 0), AFRESH),
+    ...about(fresh.filter((r) => r.blank === 0), IN_SHEET),
+  ];
+}
+
+function numbers({ blank, differ, patients, recorded }: Repeat): string {
+  if (blank === 0) return `differs for ${differ} of ${patients} patients`;
+  const others = differ - blank;
+  return `${recorded} patients have a value; ${blank === 1 ? "one of them has" : `${blank} of them have`} nothing recorded to work it out from${others > 0 ? `, and it differs for ${others} more` : ""}`;
 }

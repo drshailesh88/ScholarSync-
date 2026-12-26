@@ -1,6 +1,7 @@
 /** The dataset profile as the planner reads it: one line per column. */
 import { z } from "zod";
 import { SMALL_CELL, type ColumnProfile, type DatasetProfile } from "../ingest/profile";
+import { oneLine } from "./oneLine";
 
 const columnSchema = z.object({
   id: z.string().max(200),
@@ -67,6 +68,3 @@ function short(value: number): string {
   return Number.isInteger(value) && Math.abs(value) < 1e7 ? String(value) : String(Number(value.toPrecision(4)));
 }
 
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").replaceAll("|", "/").trim();
-}

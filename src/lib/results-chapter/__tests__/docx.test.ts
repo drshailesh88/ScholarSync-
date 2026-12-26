@@ -213,6 +213,29 @@ describe("chapterToDocx", () => {
     expect((await open()).paragraphs).not.toContain("Statistical analysis");
   });
 
+  it("puts every opening notice above the statistical methods, in Word and in Studio", async () => {
+    for (const title of [[], [{ type: "heading" as const, level: 1 as const, text: "Results" }]]) {
+      const chapter = makeChapter({
+        blocks: [
+          ...title,
+          { type: "paragraph", text: "<b>This chapter is not complete.</b> 1 of the 2 planned analyses could not be run:" },
+          { type: "paragraph", text: "• Survival: nobody died." },
+          { type: "paragraph", text: "<b>Rows left out.</b> One row looks like a patient." },
+          { type: "heading", level: 2, text: "Study participants" },
+          { type: "paragraph", text: "There were 90 patients." },
+        ],
+      });
+      const order = ["This chapter is not complete.", "Survival", "Rows left out.", "Statistical analysis", "was significant", "Study participants", "There were 90"];
+      const inOrder = (texts: string[]) => order.map((word) => texts.findIndex((text) => text.includes(word)));
+      const word = inOrder((await open(chapter, { includeMethods: true })).paragraphs);
+      const studio = inOrder((chapterToTiptap(chapter, { includeMethods: true }).content ?? []).map((node) => JSON.stringify(node)));
+      for (const places of [word, studio]) {
+        expect(places).not.toContain(-1);
+        expect([...places].sort((a, b) => a - b)).toEqual(places);
+      }
+    }
+  });
+
   it("shows what is missing and survives characters Word cannot store", async () => {
     const { paragraphs } = await open(
       makeChapter({

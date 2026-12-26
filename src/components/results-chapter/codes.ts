@@ -8,6 +8,7 @@ import { headingFor, headingNames } from "@/lib/results-chapter/plan/headings";
 import { toContext } from "@/lib/results-chapter/plan/context";
 import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import { columnsOf } from "@/lib/results-chapter/plan/questions";
+import type { OpeningNotice } from "@/lib/results-chapter/opening";
 import type { AnalysisOutput, AnalysisPlan, Column, Dataset, Level, ResultsChapter } from "@/lib/results-chapter/types";
 import { impossibleIn, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
 import { BLANKS_OPEN, listedBlanks, type OpenBlank } from "./open-blanks";
@@ -152,10 +153,9 @@ const quoted = (labels: string[]) => {
 
 export const PROVISIONAL = "Provisional: please confirm the codes";
 
-/** Writes the mark into the chapter itself, so that the Word file, Studio and a saved copy carry it too. */
-export function markProvisional(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[], impossible: ImpossibleValue[] = [], blanks: OpenBlank[] = []): ResultsChapter {
-  if (open.length + impossible.length + blanks.length === 0) return chapter;
-  const marks: { text: string; script: string }[] = [];
+/** What nobody has confirmed yet, said in the chapter itself, so that the Word file, Studio and a saved copy carry it too. */
+export function provisionalNotices(open: OpenCodes[], impossible: ImpossibleValue[] = [], blanks: OpenBlank[] = []): OpeningNotice[] {
+  const marks: OpeningNotice[] = [];
   if (open.length > 0) {
     marks.push({
       text: `<b>${PROVISIONAL}.</b> Nobody has confirmed what the codes in ${quoted(open.map((c) => c.label))} mean. If one is the wrong way round, the results that use it are reversed.`,
@@ -175,7 +175,12 @@ export function markProvisional(chapter: ResultsChapter, outputs: readonly Analy
       script: `${NOT_FINAL}: ${listed(impossible)}.`,
     });
   }
-  const at = chapter.blocks[0]?.type === "heading" && chapter.blocks[0].text.trim().toLowerCase() === chapter.title.trim().toLowerCase() ? 1 : 0;
+  return marks;
+}
+
+/** Says it again under each table that it concerns. */
+export function noteTables(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[], impossible: ImpossibleValue[] = [], blanks: OpenBlank[] = []): ResultsChapter {
+  if (open.length + impossible.length + blanks.length === 0) return chapter;
   const affected = new Map(
     outputs.flatMap((o) => {
       const used = withSources(columnsOf(o.spec), plan);
@@ -188,11 +193,9 @@ export function markProvisional(chapter: ResultsChapter, outputs: readonly Analy
   );
   return {
     ...chapter,
-    blocks: [...chapter.blocks.slice(0, at), ...marks.map(({ text }) => ({ type: "paragraph", text }) as const), ...chapter.blocks.slice(at)],
     tables: chapter.tables.map((t) => {
       const notes = affected.get(t.id);
       return notes ? { ...t, footnotes: [...t.footnotes, ...notes] } : t;
     }),
-    rScript: `${marks.map((m) => `# ${m.script}\n`).join("")}${chapter.rScript}`,
   };
 }

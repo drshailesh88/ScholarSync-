@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AnalysisPlan, AnalysisSpec, Column, Derivation, Filter, Norm } from "../types";
+import { planCautions } from "./cautions";
 import { enteredAsNumber, isCategorical, isNumeric, toContext, type PlanColumn, type PlanContext, type PlanData } from "./context";
 import { SMALL_REFERENCE } from "./references";
 import { splitChoices } from "./questions";
@@ -231,7 +232,11 @@ export function validatePlan(plan: AnalysisPlan, data: PlanData): string[] {
 }
 
 export function reviewPlan(plan: AnalysisPlan, data: PlanData): PlanIssue[] {
-  return new Reviewer(plan, toContext(data)).run();
+  const context = toContext(data);
+  const issues = new Reviewer(plan, context).run();
+  // Said only where the rows are at hand.
+  const cautions = context.dataset ? planCautions(plan, context.dataset) : [];
+  return [...issues, ...cautions.map(({ analysis, message }): PlanIssue => ({ where: { analysis }, severity: "warning", message: `Analysis "${analysis}": ${message}` }))];
 }
 
 const ID = /^[a-z][a-z0-9_]*$/;
@@ -421,7 +426,11 @@ class Reviewer {
     if (kind !== "ordinal" && !(kind === "binary" && count === 2)) this.error(`${name}: a cut into ${count} groups has kind "ordinal"${count === 2 ? ' or "binary"' : ""}, not "${kind}".`);
     const values = Array.from({ length: count }, (_, i) => i + 1);
     if (levels && levels.map((l) => String(l.value)).join() !== values.join()) this.error(`${name}: the groups of this cut have the values ${values.join(", ")}, lowest first. Name exactly those in levels, or leave levels out.`);
-    for (const { columnId } of among) if (!this.columns.has(columnId)) this.error(`${name}: "among" names "${columnId}", which does not exist.${this.suggest(columnId)}`);
+    for (const { columnId, op, value } of among) {
+      const column = this.columns.get(columnId);
+      if (!column) this.error(`${name}: "among" names "${columnId}", which does not exist.${this.suggest(columnId)}`);
+      else if (value !== undefined && ["==", "!=", "in"].includes(op)) (Array.isArray(value) ? value : [value]).forEach((v) => this.knownLevel(`${name} "among"`, column, v));
+    }
     return values.map((value) => ({
       value,
       label: levels?.find((l) => String(l.value) === String(value))?.label ?? `group ${value}`,
@@ -444,7 +453,7 @@ class Reviewer {
     }
     if (!levels) return;
     const results = literalResults(tree);
-    if (!results) return;
+    if (!results) return this.recordedLevels(name, tree, levels);
     const known = new Set(levels.map((level) => String(level.value)));
     const stray = [...new Set(results.map(String))].filter((value) => !known.has(value));
     if (stray.length > 0) {
@@ -452,6 +461,26 @@ class Reviewer {
     }
     const never = [...known].filter((value) => !results.map(String).includes(value));
     if (never.length > 0) this.error(`${name}: level ${never.map(quote).join(", ")} is listed but the expression never gives it.`);
+  }
+
+  /** A formula that hands on the categories of a column can only give the ones that column has. */
+  private recordedLevels(name: string, tree: Expr, levels: { value: string | number }[]): void {
+    const given = this.givenValues(tree);
+    if (!given) return;
+    const never = levels.map((level) => String(level.value)).filter((value) => !given.has(value));
+    if (never.length > 0) this.error(`${name}: level ${never.map(quote).join(", ")} is listed, but the expression never gives it. It gives ${[...given].slice(0, 12).map(quote).join(", ")}; write these exactly as they are stored.`);
+  }
+
+  private givenValues(tree: Expr): Set<string> | undefined {
+    if (tree.kind === "na") return new Set();
+    if (tree.kind === "literal") return new Set([String(typeof tree.value === "boolean" ? Number(tree.value) : tree.value)]);
+    if (tree.kind === "column") {
+      const column = this.columns.get(tree.id);
+      return column?.levels && !column.hidden ? new Set(column.levels.map((level) => String(level.value))) : undefined;
+    }
+    if (tree.kind !== "call" || (tree.fn !== "if" && tree.fn !== "coalesce")) return undefined;
+    const parts = (tree.fn === "if" ? tree.args.slice(1) : tree.args).map((arg) => this.givenValues(arg));
+    return parts.includes(undefined) ? undefined : new Set(parts.flatMap((part) => [...(part ?? [])]));
   }
 
   /** The parser rejects unknown labels; this also catches unknown number codes. */
@@ -466,7 +495,9 @@ class Reviewer {
   }
 
   private knownLevel(name: string, column: PlanColumn, value: string | number): void {
-    if (!column.levels || column.levels.some((level) => String(level.value) === String(value))) return;
+    const named = (column.levels ?? []).filter((level) => String(level.value) === String(value)).length;
+    if (named > 1) this.error(`${name}: Two categories of "${column.id}" have the long name ${quote(String(value))}, which is cut here, so it could mean either. Do not name them: use "${column.id}" as it is recorded.`);
+    if (!column.levels || named > 0) return;
     this.error(`${name}: "${column.id}" has no level ${quote(String(value))}. Its levels are ${listLevels(column)}; use the stored value exactly.`);
   }
 

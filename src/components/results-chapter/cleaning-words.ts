@@ -12,7 +12,7 @@ const GROUPS: { title: string; rules: string[] }[] = [
   { title: "Numbers and units", rules: ["unit_removed", "unit_assumed", "stray_unit", "stray_mark", "decimal_comma", "split_pressure", "not_a_pressure", "diastolic_above_systolic", "diastolic_equals_systolic", "impossible_value", "implausible_value", "id_made_unique", "duplicate_id"] },
   { title: "Dates and ages", rules: ["date_from_text", "date_from_number", "day_month_swapped", "month_day_order", "impossible_date", "not_a_date", "unlikely_date", "dates_out_of_order", "age_computed", "birth_year_kept"] },
   { title: "Phone numbers and emails", rules: ["contact_removed"] },
-  { title: "Your own corrections", rules: ["user_value", "user_row_removed", "copy_removed", "row_not_removed", "value_not_changed"] },
+  { title: "Your own corrections", rules: ["user_value", "user_row_removed", "user_row_kept", "user_row_not_patient", "copy_removed", "row_not_removed", "value_not_changed"] },
 ];
 const LAYOUT = "Layout of the sheet";
 
@@ -31,7 +31,7 @@ export function groupChanges(changes: CleaningChange[]): ChangeGroup[] {
 }
 
 /** Changes that cannot be taken back one by one: undoing them has its own control. */
-export const canUndo = (change: CleaningChange) => !["user_value", "row_not_removed", "value_not_changed"].includes(change.rule);
+export const canUndo = (change: CleaningChange) => !["user_value", "user_row_kept", "row_not_removed", "value_not_changed"].includes(change.rule);
 
 export const REPEATS_WARNING =
   "Some patients have more than one row in the sheet, and each row was counted as a separate patient. The P values may be too small. Go back to Clean and use one row for each patient.";

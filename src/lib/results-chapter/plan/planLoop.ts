@@ -11,6 +11,7 @@ import { buildPlannerPrompt, buildRepairPrompt, studyText, type PlannerInput } f
 import { joinChoices, provisionalResults, splitChoices, tidyQuestions, withQuestions, type GivenAnswer, type PlanQuestion, type Provisional } from "./questions";
 import { settleReferences } from "./references";
 import { nameTestsByKind, parsePlan, reviewPlan, type PlanIssue } from "./schema";
+import { withShownNames } from "./names";
 import { modelsAsAdditions, together, withoutUnaskedModels, withTrends } from "./together";
 
 /** Sends one request to any model and returns its text. */
@@ -37,7 +38,7 @@ export async function makePlan(given: PlannerInput, callModel: CallModel): Promi
   const context = toContext(given.profile);
   const headings = headingsOf(given);
   const source = given.tables?.source ?? "own";
-  const input: PlannerInput = given.draft ? { ...given, draft: asDrafted(withoutExample(given.draft), context) } : given;
+  const input: PlannerInput = given.draft ? { ...given, draft: withShownNames(asDrafted(withoutExample(given.draft), context), context) } : given;
   const named = [input.question, input.methods ?? "", ...(input.answers ?? []).map((a) => `${a.question} ${a.answer}`)].join("\n");
   const asked = answered(input.draft?.questions ?? [], input.answers ?? []);
   const study = { text: `${input.question}\n${input.methods ?? ""}`, answers: input.answers, covariates: !input.methods?.trim() };

@@ -14,6 +14,7 @@ import { TablesBesidePlan } from "./planned-tables-parts";
 import { openRoles } from "./planning";
 import { ANALYSES, expressionInWords, filterInWords, isUnfilled, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
 import { PlanEditor } from "./plan-editor";
+import { MissNotice } from "./plan-miss";
 import type { Study } from "./study";
 import { Button, Dialog, IconButton, Notice, plural, StepHeading } from "./ui";
 
@@ -44,6 +45,8 @@ export interface PlanStepProps {
   /** The question or the tables changed after the plan was made. */
   madeForOther: boolean;
   onNewPlan: () => void;
+  /** Asks again for the full plan that did not come. */
+  onRetry: () => void;
   /** Names or answers changed after the plan was made. */
   outOfStep: boolean;
   /** Goes back to the codes and questions. */
@@ -65,6 +68,8 @@ export function PlanStep(props: PlanStepProps) {
   const errorsOf = (id: string) => issues.filter((i) => i.where?.analysis === id);
   const broken = plan.analyses.filter((a) => errorsOf(a.id).some((i) => i.severity === "error"));
   const unsettled = openRoles(plan, study.answers);
+  // What stands beside an analysis is not said above it as well.
+  const warnings = study.planWarnings.filter((w) => !issues.some((i) => i.where?.analysis && i.message === w));
   const general = issues.filter((i) => !i.where?.analysis && !i.where?.derivation);
 
   const add = (type: AnalysisType) => {
@@ -80,9 +85,10 @@ export function PlanStep(props: PlanStepProps) {
 
       <Sent {...props} />
       {problem && <Notice tone="bad" title="The chapter could not be written">{problem}</Notice>}
-      {study.planWarnings.length > 0 && (
-        <Notice tone="caution" title={study.planSource === "auto" ? "A basic plan, made from the column names" : "Worth knowing"}>
-          <Lines items={study.planWarnings} />
+      {study.planMiss && !props.madeForOther && <MissNotice miss={study.planMiss} study={study} busy={busy !== null} onRetry={props.onRetry} />}
+      {warnings.length > 0 && (
+        <Notice tone="caution" title={study.planSource !== "auto" ? "Worth knowing" : study.planMiss ? "Before you use it" : "A simple plan, made from the column names"}>
+          <Lines items={warnings} />
         </Notice>
       )}
       {study.leftOut.length > 0 && !props.madeForOther && (
@@ -131,7 +137,7 @@ export function PlanStep(props: PlanStepProps) {
           <p>{unsettled.text}</p>
         </Notice>
       )}
-      {props.outOfStep && (
+      {props.outOfStep && study.planMiss?.of !== "answers" && (
         <Notice tone="caution" title="Your answers have changed since this plan was made" actions={<Button onClick={props.onReplan} busy={busy !== null}>Change the plan to match</Button>} />
       )}
       {props.questions.length > 0 && (

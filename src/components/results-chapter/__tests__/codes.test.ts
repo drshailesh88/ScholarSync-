@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { chapterToTiptap } from "@/lib/results-chapter/docx";
 import { addCorrection, cleanWorkbook } from "@/lib/results-chapter/ingest";
+import { addNotices } from "@/lib/results-chapter/opening";
 import type { PlannerInput } from "@/lib/results-chapter/plan/prompt";
 import type { PlanResult } from "@/lib/results-chapter/plan/planLoop";
 import { runPlan } from "@/lib/results-chapter/run";
 import type { AnalysisPlan, Cell } from "@/lib/results-chapter/types";
 import { writeChapter } from "@/lib/results-chapter/write";
 import { repeatsIn } from "../cleaning-words";
-import { askedOn, codedColumns, inOrder, isAboutCodes, markProvisional, PROVISIONAL } from "../codes";
+import { askedOn, codedColumns, inOrder, isAboutCodes, noteTables, PROVISIONAL, provisionalNotices } from "../codes";
 import { answerBasicPlan, basicPlan, choosePlan, givenAnswers, renameInBasicPlan } from "../planning";
 import { NEW_STUDY, type Study } from "../study";
 
@@ -54,11 +55,12 @@ describe("coded columns", () => {
     const cleaned = sheet();
     const outputs = runPlan(cleaned.dataset, plan, cleaned.rowOrigins);
     const chapter = writeChapter(cleaned.dataset, plan, outputs, cleaned);
-    const marked = markProvisional(chapter, outputs, plan, [{ label: "Arm", columns: ["arm"], analyses: [] }]);
+    const open = [{ label: "Arm", columns: ["arm"], analyses: [] }];
+    const marked = addNotices(noteTables(chapter, outputs, plan, open), provisionalNotices(open));
     const printed = JSON.stringify(chapterToTiptap(marked));
     expect(printed.split(PROVISIONAL).length - 1).toBe(1 + marked.tables.length);
     expect(marked.rScript.startsWith(`# ${PROVISIONAL}`)).toBe(true);
-    expect(markProvisional(chapter, outputs, plan, [])).toBe(chapter);
+    expect(addNotices(noteTables(chapter, outputs, plan, []), provisionalNotices([]))).toBe(chapter);
   });
 });
 

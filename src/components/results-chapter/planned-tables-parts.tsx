@@ -40,7 +40,7 @@ export function GiveTables({ tables, stripped, hasSheet, canFollow, onTables }: 
   return (
     <Fold title="Add the tables you plan to show" open={tables !== null}>
       <p className="rc-small">You can skip this. It helps when your protocol already has empty tables, or when a similar study has tables you like.</p>
-      {!canFollow && <Notice tone="caution">Tables cannot be followed from this page. You can still add them: their titles are listed beside the basic plan, so that you can add what they need.</Notice>}
+      {!canFollow && <Notice tone="caution">Tables cannot be followed from this page. You can still add them: their titles are listed beside the simple plan, so that you can add what they need.</Notice>}
       <Question
         question="Whose tables are they?"
         options={[OWN, EXAMPLE]}

@@ -6,14 +6,14 @@ import type { Cell, CleaningChange, CleanResult, Column, ColumnKind, Dataset, Le
 import { impossibleIn, systolicOf } from "./impossible";
 import { ANSWER, checkPlausible, newPending, QUESTION, typeColumn, type ColumnInput, type Context, type TypedColumn, type Value } from "./columns";
 import { IDENTIFIER_WORDS, identifierKind, scrubText, type IdentifierKind } from "./identify";
-import type { LayoutNote, Table, TableColumn } from "./layout";
+import type { LayoutNote, LeftRow, RowWords, SheetRow, Table, TableColumn, TableRow } from "./layout";
 import { splitHeadingKey } from "./legend";
 import { headingWords, isAgeHeading, isBirthDateHeading, isMeasureHeading } from "./lexicon";
 import { splitUnit, tidyHeading } from "./layout";
 import type { ReadWorkbook } from "./meta";
 import { Recorder, type ChangeRef } from "./recorder";
 import { chooseTable, findKeys } from "./sheets";
-import { cellText, columnLetter, IdMaker, list, plain, quantile, squash } from "./text";
+import { cellText, columnLetter, IdMaker, list, plain, quantile, ranges, squash } from "./text";
 import { copiesToDrop, alikeRows, findVisits, identicalRows, toWide, type Copy, type KeepOne, type Visits } from "./visits";
 import { conflictOf } from "./conflicts";
 import { asUnit, dateExists, fromExcelSerial, isoDate, ISO_DATE, parseDate, parseNumber, type DateOrder } from "./values";
@@ -32,6 +32,10 @@ export interface Overrides {
   setValues?: { row: number; columnId: string; value: string | number | null }[];
   /** Patients the user left out. 1-based rows of the original sheet. */
   dropRows?: number[];
+  /** Rows the user called patients, though the program took them for headings, notes or sums. 1-based. */
+  patientRows?: { sheet: string; row: number }[];
+  /** Headings or rows left out that the user looked at and confirmed to be no patients. 1-based. */
+  notPatientRows?: { sheet: string; row: number }[];
   /** Keep the first or last row of each repeated patient. Never done unasked. */
   keepOne?: KeepOne;
   undo?: ChangeRef[];
@@ -45,6 +49,17 @@ export interface CleanOptions {
   today?: string;
 }
 
+/** A row of the file as the user typed it. It may name a patient, so it is for the user's own screen only. */
+export interface SourceRow {
+  sheet: string;
+  /** 1-based. */
+  row: number;
+  /** Its first filled cells, as text. */
+  cells: string[];
+  /** The row holds what the patients' rows hold, and the user has not yet said what it is. Show these first. */
+  likePatient: boolean;
+}
+
 export interface IngestResult extends CleanResult {
   /** Sheets the patients came from. */
   sheets: string[];
@@ -53,6 +68,10 @@ export interface IngestResult extends CleanResult {
    * into one row per patient, `row` is the first of them and `rows` lists them all.
    */
   rowOrigins: { sheet: string; row: number; rows?: number[] }[];
+  /** The rows the column names were read from. More than one: show them, so the user can say "these are patients". */
+  headingRows: SourceRow[];
+  /** Every filled row of the sheets used that is neither a heading nor a patient, with the reason. */
+  rowsLeftOut: (SourceRow & { rule: string; reason: string })[];
   /** Ids of columns whose categories are bare numbers and nobody has said what they mean. */
   unexplainedCodes: string[];
 }
@@ -74,8 +93,14 @@ function run(raw: RawWorkbook, options: CleanOptions, leave: Copy[] | null, find
   const book: ReadWorkbook = raw;
   const origins: { sheet: string; row: number }[] = [];
   const rec = new Recorder((at) => origins[at]?.row ?? at + 1, undo, over.answers ?? {});
-  const chosen = chooseTable(book, over.sheet, rec, (rule, row) => undo.some((u) => u.columnId === null && u.rule === rule && (u.row === null || u.row === row + 1)));
+  const chosen = chooseTable(book, over.sheet, rec, (rule, row) => undo.some((u) => u.columnId === null && u.rule === rule && (u.row === null || u.row === row + 1)), rowWords(over));
   const extra: CleaningChange[] = [];
+  for (const p of over.patientRows ?? []) if (chosen.table.rows.some((r) => r.sheet === p.sheet && r.row + 1 === p.row)) extra.push({ row: p.row, columnId: null, before: null, after: null, rule: "user_row_kept", reason: `Row ${p.row} is counted as a patient because you said so.`, needsReview: false });
+  const aside = new Set([...chosen.table.headingRows, ...chosen.table.left].map((r) => JSON.stringify([r.sheet, r.row + 1])));
+  for (const p of over.notPatientRows ?? []) if (aside.has(JSON.stringify([p.sheet, p.row]))) {
+    const elsewhere = p.sheet !== chosen.table.sheet;
+    extra.push({ row: p.row, columnId: null, before: elsewhere ? p.sheet : null, after: null, rule: "user_row_not_patient", reason: `You confirmed that row ${p.row}${elsewhere ? ` of sheet "${p.sheet}"` : ""} is not a patient.`, needsReview: false });
+  }
   chosen.table = dropRows(chosen.table, over.dropRows ?? [], extra);
   if (leave && over.keepOne) chosen.table = dropCopies(chosen.table, leave, over.keepOne, undo, extra);
   const { table } = chosen;
@@ -250,6 +275,8 @@ function run(raw: RawWorkbook, options: CleanOptions, leave: Copy[] | null, find
     questions: rec.questions,
     sheets: chosen.used,
     rowOrigins,
+    headingRows: table.headingRows.map(sourceRow),
+    rowsLeftOut: [...table.left.map((l) => ({ ...sourceRow(l), rule: l.rule, reason: l.reason })), ...unused(rowOrigins, origins, table, log)],
     unexplainedCodes: columns.filter((c) => !over.levels?.[c.id]?.length && isUnexplained(c, ctx.pending.assumed)).map((c) => c.id),
   };
   return { result, copies };
@@ -271,7 +298,30 @@ function dropRows(table: Table, drop: number[], log: CleaningChange[]): Table {
     gone.add(row);
     log.push({ row, columnId: null, before: null, after: null, rule: "user_row_removed", reason: `Row ${row} was left out because you asked for it.`, needsReview: false });
   }
-  return gone.size === 0 ? table : { ...table, rows: table.rows.filter((r) => !gone.has(r.row + 1)) };
+  return gone.size === 0 ? table : without(table, (r) => gone.has(r.row + 1), "user_row_removed", (row) => `Row ${row} was left out because you asked for it.`);
+}
+
+function without(table: Table, isOut: (r: TableRow, at: number) => boolean, rule: string, reason: (row: number, at: number) => string): Table {
+  const left = table.rows.flatMap((r, at): LeftRow[] => (isOut(r, at) ? [{ ...r, likePatient: false, rule, reason: reason(r.row + 1, at) }] : []));
+  return { ...table, rows: table.rows.filter((r, at) => !isOut(r, at)), left: [...table.left, ...left] };
+}
+
+const sourceRow = (r: SheetRow): SourceRow => ({ sheet: r.sheet, row: r.row + 1, cells: r.cells.map(cellText).filter((t) => t !== "").slice(0, 8), likePatient: r.likePatient });
+
+function rowWords(over: Overrides): (sheet: string) => RowWords {
+  const of = (rows: { sheet: string; row: number }[] | undefined, sheet: string) => new Set((rows ?? []).flatMap((r) => (r.sheet === sheet ? [r.row - 1] : [])));
+  return (sheet) => ({ patients: of(over.patientRows, sheet), notPatients: of(over.notPatientRows, sheet) });
+}
+
+/** Rows that were read but went into no patient when visits were joined. */
+function unused(used: IngestResult["rowOrigins"], read: { sheet: string; row: number }[], table: Table, log: CleaningChange[]): IngestResult["rowsLeftOut"] {
+  if (used === read) return [];
+  const seen = new Set(used.flatMap((o) => (o.rows ?? [o.row]).map((row) => JSON.stringify([o.sheet, row]))));
+  return table.rows.flatMap((r, at) => {
+    if (seen.has(JSON.stringify([read[at].sheet, read[at].row]))) return [];
+    const why = log.find((c) => c.row === r.row + 1 && (c.rule === "visit_twice" || c.rule === "visit_unknown"));
+    return [{ ...sourceRow({ ...r, likePatient: true }), rule: why?.rule ?? "visit_unknown", reason: why?.reason ?? `Row ${r.row + 1} was not used when the visits of each patient were joined.` }];
+  });
 }
 
 /** Leaves out the copies of repeated patients, one line in the log for each. */
@@ -285,7 +335,7 @@ function dropCopies(table: Table, copies: Copy[], rule: KeepOne, undo: ChangeRef
     log.push({ row, columnId: null, before: null, after: null, rule: "copy_removed", reason: `Row ${row} ${what} row ${table.rows[c.of].row + 1}, and you asked to keep only the ${rule.keep} row of each repeated patient, so it was left out.`, needsReview: false });
   }
   if (copies.length === 0) log.push(wide("no_copies", null, `No row was left out: ${rule.by === "id" ? "no patient number appears" : "no patient's values appear"} on more than one row.`));
-  return gone.size === 0 ? table : { ...table, rows: table.rows.filter((_, at) => !gone.has(at)) };
+  return gone.size === 0 ? table : without(table, (_, at) => gone.has(at), "copy_removed", (row) => log.find((c) => c.rule === "copy_removed" && c.row === row)?.reason ?? "");
 }
 
 /** One row per patient, with the user's names and values for the new columns. */
@@ -369,8 +419,8 @@ function foldNotes(log: LayoutNote[]): CleaningChange[] {
       for (const n of notes) out.push({ row: n.row === null ? null : n.row + 1, columnId: null, before: typeof n.before === "string" ? (scrubText(n.before) ?? n.before) : n.before, after: null, rule, reason: n.reason, needsReview: n.needsReview });
       continue;
     }
-    const rows = notes.flatMap((n) => (n.row === null ? [] : [String(n.row + 1)]));
-    const what = rows.length === notes.length ? `Rows ${list(rows, 12)} ${NOTE_WORDS[rule]}, so they were left out.` : `${notes.length} columns ${NOTE_WORDS[rule]}, so they were left out: ${list(notes.map((n) => cellText(n.before)).filter(Boolean), 12)}.`;
+    const rows = notes.flatMap((n) => (n.row === null ? [] : [n.row + 1]));
+    const what = rows.length === notes.length ? `Rows ${ranges(rows)} ${NOTE_WORDS[rule]}, so they were left out.` : `${notes.length} columns ${NOTE_WORDS[rule]}, so they were left out: ${list(notes.map((n) => cellText(n.before)).filter(Boolean), 12)}.`;
     out.push(wide(rule, null, what, notes.some((n) => n.needsReview)));
   }
   return out;

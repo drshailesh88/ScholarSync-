@@ -4,8 +4,11 @@ import { isImpossible, type Correction, type IngestResult } from "@/lib/results-
 import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import type { CleaningChange, CleaningQuestion, Column, ColumnKind, Level } from "@/lib/results-chapter/types";
 import { canUndo, groupChanges, KIND_NAMES, repeatsIn } from "./cleaning-words";
+import { HeadingRows } from "./heading-rows";
 import { impossibleValues } from "./impossible";
+import { LeftOutRows } from "./left-out-rows";
 import { ImpossibleValues } from "./impossible-values";
+import { rowsLeftOut } from "./sheet-rows";
 import type { Study } from "./study";
 import { Button, Fold, IconButton, Notice, plural, Question, Select, StepHeading } from "./ui";
 
@@ -26,7 +29,11 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
   const identifiers = changes.filter((c) => c.rule === "identifier_removed");
   const others = changes.filter((c) => c.rule !== "identifier_removed" && !isImpossible(c));
   const impossible = impossibleValues(cleaned);
-  const check = others.filter((c) => c.needsReview);
+  // A left-out row that looks like a patient has its own place above.
+  const shownAbove = new Set(rowsLeftOut(cleaned).patients.map((r) => r.reason));
+  const likePatients = shownAbove.size > 0;
+  const leftOut = <LeftOutRows cleaned={cleaned} onCorrect={onCorrect} />;
+  const check = others.filter((c) => c.needsReview && !(c.columnId === null && shownAbove.has(c.reason)));
   const fixed = groupChanges(others.filter((c) => !c.needsReview));
   const answers = study.overrides.answers ?? {};
   // An answered question is no longer asked; keep it in sight so the answer can be changed.
@@ -36,6 +43,9 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
   const undo = (change: CleaningChange) =>
     change.rule === "user_row_removed" && change.row !== null
       ? onCorrect({ type: "keep_row", row: change.row }, `Put row ${change.row} back`)
+      : change.rule === "user_row_not_patient"
+      ? // Their own word taken back, not a fix that is left undone.
+        onCorrect({ type: "undo", change }, `Took back that row ${change.row} is not a patient`)
       : onCorrect({ type: "undo", change: { row: change.row, columnId: change.columnId, rule: change.rule, before: change.before } }, "Reversed a fix", change);
 
   return (
@@ -51,6 +61,9 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
       </StepHeading>
 
       {problem && <Notice tone="bad" title="The sheet could not be cleaned">{problem}</Notice>}
+
+      {/* First: it can give the columns other names, and then earlier corrections to them are lost. */}
+      <HeadingRows cleaned={cleaned} overrides={study.overrides} onCorrect={onCorrect} />
 
       {(identifiers.length > 0 || removedIdentifiers.length > 0) && (
         <div className="rc-removed">
@@ -70,6 +83,8 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
           </div>
         </div>
       )}
+
+      {likePatients && leftOut}
 
       {asked.length > 0 && (
         <div className="rc-block">
@@ -91,6 +106,8 @@ export function CleanStep({ study, cleaned, busy, problem, onCorrect, onAnswer, 
           <ChangeList changes={check} columns={dataset.columns} onUndo={undo} onCorrect={onCorrect} editable />
         </div>
       )}
+
+      {!likePatients && leftOut}
 
       {fixed.length > 0 && (
         <div className="rc-block">

@@ -66,6 +66,23 @@ Only when the plan says that the groups have an order (periods, stages, doses, g
 - Three or more: repeated-measures ANOVA if the residuals are normal, otherwise Friedman. A linear mixed model replaces the ANOVA when more than 10% of at least 10 patients missed a measurement.
 - The Greenhouse-Geisser correction is always applied, whatever Mauchly's test shows, because that test misses unequal spread in small samples.
 - Yes or no, twice: McNemar's test, exact when fewer than 25 patients changed. Yes or no, three or more times: Cochran's Q.
+- Columns with two categories whose names differ are matched by code when they hold the same two codes. They are refused when the names show that a code means the opposite in the other column (1 = Yes here, 1 = No there). The footnote says how they were matched. When nothing in the names shows that they mean the same, a warning asks for a check.
+
+## Correlation
+
+- Two measurements, both normal (same check as above): Pearson. Otherwise Spearman. The plan can name Kendall.
+- A column with two categories is accepted when one of them is clearly the higher: yes or present against no or absent, a word against its negation, low against high, bare numbers, or a condition that the plan coded 1 when true and 0 when not. That category always counts as the higher one, whatever its code, and the text and the table say which it is.
+- Two names without an order (male and female) and unordered categories with three or more values are refused.
+
+## Cronbach's alpha
+
+Items may be read partly as numbers and partly as categories when all are whole numbers on one scale. An item in words, in fractions, with a yes or no among longer scales, or with numbers more than one step outside the range of the others is refused, and the reason names the item.
+
+## When a new column cannot be made
+
+- One of several variables, predictors, markers or tests: it alone is left out, and the text and the footnote of the first table say so. A model goes on without that predictor and says that it is not adjusted for it. A combined ROC model that needed it is left out whole.
+- The group, the outcome, the time, an occasion, an item of a scale, the reference or a part of the filter: the whole analysis is refused. The same applies when only the always-kept (adjusting) predictors of a model would be left.
+- If any analysis gave no result, the chapter opens with how many, which and why.
 
 ## Exact and approximate P values
 

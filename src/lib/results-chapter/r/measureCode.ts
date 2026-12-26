@@ -3,7 +3,8 @@ import type { Column, Dataset, Row, StatResult } from "../types";
 import { columnOf, isScore, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
 import { alternativesOf } from "../run/alternatives";
 import { isNumeric } from "../run/groups";
-import { CHANGE, changeData, coded, commonLevels, completeRowsOf, correlationPairs, groupKey, pairedKind, pairKey } from "../run/measures";
+import { CHANGE, changeData, coded, codeMatch, commonLevels, completeRowsOf, correlationPairs, groupKey, highFirst, pairedKind, pairKey, scored } from "../run/measures";
+import { inFirstOrder } from "../run/order";
 import { splitRows, summaryDetails } from "../run/summaries";
 import { compareCode } from "./groupCode";
 import { frameName, note, ref, rLabel, rString, rVector, settled } from "./rcode";
@@ -35,6 +36,14 @@ export function pairedCode({ spec, data, results }: Finished<SpecOf<"paired">>):
   if (mixed) setup.push("used <- all_rows   # the mixed model keeps patients with some measurements missing");
   else setup.push(note("Only patients with every measurement"), `used <- all_rows[complete.cases(all_rows[, ${names(ids)}]), ]`);
   setup.push(group ? `group <- droplevels(${isScore(group) ? `factor(${ref("used", group.id)})` : ref("used", group.id)})   # ${group.label}` : 'group <- factor(rep("All", nrow(used)))');
+  if (codeMatch(data, ids)) {
+    // Columns matched by code: every list of categories in the order of the first.
+    const alike = inFirstOrder(data, ids);
+    for (const c of columns) {
+      const [own, first] = [c, columnOf(alike, c.id)].map((x) => levelsOf(data, x).map((l) => l.label));
+      if (own.some((l, i) => l !== first[i])) setup.push(`${ref("used", c.id)} <- factor(${ref("used", c.id)}, levels = ${rVector(first)})`);
+    }
+  }
   out.push(setup.join("\n"));
   out.push(columns.map((c) => {
     const d = summaryDetails(okResult(results, `${c.id}_summary`));
@@ -110,7 +119,7 @@ export function correlationCode({ spec, data, results }: Finished<SpecOf<"correl
     const title = note(`${cx.label} and ${cy.label}`);
     if (r?.status !== "ok") return `${title}\n${note(`Not calculated. ${r?.refusal ?? ""}`)}`;
     const both = completeRowsOf(data, [x, y], data.rows);
-    const at = (from: string, c: Column, rows: Row[]): string => { const v = asNumber(ref(from, c.id), c); return r.method === "pearson" ? v : settled(v, numbers(data, [c], rows)); };
+    const at = (from: string, c: Column, rows: Row[]): string => { const v = `${highFirst(data, c) ? "3 - " : ""}${asNumber(ref(from, c.id), c)}`; return r.method === "pearson" ? v : settled(v, scored(data, c, rows).filter((x): x is number => x !== null)); };
     const parts = groups.map((g, i) => {
       const part = resultOf(results, groupKey(pairKey(x, y), i));
       if (!by || part?.status !== "ok") return note(`${g.label}: not calculated. ${part?.refusal ?? ""}`);

@@ -4,7 +4,7 @@
  * others, and nothing misleading is printed in its place.
  */
 import { refuse } from "../stats/support";
-import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, CutUsed, Dataset, ResultFigure, ResultTable } from "../types";
+import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, CutUsed, Dataset, Derivation, ResultFigure, ResultTable } from "../types";
 import { analysisCode } from "../r/generate";
 import { buildFigures } from "../write/buildFigures";
 import { buildTables } from "../write/tables";
@@ -12,6 +12,7 @@ import { cutsOf, type Finished, type KeyedResult, type SpecOf } from "./context"
 import { runCompare, runDescribe } from "./groups";
 import { runAgreement, runCorrelation, runPaired } from "./measures";
 import { runDiagnostic, runRegression, runRoc, runSurvival } from "./models";
+import { ColumnNeeded, withoutFailed, type Dropped } from "./dropped";
 import { applyFilters, columnsOf, describeFilters, prepare, type Prepared } from "./prepare";
 import { withRocModels } from "./rocModels";
 import { patientNamer, readableResult, type RowOrigins } from "./wording";
@@ -22,6 +23,8 @@ export interface Sample {
   records: number; included: number; missing: { label: string; count: number }[];
   /** Groups made from the sample itself that this analysis uses. */
   cuts?: SampleCutOff[];
+  /** Variables left out because they could not be made; the analysis was done without them. */
+  dropped?: Dropped[];
 }
 export interface SampleCutOff extends Pick<CutUsed, "at" | "text" | "method"> { id: string; label: string }
 
@@ -36,26 +39,24 @@ export function runPlan(dataset: Dataset, plan: AnalysisPlan, rowOrigins?: RowOr
     let id = asked.id;
     for (let i = 2; seen.has(id); i++) id = `${asked.id}_${i}`;
     seen.add(id);
-    return runOne(prepared, id === asked.id ? asked : { ...asked, id }, plan.primaryOutcome, rowOrigins);
+    return runOne(prepared, id === asked.id ? asked : { ...asked, id }, plan.derivations, plan.primaryOutcome, rowOrigins);
   });
 }
 
-function runOne(prepared: Prepared, spec: AnalysisSpec, primary?: string, rowOrigins?: RowOrigins): AnalysisOutput {
+function runOne(prepared: Prepared, asked: AnalysisSpec, derivations: readonly Derivation[], primary?: string, rowOrigins?: RowOrigins): AnalysisOutput {
   const whole = prepared.dataset;
+  let spec = asked;
+  let dropped: Dropped[] = [];
   let data = whole;
   let results: KeyedResult[];
   try {
-    for (const id of columnsOf(spec)) {
-      if (whole.columns.some((c) => c.id === id)) continue;
-      const why = prepared.failed.get(id);
-      throw new Error(why ? `It needs the new column "${id}", which could not be made: ${why}` : `The data have no column called "${id}".`);
-    }
+    ({ spec, dropped } = withoutFailed(asked, prepared, derivations));
     data = applyFilters(whole, spec.filter);
     if (data.rows.length === 0) throw new Error(spec.filter?.length ? `No patient meets the condition (${describeFilters(whole, spec.filter)}).` : "There are no patients in the data.");
     results = dispatch(spec, data);
     if (!results.length) throw new Error("There was nothing to analyse.");
   } catch (e) {
-    results = [{ key: REFUSED_KEY, result: refuse(spec.type, spec.title || spec.type, data.rows.length, reason(e)) }];
+    results = [{ key: REFUSED_KEY, result: refuse(spec.type, spec.title || spec.type, data.rows.length, reason(e), e instanceof ColumnNeeded ? { needed: e.needed } : {}) }];
   }
   const missing = attempt(() => columnsOf(spec), [], false).flatMap((id) => {
     const c = data.columns.find((x) => x.id === id);
@@ -65,7 +66,7 @@ function runOne(prepared: Prepared, spec: AnalysisSpec, primary?: string, rowOri
     const c = whole.columns.find((x) => x.id === id);
     return c?.cut ? [{ id, label: c.label, at: c.cut.at, text: c.cut.text, method: c.cut.method }] : [];
   });
-  const sample: Sample = { records: whole.rows.length, included: data.rows.length, missing, ...(cuts.length ? { cuts } : {}) };
+  const sample: Sample = { records: whole.rows.length, included: data.rows.length, missing, ...(cuts.length ? { cuts } : {}), ...(dropped.length ? { dropped } : {}) };
   const name = patientNamer(whole, data, rowOrigins);
   results = results.map((r) => {
     const result = readableResult(r.result, name);
@@ -80,21 +81,22 @@ export function assemble(finished: Finished, whole: Dataset): AnalysisOutput {
   if (spec.type === "roc") finished = withRocModels(finished as Finished<SpecOf<"roc">>);
   return {
     spec, results,
-    tables: attempt<ResultTable[]>(() => withCutNotes(buildTables(finished), finished), []),
+    tables: attempt<ResultTable[]>(() => withNotes(buildTables(finished), finished), []),
     figures: attempt<ResultFigure[]>(() => buildFigures(finished), []),
     rCode: attempt(() => analysisCode(finished, whole), `# ${spec.id}: the R code could not be written`),
   };
 }
 
-/** The cut-offs that came from the sample are stated under the first table. */
-function withCutNotes(tables: ResultTable[], f: Finished): ResultTable[] {
-  const cuts = cutsOf(f.results);
-  return cuts.length ? tables.map((t, i) => (i ? t : { ...t, footnotes: [...t.footnotes, ...cuts.map((c) => c.text)] })) : tables;
+/** The cut-offs that came from the sample, and what could not be made, are stated under the first table. */
+function withNotes(tables: ResultTable[], f: Finished): ResultTable[] {
+  const dropped = (f.results[0]?.result.details.sample as Sample | undefined)?.dropped ?? [];
+  const notes = [...cutsOf(f.results).map((c) => c.text), ...dropped.map((d) => `"${d.label}" could not be made and is not in this table.`)];
+  return notes.length ? tables.map((t, i) => (i ? t : { ...t, footnotes: [...t.footnotes, ...notes] })) : tables;
 }
 
 function reason(e: unknown): string {
   // Errors thrown on purpose are sentences for the reader; anything else is a bug and reads as one.
-  if (e instanceof Error && e.constructor === Error) return e.message;
+  if (e instanceof Error && (e.constructor === Error || e instanceof ColumnNeeded)) return e.message;
   return `Something went wrong inside the program, so this analysis was left out (${e instanceof Error ? e.message : String(e)}).`;
 }
 function attempt<T>(f: () => T, fallback: T, strict = true): T {

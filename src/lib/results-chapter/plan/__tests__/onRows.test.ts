@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { AnalysisPlan, AnalysisSpec, Cell, Column, Dataset, Derivation, Row } from "../../types";
 import { rocAnalysis } from "../../stats/roc";
 import { askCutoffs, namesRocCut, ROC_CUTS } from "../cutoffs";
+import { profileDataset } from "../../ingest/profile";
 import { settleOnRows } from "../onRows";
+import { makePlan } from "../planLoop";
 import { repeatedColumns, takeReadyMade } from "../readyMade";
+import { validatePlan } from "../schema";
 import { plan } from "./fixtures";
 
 const N = 60;
@@ -16,8 +19,8 @@ const attitude = [{ value: "Good", label: "Good" }, { value: "Bad", label: "Bad"
 
 describe("a category that stands ready in the sheet", () => {
   const sheet = data([
-    { id: "severity", label: "How severe", kind: "nominal", levels: ["more", "same", "less"].map((value) => ({ value, label: value })), of: (i) => (i < 6 ? null : ["more", "same", "less"][i % 3]) },
-    { id: "attitude_category", label: "ATTITUDE CATEGORY", kind: "binary", levels: attitude, of: (i) => (i >= 6 && i % 3 === 0 ? "Good" : "Bad") },
+    { id: "severity", label: "How severe", kind: "nominal", levels: ["more", "same", "less"].map((value) => ({ value, label: value })), of: (i) => (i < 3 ? "more" : ["more", "same", "less"][i % 3]) },
+    { id: "attitude_category", label: "ATTITUDE TO ILLNESS CATEGORY", kind: "binary", levels: attitude, of: (i) => (i >= 3 && i % 3 === 0 ? "Good" : "Bad") },
     { id: "weight", label: "Weight", kind: "continuous", of: (i) => 50 + i },
     { id: "height", label: "Height", kind: "continuous", of: (i) => 150 + (i % 20) },
     { id: "bmi", label: "BMI", kind: "continuous", of: (i) => (i === 3 ? 66 : Math.round(((50 + i) / ((150 + (i % 20)) / 100) ** 2) * 10) / 10) },
@@ -28,12 +31,12 @@ describe("a category that stands ready in the sheet", () => {
   const draft = plan([uses("good_attitude")], [own]);
 
   it("is found with the patients on whom the two differ", () => {
-    expect(repeatedColumns(draft, sheet)).toEqual([expect.objectContaining({ differ: 6, blank: 6, patients: 60, column: expect.objectContaining({ id: "attitude_category" }) })]);
+    expect(repeatedColumns(draft, sheet)).toEqual([expect.objectContaining({ differ: 3, blank: 0, patients: 60, column: expect.objectContaining({ id: "attitude_category" }) })]);
   });
   it("is used in place of the new column, which keeps its codes, and the resident is asked", () => {
     const now = settleOnRows(draft, sheet, { text: "" });
     expect(now.derivations[0]).toMatchObject({ id: "good_attitude", levels: yn, expression: 'if(attitude_category == "Good", 1, if(attitude_category == "Bad", 0, NA))' });
-    expect(now.questions).toEqual([expect.objectContaining({ assumed: "As they are in the sheet", question: expect.stringContaining("differs for 6 of 60 patients") })]);
+    expect(now.questions).toEqual([expect.objectContaining({ assumed: "As they are in the sheet", question: expect.stringContaining("differs for 3 of 60 patients") })]);
     // Asked once: the plan now rests on the sheet's column.
     expect(settleOnRows(now, sheet, { text: "" })).toEqual(now);
   });
@@ -66,6 +69,118 @@ describe("a category that stands ready in the sheet", () => {
     const clean: Derivation = { id: "bmi_ok", label: "BMI", kind: "continuous", expression: "if(weight > 105, NA, weight)" };
     const other: Derivation = { id: "death_30", label: "Death within 30 days", kind: "binary", levels: yn, expression: "if(weight > 200, 1, 0)" };
     expect(repeatedColumns(plan([uses("bmi_ok", "death_30")], [clean, other]), sheet)).toEqual([]);
+  });
+});
+
+describe("a ready-made column with values for patients who have nothing recorded in its parts", () => {
+  // Only the first 40 came back for the second visit; the sheet repeats the first score for the rest.
+  const items = ["knee_1", "knee_2"].map((id, k) => ({ id, label: `Second visit item ${k + 1}`, kind: "continuous" as const, of: (i: number): Cell => (i < 40 ? (i * (k + 3)) % 11 : null) }));
+  const sheet = data([
+    ...items,
+    { id: "knee_total", label: "Knee pain (2)", kind: "continuous", of: (i) => (i < 40 ? 100 - ((i * 3) % 11) - ((i * 4) % 11) : 70 + (i % 9)) },
+    { id: "sex", label: "Sex", kind: "binary", levels: yn, of: (i) => i % 2 },
+  ]);
+  const retest: Derivation = { id: "pain_retest", label: "Knee pain at the second visit", kind: "continuous", expression: "100 - (knee_1 + knee_2)" };
+  const draft = plan([{ id: "t", type: "compare_groups", title: "T", group: "sex", variables: ["pain_retest"] }], [retest]);
+  const own = { question: 'The column "Knee pain (2)" has 60 values, but only 40 patients came back; which second score should be used?', answer: "Calculate it from the two second items (40 patients)" };
+  const ready = settleOnRows(draft, sheet, { text: "" }).questions[0];
+  const expression = (answers: { question: string; answer: string }[]): string => settleOnRows(draft, sheet, { text: "", answers }).derivations[0].expression;
+
+  it("is not used until the resident says so, and is asked about with the numbers", () => {
+    const now = settleOnRows(draft, sheet, { text: "" });
+    expect(now.derivations).toEqual([retest]);
+    expect(now.questions).toEqual([expect.objectContaining({ assumed: "Worked out afresh" })]);
+    expect(now.questions[0].question).toContain('"Knee pain (2)" (60 patients have a value; 20 of them have nothing recorded to work it out from)');
+  });
+  it("never takes the place of what the resident answered, in any words", () => {
+    expect(expression([own])).toBe(retest.expression);
+    expect(expression([{ ...own, answer: "Only the patients who filled in the second form" }])).toBe(retest.expression);
+  });
+  it("is used when the resident chooses it", () => {
+    expect(expression([{ question: ready.question, answer: "As they are in the sheet" }])).toBe("knee_total");
+  });
+  it("asks once more when two answers contradict each other, and then follows the last word", () => {
+    const both = [own, { question: ready.question, answer: "As they are in the sheet" }];
+    const now = settleOnRows(draft, sheet, { text: "", answers: both });
+    expect(now.derivations).toEqual([retest]);
+    expect(now.questions).toEqual([expect.objectContaining({ question: expect.stringMatching(/^Your answers on "Knee pain \(2\)" do not agree/) })]);
+    const last = [...both, { question: now.questions[0].question, answer: "As they are in the sheet" }];
+    expect(settleOnRows(draft, sheet, { text: "", answers: last })).toMatchObject({ derivations: [{ expression: "knee_total" }], questions: [] });
+  });
+  it("is not settled by an answer about something else", () => {
+    expect(settleOnRows(draft, sheet, { text: "", answers: [{ question: 'Is a high "Knee pain (2)" good or bad?', answer: "Good" }] }).questions).toHaveLength(1);
+  });
+  it("gives way to one question when the planner asked the same", () => {
+    const asked = { ...draft, questions: [{ id: "which", question: own.question, options: ["Calculate it", "Use the column"], assumed: "Use the column" }] };
+    expect(settleOnRows(asked, sheet, { text: "" }).questions.map((q) => q.id)).toEqual(["ready_pain_retest"]);
+  });
+});
+
+describe("a category whose name is cut in the profile", () => {
+  const tail = " out of every 10 occurrences when health-related information is needed, by phone or by computer";
+  const names = ["Performed 1-2 times", "Performed 3-5 times", "Performed 6-9 times"].map((x) => x + tail);
+  const levels = names.map((value) => ({ value, label: value }));
+  const sheet = data([
+    { id: "internet", label: "Internet use", kind: "nominal", levels, of: (i) => names[i % 3] },
+    { id: "died", label: "Died", kind: "binary", levels: yn, of: (i) => Number(i % 5 === 0) },
+    { id: "age", label: "Age", kind: "continuous", of: (i) => 40 + (i % 30) },
+  ]);
+  const shown = profileDataset(sheet).columns[0].levels?.map((l) => String(l.value).trim()) ?? [];
+  const seldom: Derivation = { id: "seldom", label: "Seldom", kind: "binary", levels: yn, expression: `if(internet == "${shown[0]}", 1, 0)` };
+  const same: Derivation = { id: "use", label: "Use", kind: "nominal", levels: shown.map((value) => ({ value, label: value })), expression: "internet" };
+  const draft = plan([
+    { id: "t", type: "compare_groups", title: "T", group: "died", variables: ["seldom", "use"], filter: [{ columnId: "internet", op: "in", value: [shown[0], shown[1]] }] },
+    { id: "r", type: "regression", title: "R", family: "logistic", outcome: "died", predictors: ["internet", "use"], reference: { internet: shown[1], use: shown[2] } },
+    { id: "d", type: "describe", title: "D", variables: ["internet"], norms: { internet: { value: 0.3, level: shown[0], source: "x" } } },
+  ], [seldom, same]);
+
+  it("gets its full name back in formulas, levels, filters, references and published values", () => {
+    expect(shown[0].length).toBeLessThan(81);
+    expect(validatePlan(draft, sheet).join(" ")).toContain("is not a category");
+    const now = settleOnRows(draft, sheet, { text: "" });
+    expect(now.derivations[0].expression).toBe(`if(internet == "${names[0]}", 1, 0)`);
+    expect(now.derivations[1].levels).toEqual(levels);
+    expect(now.analyses[0].filter).toEqual([{ columnId: "internet", op: "in", value: names.slice(0, 2) }]);
+    expect(now.analyses[1]).toMatchObject({ reference: { internet: names[1], use: names[2] } });
+    expect(now.analyses[2]).toMatchObject({ norms: { internet: { level: names[0] } } });
+    expect(validatePlan(now, sheet).filter((e) => /categor|level/.test(e))).toEqual([]);
+    expect(settleOnRows(now, sheet, { text: "" })).toEqual(now);
+  });
+  it("is left alone, and refused by the check, when two names share the cut", () => {
+    const long = "Performed most of the times when health-related information was needed at home or at work";
+    const twins = [`${long}, alone`, `${long}, with help`, "Never"];
+    const two = data([
+      { id: "internet", label: "Internet use", kind: "nominal", levels: twins.map((value) => ({ value, label: value })), of: (i) => twins[i % 3] },
+      { id: "died", label: "Died", kind: "binary", levels: yn, of: (i) => Number(i % 5 === 0) },
+    ]);
+    const cut = long.slice(0, 80);
+    const vague = plan([{ id: "t", type: "describe", title: "T", variables: ["died"], filter: [{ columnId: "internet", op: "==", value: cut }] }]);
+    expect(settleOnRows(vague, two, { text: "" })).toEqual(vague);
+    expect(validatePlan(vague, two).join(" ")).toContain("has no level");
+    // The planner is told already, from the profile alone.
+    expect(validatePlan(vague, profileDataset(two)).join(" ")).toContain("Two categories");
+    const made = plan([{ id: "t", type: "describe", title: "T", variables: ["alone"] }], [{ id: "alone", label: "Alone", kind: "binary", expression: `if(internet == "${cut}", 1, 0)` }]);
+    expect(validatePlan(made, profileDataset(two)).join(" ")).toContain("Two categories");
+  });
+  it("goes back to the planner as the planner knows it", async () => {
+    const now = settleOnRows(draft, sheet, { text: "" });
+    let seen = "";
+    const made = await makePlan({ question: "Does internet use differ?", profile: profileDataset(sheet), draft: now, answers: [{ question: "Q", answer: "A" }] }, (_s, user) => {
+      seen = user;
+      return Promise.resolve(JSON.stringify(plan([{ id: "t", type: "compare_groups", title: "T", group: "died", variables: ["seldom"] }], [seldom])));
+    });
+    expect(seen).not.toContain(names[0]);
+    expect(seen).toContain(shown[0]);
+    expect(made).toMatchObject({ source: "model", calls: 1 });
+  });
+  it("keeps its other spaces and signs when the planner reads them tidied", () => {
+    const odd = "Twice  a day | or more";
+    const spaced = data([
+      { id: "dose", label: "Dose", kind: "binary", levels: [odd, "Once"].map((value) => ({ value, label: value })), of: (i) => (i % 2 ? odd : "Once") },
+    ]);
+    const read = plan([{ id: "t", type: "describe", title: "T", variables: ["dose"], filter: [{ columnId: "dose", op: "==", value: "Twice a day / or more" }] }]);
+    expect(validatePlan(read, profileDataset(spaced))).toEqual([]);
+    expect(settleOnRows(read, spaced, { text: "" }).analyses[0].filter?.[0].value).toBe(odd);
   });
 });
 

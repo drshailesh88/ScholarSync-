@@ -115,6 +115,7 @@ describe("ResultsChapter", { timeout: 60_000 }, () => {
     await step("clean");
     expect(container.textContent).toContain("Removed to protect your patients");
     await press("Choose the tests");
+    await press("Go on with the simple plan");
     await step("confirm");
     await press("Use these");
     await step("plan");
@@ -122,8 +123,8 @@ describe("ResultsChapter", { timeout: 60_000 }, () => {
     const sent = JSON.stringify(callPlanner.mock.calls[0][0]);
     expect(sent).not.toContain("Secretname");
     expect(sent).not.toMatch(/98765/);
-    // No planner: a basic plan stands in, and the screen says so.
-    expect(container.textContent).toContain("A basic plan, made from the column names");
+    // No planner: a simple plan stands in, and the screen says so.
+    expect(container.textContent).toContain("This is a simpler plan, made from the names of your columns");
     expect(container.textContent).toContain("Your patients’ rows never leave this computer");
     await press(/^Run the tests/);
     await step("chapter");

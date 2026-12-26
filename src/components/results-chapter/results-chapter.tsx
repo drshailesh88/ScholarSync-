@@ -8,7 +8,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowUUpLeft, ArrowUUpRight, LockSimple } from "@phosphor-icons/react";
 import { chapterToTiptap } from "@/lib/results-chapter/docx";
 import { addCorrection, IngestError, isImpossible, LIMITS, profileDataset, type Correction, type IngestResult, type Overrides } from "@/lib/results-chapter/ingest";
+import { NOT_ANSWERED } from "@/lib/results-chapter/plan/autoplan";
+import { chapterCautions } from "@/lib/results-chapter/plan/cautions";
 import { toContext } from "@/lib/results-chapter/plan/context";
+import { addNotices, sectionParagraphs, withWording, type Rewording } from "@/lib/results-chapter/opening";
 import { cleaningForPolish, outputsForPolish, type CleaningTrace } from "@/lib/results-chapter/plan/polish";
 import { NOT_SURE, provisionalResults, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
 import { reviewPlan } from "@/lib/results-chapter/plan/schema";
@@ -17,7 +20,7 @@ import type { ChapterRecord, RecordSummary, ResultsChapterAdapters } from "./ada
 import { ChapterStep } from "./chapter-step";
 import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import { REPEATS_WARNING, repeatsIn } from "./cleaning-words";
-import { askedOn, codedColumns, isAboutCodes, isOpen, isUnnamed, markProvisional, namesUsed, renameHeadings, type CodedColumn, type OpenCodes } from "./codes";
+import { askedOn, codedColumns, isAboutCodes, isOpen, isUnnamed, namesUsed, noteTables, provisionalNotices, renameHeadings, type CodedColumn, type OpenCodes } from "./codes";
 import { CleanStep } from "./clean-step";
 import { ConfirmStep, type CodeNames } from "./confirm-step";
 import { createEngine, type Engine, type FinishedRun, type OpenedBook, type Progress } from "./engine";
@@ -27,12 +30,15 @@ import { record, redo, startHistory, undo, type History } from "./history";
 import { labelOf, planColumns } from "./plan-words";
 import { PlanStep } from "./plan-step";
 import { impossibleIn, impossibleValues, type ImpossibleValue } from "./impossible";
-import { answerBasicPlan, blanksLeftOut, choosePlan, gapsToSay, givenAnswers, openRoles, renameInBasicPlan, textOf, type MadePlan } from "./planning";
+import { answerBasicPlan, answeredBasicPlan, blanksLeftOut, choosePlan, gapsToSay, givenAnswers, openRoles, renameInBasicPlan, textOf, type MadePlan } from "./planning";
 import { blankQuestions, type OpenBlank } from "./open-blanks";
 import { questionNote } from "./question-notes";
 import { madeFrom, standing, tablesWarning, useStripped, type FollowedTables } from "./planned-tables";
-import { NEW_STUDY, purposeOf, type Problem, type Study } from "./study";
+import { NEW_STUDY, NO_PLAN, purposeOf, type PlanMiss, type Problem, type Study } from "./study";
 import { Trail, type StepId, type TrailStep } from "./trail";
+import { MissNotice, PlanChoice } from "./plan-miss";
+import { answersToKeep, keepEdits, missText, missTitle, SIMPLE, simpleNotice, TRIES } from "./simple-plan";
+import { changesHeadings, recount, rowsLeftOut, rowsNotice, type RowRef } from "./sheet-rows";
 import { Button, IconButton, plural } from "./ui";
 import { UploadStep } from "./upload-step";
 import "./results-chapter.css";
@@ -55,7 +61,8 @@ interface Busy {
 }
 
 const message = (error: unknown) => (error instanceof Error && error.message ? error.message : "Something unexpected happened. Please try again.");
-const runKey = (study: Study) => JSON.stringify([study.overrides, study.plan]);
+/** Confirming that a row is no patient changes no result, so the chapter stands. */
+const runKey = ({ overrides: { notPatientRows: _, patientRows, ...overrides }, plan }: Study) => JSON.stringify([overrides, patientRows ?? [], plan]);
 
 function fileProblem(error: unknown): Problem {
   if (!(error instanceof IngestError)) return { title: "This file could not be read", message: message(error) };
@@ -69,12 +76,6 @@ function fileProblem(error: unknown): Problem {
     empty: "There is nothing in this file",
   };
   return { title: titles[error.code], message: error.message };
-}
-
-function withWording(chapter: Chapter, paragraphs: string[] | null): Chapter {
-  if (!paragraphs) return chapter;
-  let at = 0;
-  return { ...chapter, blocks: chapter.blocks.map((b) => (b.type === "paragraph" ? { ...b, text: paragraphs[at++] ?? b.text } : b)) };
 }
 
 interface ToConfirm {
@@ -104,6 +105,12 @@ function unexplained(study: Study, plan: AnalysisPlan, result: IngestResult): Op
 const isAnswered = (study: Study, { questions, must }: Pick<ToConfirm, "questions" | "must">) =>
   questions.some((q) => study.answers[q.id] !== undefined && study.answers[q.id] !== q.assumed && !(must.includes(q.id) && study.answers[q.id] === NOT_SURE));
 
+/** Whether the person has something to look at before the tests are run. */
+function asksFirst(plan: AnalysisPlan, result: IngestResult, study: Pick<Study, "codes" | "answers">): boolean {
+  const { coded, questions } = toConfirm(plan, result, study);
+  return coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(plan, impossibleValues(result)).length > 0;
+}
+
 /** A finished run, with the plan it followed and the codes nobody had confirmed by then. */
 interface Finished {
   key: string;
@@ -114,8 +121,26 @@ interface Finished {
   impossible: ImpossibleValue[];
   /** Blanks counted as an answer that nobody had confirmed by then. */
   blanks: OpenBlank[];
+  /** The plan was made from the column names alone; `methods` says whether there were Methods to follow. */
+  simple: { methods: boolean } | null;
+  /** Rows that look like patients and were not counted. */
+  rowsOut: RowRef[];
   /** What was cleaned before this run, without any value. */
   cleaning: CleaningTrace;
+}
+
+const NO_WORDING: Rewording[] = [];
+/** Rows that look like patients and were not counted, without what is written in them. */
+const patientsOut = (sheet: IngestResult): RowRef[] => rowsLeftOut(sheet).patients.map(({ sheet: name, row }) => ({ sheet: name, row }));
+
+/** The chapter with everything a reader of it must know, wherever it goes. What is missing from it comes first, then what is not settled, how it was planned, and whom it leaves out. */
+function withMarks({ run, plan, open, impossible, simple }: Finished, wording: Rewording[], blanks: OpenBlank[] | undefined, rowsOut: RowRef[], toCheck: number): Chapter {
+  const chapter = { ...run.chapter, warnings: recount(run.chapter.warnings, toCheck) };
+  return addNotices(noteTables(withWording(chapter, wording), run.outputs, plan, open, impossible, blanks), [
+    ...provisionalNotices(open, impossible, blanks),
+    ...(simple ? [simpleNotice(simple.methods)] : []),
+    ...rowsNotice(rowsOut),
+  ]);
 }
 
 export interface ResultsChapterProps {
@@ -342,7 +367,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const takePlan = useCallback(
     (made: MadePlan, result: IngestResult, label: string, also: Partial<Study> = {}) =>
       change(
-        (s) => ({ plan: made.plan, planSource: made.source, planWarnings: made.warnings, leftOut: made.leftOut, planTables: made.tables, tablesSent: made.tablesSent, planFor: purpose, answers: {}, planNames: namesUsed(result.dataset.columns, made.plan), ...also, planFrom: also.overrides ?? s.overrides }),
+        (s) => ({ plan: made.plan, planSource: made.source, planWarnings: made.warnings, leftOut: made.leftOut, planTables: made.tables, tablesSent: made.tablesSent, planFor: purpose, answers: {}, planMiss: made.miss ? { reason: made.miss, tries: made.miss === "stopped" ? 0 : 1, of: "plan", settled: made.miss === "stopped" } : null, planNames: namesUsed(result.dataset.columns, made.plan), ...also, planFrom: also.overrides ?? s.overrides }),
         label,
       ),
     [change, purpose],
@@ -361,9 +386,64 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       const made = await makePlan({ ...study, plan: null, answers: {} }, result);
       if (!still()) return;
       takePlan(made, result, "Made the plan");
-      const { coded, questions } = toConfirm(made.plan, result, { codes: study.codes, answers: {} });
+      if (mustChoose(made)) return go("plan");
       setNews("The plan is ready.");
-      go(coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(made.plan, impossibleValues(result)).length > 0 ? "confirm" : "plan");
+      go(asksFirst(made.plan, result, { codes: study.codes, answers: {} }) ? "confirm" : "plan");
+    });
+  };
+  /** A full plan that did not come is never passed over: the person says how to go on. */
+  const mustChoose = (made: MadePlan) => {
+    const waits = made.miss !== undefined && made.miss !== "stopped";
+    if (waits) setNews("The full plan did not come. Please choose how to go on.");
+    return waits;
+  };
+  /** To the questions if there are any, else to the plan, or straight on to the chapter. */
+  const goOn = async (from: Study, still: () => boolean, ask = true) => {
+    if (!from.plan) return;
+    if (ask && asksFirst(from.plan, await clean(from.overrides), from)) return go("confirm");
+    if (!onward.current) return go("plan");
+    onward.current = false;
+    await runAll(from, from.plan, from.planTables, still);
+  };
+  const goOnWithout = () => {
+    const miss = study.planMiss;
+    if (!miss) return;
+    const settled: Study = { ...study, planMiss: { ...miss, settled: true } };
+    change({ planMiss: settled.planMiss }, miss.of === "plan" ? "Went on with the simple plan" : "Went on with the plan from before");
+    void work("plan", { what: "clean", text: "Going on" }, (still) => goOn(settled, still, miss.of === "plan"));
+  };
+  /** Asks for the full plan again. Answers go with it; what was changed by hand is put into the plan that comes. */
+  const retryPlan = () => {
+    const { plan: simple, planMiss: miss } = study;
+    if (!simple || !miss) return;
+    if (miss.of === "answers") return matchPlan("plan");
+    if (mustLook()) return;
+    void work("plan", { what: "plan", text: "Asking for the full plan again", again: true }, async (still) => {
+      const [before, after] = [await clean(study.planFrom), await clean(study.overrides)];
+      const asked = toConfirm(simple, after, study);
+      // Only what the person has said goes along, not what the simple plan assumed.
+      const said = asked.questions.filter((q) => ![undefined, NOT_ANSWERED].includes(study.answers[q.id]));
+      const made = await makePlan({ ...study, plan: null, leftOut: [] }, after, givenAnswers(study, said, asked.coded, asked.must));
+      if (!still()) return;
+      if (made.miss) {
+        const tries = miss.tries + (made.miss === "stopped" ? 0 : 1);
+        const now: PlanMiss = { ...miss, reason: made.miss === "stopped" ? miss.reason : made.miss, tries, settled: made.miss === "stopped" || miss.settled || tries >= TRIES };
+        change({ planMiss: now }, "Asked for the full plan again");
+        setNews(`${missTitle(now)}. ${missText(now, study)}`);
+        return miss.settled ? go("plan") : goOn({ ...study, planMiss: now }, still);
+      }
+      const mine = renameInBasicPlan(study, simple, before.dataset, after.dataset);
+      const { plan: whole, kept, leftOut } = keepEdits(answeredBasicPlan(study, after.dataset), mine, made.plan);
+      const answers = answersToKeep(study.answers, asked.questions, whole.questions);
+      const full: MadePlan = {
+        ...made,
+        plan: whole,
+        leftOut: [...made.leftOut, ...leftOut],
+        warnings: [...(kept.length > 0 ? [`Kept from the simple plan, as you had made ${kept.length === 1 ? "it" : "them"}: ${kept.map((t) => `“${t}”`).join(", ")}.`] : []), ...made.warnings],
+      };
+      takePlan(full, after, "Made the full plan", { answers });
+      setNews("The full plan is ready. What you had answered and changed is kept.");
+      await goOn({ ...study, plan: whole, planSource: made.source, planTables: made.tables, leftOut: full.leftOut, answers }, still);
     });
   };
   const useBasicPlan = () => planner.current?.abort();
@@ -378,9 +458,11 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     }, textOf(from));
     if (!still()) return;
     const unsettled = openRoles(plan, from.answers);
-    const first = [...gapsToSay(from.leftOut, plan), ...(unsettled ? [unsettled.text] : []), ...(samePatient || copies ? [REPEATS_WARNING] : []), ...tablesWarning(from.tables, followed, plan)];
+    const simple = from.planSource === "auto" ? { methods: from.methods.trim() !== "" } : null;
+    const missed = from.planMiss;
+    const first = [...(missed && missed.reason !== "stopped" ? [`${missTitle(missed)}. ${missText(missed, from)}`] : simple ? [`${SIMPLE}. ${simple.methods ? "The Methods were not followed." : "No Methods were given, so none were followed."}`] : []), ...gapsToSay(from.leftOut, plan), ...(unsettled ? [unsettled.text] : []), ...(samePatient || copies ? [REPEATS_WARNING] : []), ...chapterCautions(plan, sheet.dataset), ...tablesWarning(from.tables, followed, plan)];
     const run = first.length > 0 ? { ...made, chapter: { ...made.chapter, warnings: [...first, ...made.chapter.warnings] } } : made;
-    setFinished({ key: runKey({ ...from, plan }), run, plan, open, impossible: impossibleIn(plan, impossibleValues(sheet)), blanks, cleaning: cleaningForPolish(sheet) });
+    setFinished({ key: runKey({ ...from, plan }), run, plan, open, impossible: impossibleIn(plan, impossibleValues(sheet)), blanks, simple, rowsOut: patientsOut(sheet), cleaning: cleaningForPolish(sheet) });
     setNews("Your chapter is ready.");
     go("chapter");
   };
@@ -391,23 +473,22 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const straightThrough = () => {
     if (mustLook()) return;
     void work("upload", { what: "plan", text: planText }, async (still) => {
-      let from: Study = madeForOther ? { ...study, plan: null, leftOut: [], answers: {} } : study;
-      let followed = study.planTables;
+      let from: Study = madeForOther ? { ...study, ...NO_PLAN } : study;
       if (!from.plan) {
         const result = await clean(study.overrides);
         const made = await makePlan(from, result);
         if (!still()) return;
         takePlan(made, result, "Made the plan");
-        from = { ...from, plan: made.plan, leftOut: made.leftOut };
-        followed = made.tables;
-        const { coded, questions } = toConfirm(made.plan, result, from);
-        if (made.source !== "sample" && (coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(made.plan, impossibleValues(result)).length > 0)) {
-          onward.current = true;
+        from = { ...from, plan: made.plan, planSource: made.source, leftOut: made.leftOut, planTables: made.tables, planMiss: null };
+        onward.current = made.source !== "sample";
+        if (mustChoose(made)) return go("plan");
+        if (onward.current && asksFirst(made.plan, result, from)) {
           setNews("One thing first: please check the answers on this page.");
           return go("confirm");
         }
+        onward.current = false;
       }
-      if (from.plan) await runAll(from, from.plan, followed, still);
+      if (from.plan) await runAll(from, from.plan, from.planTables, still);
     });
   };
 
@@ -435,20 +516,24 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       let plan = first;
       let followed = study.planTables;
       let leftOut = study.leftOut;
+      let planMiss: PlanMiss | null = study.planSource === "auto" ? study.planMiss : null;
       const kept = { overrides: now.overrides, codes: now.codes, answers: study.answers };
       if (asksPlanner && (renamed || answered)) {
         const made = await makePlan({ ...now, plan: { ...first, questions: [...asked.questions.filter((q) => !first.questions.some((f) => f.id === q.id)), ...first.questions] } }, after, given);
         if (!still()) return;
-        const failed = made.source === "auto";
+        const failed = made.miss !== undefined;
+        const prior = study.planMiss?.of === "answers" ? study.planMiss.tries : 0;
+        const tries = prior + (made.miss === "stopped" ? 0 : 1);
+        planMiss = made.miss ? { reason: made.miss, tries, of: "answers", settled: made.miss === "stopped" || tries >= TRIES } : null;
         plan = failed ? obeyed(renameHeadings(first, before.dataset, after.dataset)) : made.plan;
         if (!failed) [followed, leftOut] = [made.tables, made.leftOut];
         takePlan(
           failed
-            ? { plan, source: study.planSource ?? "model", warnings: ["This is still the first plan: it could not be changed to match your answers just now. Check each analysis against them, or try again."], tables: study.planTables, tablesSent: study.tablesSent, leftOut }
+            ? { plan, source: study.planSource ?? "model", warnings: study.planWarnings, tables: study.planTables, tablesSent: study.tablesSent, leftOut }
             : made,
           after,
           "Changed the plan to match your answers",
-          failed ? { ...kept, planNames: study.planNames } : kept,
+          failed ? { ...kept, planNames: study.planNames, planMiss } : kept,
         );
       } else {
         if (renamed) plan = study.planSource === "auto" ? renameInBasicPlan(now, first, before.dataset, after.dataset) : renameHeadings(first, before.dataset, after.dataset);
@@ -456,11 +541,11 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
         if (answered && study.planSource !== "auto") plan = obeyed(plan);
         // Without a planner nobody can rewrite the sample's plan, so say what is left to do.
         const byHand = answered && study.planSource !== "auto" ? { planWarnings: ["The plan was not changed to match your answers. Check each analysis against them, and change any that no longer fits."] } : {};
-        change({ ...kept, ...byHand, plan, planFrom: now.overrides, planNames: namesUsed(after.dataset.columns, plan) }, "Used your answers");
+        change({ ...kept, ...byHand, planMiss, plan, planFrom: now.overrides, planNames: namesUsed(after.dataset.columns, plan) }, "Used your answers");
       }
-      if (!onward.current) return go("plan");
-      onward.current = false;
-      await runAll({ ...now, plan, leftOut }, plan, followed, still);
+      if (planMiss?.of === "answers") setNews(`${missTitle(planMiss)}. ${missText(planMiss, now)}`);
+      if (planMiss && !planMiss.settled) return go("plan");
+      await goOn({ ...now, plan, planTables: followed, leftOut, planMiss }, still, false);
     });
   };
 
@@ -478,7 +563,9 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
         // Naming every code says what it means; turning the order round does not.
         if (id in codes || result?.unexplainedCodes.includes(id)) codes[id] = codes[id] === true || (typed && !levels.some(isUnnamed));
       }
+      // Rows that leave or join the headings give the columns other names, so a plan made before no longer fits.
       return {
+        ...(s.plan && changesHeadings(correction, result, s.overrides) ? NO_PLAN : {}),
         codes,
         overrides: addCorrection(s.overrides, correction),
         ...(correction.type === "undo" && fix ? { undone: [...undone, fix] } : {}),
@@ -490,17 +577,19 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       // Joining the visits gives other columns, so a plan made before no longer fits.
       const other = question.id === QUESTION.visits && s.plan !== null && s.overrides.answers?.[question.id] !== answer;
       return {
-        ...(other ? { plan: null, planSource: null, planWarnings: [], leftOut: [], answers: {} } : {}),
+        ...(other ? NO_PLAN : {}),
         asked: s.asked.some((q) => q.id === question.id) ? s.asked : [...s.asked, question],
         overrides: { ...s.overrides, answers: { ...s.overrides.answers, [question.id]: answer } },
       };
     }, "Answered a question about the sheet");
-  const chooseSheet = (sheet: string) => change({ overrides: { sheet }, undone: [], asked: [], plan: null, planSource: null, planWarnings: [], leftOut: [], answers: {}, codes: {} }, `Chose the sheet "${sheet}"`);
+  const chooseSheet = (sheet: string) => change({ overrides: { sheet }, undone: [], asked: [], ...NO_PLAN, codes: {} }, `Chose the sheet "${sheet}"`);
 
   const answerPlan = (id: string, answer: string, typing?: string) =>
     change(
       (s) => ({
         answers: { ...s.answers, [id]: answer },
+        // Another answer is another request.
+        ...(s.planMiss?.of === "answers" ? { planMiss: null } : {}),
         ...(s.planSource === "auto" && s.plan && result ? { plan: answerBasicPlan(s, s.plan, result.dataset, id, answer) } : {}),
       }),
       "Answered a question about the plan",
@@ -530,10 +619,13 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const outOfStep = plan !== null && result !== null && (namesUsed(result.dataset.columns, plan) !== study.planNames || (study.planSource !== "auto" && adapters.callPlanner !== null && isAnswered(study, { questions, must })));
   const key = runKey(study);
   const stale = !saved && finished !== null && finished.key !== key;
-  const wording = finished && study.wording?.key === finished.key ? study.wording.paragraphs : null;
+  const wording = finished && study.wording?.key === finished.key ? study.wording.paragraphs : NO_WORDING;
   // Saying what a blank means changes no number, so the mark goes as soon as it is said.
   const blanksNow = finished?.key === key ? blanks : finished?.blanks;
-  const chapter = useMemo(() => (saved ? saved.chapter : finished ? markProvisional(withWording(finished.run.chapter, wording), finished.run.outputs, finished.plan, finished.open, finished.impossible, blanksNow) : null), [saved, finished, wording, blanksNow]);
+  const sheetNow = finished?.key === key ? result : null;
+  const rowsOut = useMemo(() => (sheetNow ? patientsOut(sheetNow) : (finished?.rowsOut ?? [])), [finished, sheetNow]);
+  const toCheck = (sheetNow?.changes ?? finished?.cleaning ?? []).filter((c) => c.needsReview).length;
+  const chapter = useMemo(() => (saved ? saved.chapter : finished ? withMarks(finished, wording, blanksNow, rowsOut, toCheck) : null), [saved, finished, wording, blanksNow, rowsOut, toCheck]);
   const outputs = saved?.outputs ?? finished?.run.outputs ?? null;
   const savedColumns = useMemo(() => new Map([...(saved?.profile.columns ?? []), ...(saved?.plan.derivations ?? [])].map((c) => [c.id, c.label])), [saved]);
   const nameOfColumn = useCallback((id: string) => savedColumns.get(id) ?? labelOf(columns, id), [columns, savedColumns]);
@@ -542,11 +634,11 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   const smooth = () =>
     void work("chapter", { what: "words", text: "Smoothing the wording" }, async (still) => {
       if (!finished || !polish) return;
-      const paragraphs = finished.run.chapter.blocks.flatMap((b) => (b.type === "paragraph" ? [b.text] : []));
+      const paragraphs = sectionParagraphs(finished.run.chapter);
       planner.current = new AbortController();
       const better = await polish(paragraphs, outputsForPolish(finished.run.outputs), finished.cleaning, planner.current.signal);
       if (!still()) return;
-      change({ wording: { key: finished.key, paragraphs: better.map((p) => p.text) } }, "Smoothed the wording");
+      change({ wording: { key: finished.key, paragraphs: better.map((p, i) => ({ from: paragraphs[i], to: p.text })) } }, "Smoothed the wording");
       setNews(`${plural(better.filter((p) => p.changed).length, "paragraph")} improved.`);
     });
 
@@ -613,6 +705,8 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   ];
   // Undo can take away what a step shows; fall back to the last step that still stands.
   const allowed = steps.find((s) => s.id === step)?.open ? step : ((["chapter", "plan", "confirm", "clean", "upload"] as const).find((id) => steps.find((s) => s.id === id)?.open) ?? "upload");
+  const miss = study.planMiss;
+  const choosing = miss !== null && !miss.settled && (allowed === "plan" || (allowed === "confirm" && miss.of === "plan"));
   const troubleAt = (id: StepId) => (problem?.step === id ? problem.problem : null);
   const text = busy?.text ?? null;
 
@@ -659,7 +753,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
           </p>
           {busy.what === "plan" && adapters.callPlanner && (
             <Button small onClick={useBasicPlan}>
-              {busy.again ? "Keep the first plan" : "Use a basic plan now"}
+              {!busy.again ? "Use a simple plan now" : study.planSource === "auto" ? "Keep the simple plan" : "Keep the first plan"}
             </Button>
           )}
         </div>
@@ -689,7 +783,9 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
         {allowed === "clean" && result && (
           <CleanStep study={study} cleaned={result} busy={text} problem={troubleAt("clean")?.message ?? null} onCorrect={correct} onAnswer={answerSheet} onNext={() => toPlan()} />
         )}
-        {allowed === "confirm" && plan && (
+        {choosing && miss && <PlanChoice miss={miss} study={study} busy={busy !== null} onRetry={retryPlan} onGoOn={goOnWithout} />}
+        {!choosing && allowed === "confirm" && miss?.of === "plan" && miss.tries >= TRIES && <MissNotice miss={miss} study={study} busy={busy !== null} />}
+        {!choosing && allowed === "confirm" && plan && (
           <ConfirmStep
             coded={coded}
             questions={questions}
@@ -706,7 +802,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             onCorrect={correct}
           />
         )}
-        {allowed === "plan" && plan && context && profile && (
+        {!choosing && allowed === "plan" && plan && context && profile && (
           <PlanStep
             study={study}
             plan={plan}
@@ -728,6 +824,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             tablesText={tablesText}
             madeForOther={madeForOther}
             onNewPlan={() => newPlan("plan")}
+            onRetry={retryPlan}
             outOfStep={outOfStep}
             onConfirm={() => go("confirm")}
             onReplan={() => matchPlan("plan")}
@@ -744,6 +841,8 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             unconfirmed={saved ? [] : openCodes.map((c) => c.label)}
             impossible={saved ? [] : impossible}
             blanks={saved ? [] : blanks}
+            rowsOut={saved ? [] : rowsOut}
+            onRows={() => go("clean")}
             onDecide={() => {
               onward.current = true;
               go("confirm");

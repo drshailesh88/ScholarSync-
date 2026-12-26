@@ -2,7 +2,7 @@
 import type { ResultFigure, StatResult } from "../types";
 import { rocModel } from "../run/rocModels";
 import { backwardOf, columnOf, eventLabel, groupHeading, isYesNo, labelWithUnit, levelsOf, mainFirst, numbersOf, okResult, predictorsOf, selectionOf, TOO_CERTAIN, trendKey, type Finished, type SpecOf } from "../run/context";
-import { coded, correlationPairs, pairKey } from "../run/measures";
+import { coded, correlationPairs, isTwoWay, pairKey } from "../run/measures";
 import { splitRows, summaryDetails } from "../run/summaries";
 import { linearRegression } from "../stats/regression";
 import { barChart, blandAltman, boxPlot, forestPlot, histogram, kaplanMeier, lineOverTime, rocCurve, scatter, type ForestRow } from "./figures";
@@ -229,7 +229,7 @@ export function pairedFigures({ spec, data, results }: Finished<SpecOf<"paired">
 }
 
 export function correlationFigures({ spec, data, results, primary }: Finished<SpecOf<"correlation">>): ResultFigure[] {
-  const pairs = correlationPairs(spec).flatMap(([x, y]) => { const r = okResult(results, pairKey(x, y)); return r ? [{ x, y, r }] : []; });
+  const pairs = correlationPairs(spec).flatMap(([x, y]) => { const r = okResult(results, pairKey(x, y)); return r && ![x, y].some((id) => isTwoWay(data, columnOf(data, id))) ? [{ x, y, r }] : []; });   // points on two lines show nothing
   const main = (p: (typeof pairs)[number]): boolean => p.x === primary || p.y === primary;
   const chosen = [...pairs.filter(main), ...pairs.filter((p) => !main(p))].slice(0, MAX_FIGURES);
   return chosen.map(({ x, y, r }) => {

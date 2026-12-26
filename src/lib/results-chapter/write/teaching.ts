@@ -192,7 +192,7 @@ function readText(output: AnalysisOutput, lessons: Lesson[], users: Map<Lesson, 
     const example = [...list].sort((a, b) => rank(b) - rank(a) || (a.result.p ?? 2) - (b.result.p ?? 2))[0];
     // The meaning of a P value is explained once, then only the verdict is given.
     if (example) out.push(explain(example.result, about(output, example.key, data), direction).replace(LONG, (said) => (out.some((t) => LONG.test(t)) ? (said.startsWith("If") ? "It is statistically significant." : "It is not statistically significant.") : said)));
-    out.push(lesson.caution);
+    out.push(output.figures.length ? lesson.caution : lesson.caution.replace(" Look at the scatter plot.", ""));
   }
   return [...new Set(out)].filter(Boolean).join(" ");
 }

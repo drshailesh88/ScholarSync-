@@ -106,8 +106,8 @@ export function labelWithUnit(c: Column): string {
   return `${c.label} (${c.unit})`;
 }
 
-const YES = /^(yes|y|present|positive|\+|\+ve|true|done|abnormal|event|died|dead|death)$/i;
-const NO = /^(no|n|absent|negative|-|-ve|false|not done|normal|no event|none|nil|alive|survived)$/i;
+export const YES = /^(yes|y|present|positive|\+|\+ve|true|done|abnormal|event|died|dead|death)$/i;
+export const NO = /^(no|n|absent|negative|-|-ve|false|not done|normal|no event|none|nil|alive|survived)$/i;
 const PLAIN_YES = /^(yes|y|present|positive|\+|\+ve|true|done)$/i;
 const PLAIN_NO = /^(no|n|absent|negative|-|-ve|false|not done|nil)$/i;
 /** The level that can only mean "yes", whichever of the two comes first; undefined when it would be a guess. */

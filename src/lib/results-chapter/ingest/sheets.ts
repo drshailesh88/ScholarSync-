@@ -1,11 +1,11 @@
 /** Choosing the patient sheet, and putting together sheets that belong together. */
 import type { Cell } from "../types";
 import { collectKeys, parseKey, type Key, type NamedKey } from "./legend";
-import { readTable, type KeepRow, type Table, type TableColumn, type TableRow } from "./layout";
+import { readTable, type KeepRow, type LeftRow, type RowWords, type Table, type TableColumn, type TableRow } from "./layout";
 import { headingWords, yesNo, sexWord, isSexHeading, isGroupHeading } from "./lexicon";
 import { IngestError, type ReadWorkbook } from "./meta";
 import type { Recorder } from "./recorder";
-import { cellText, count, list, squash } from "./text";
+import { cellText, count, list, ranges, squash } from "./text";
 import { isMissingText } from "./values";
 
 const PATIENT_SHEET = /master|chart|data|raw|patient|cases?|subject|participant|respon/i;
@@ -131,6 +131,8 @@ function stack(main: Table, more: Table[]): Table {
     columns: [...columns, sheet],
     rows: rows.map((r) => ({ ...r, cells: [...columns.map((_, i) => r.cells[i] ?? null), r.sheet.trim()] })),
     outside: [...main.outside, ...more.flatMap((t) => t.outside)],
+    headingRows: [main, ...more].flatMap((t) => t.headingRows),
+    left: [main, ...more].flatMap((t) => t.left),
     log: [main, ...more].flatMap((t) => t.log.map((n) => ({ ...n, reason: `${n.reason.replace(/\.$/, "")} (sheet "${t.sheet}").` }))),
   };
 }
@@ -163,12 +165,20 @@ function findLink(main: Table, other: Table): Link | null {
   return best;
 }
 
-function join(main: Table, other: Table, link: Link): Table {
+function join(main: Table, other: Table, link: Link, notPatients?: ReadonlySet<number>): Table {
   const known = new Set(main.columns.map(nameOf));
   const extra = other.columns.map((_, i) => i).filter((i) => i !== link.theirs && !known.has(nameOf(other.columns[i])));
   const by = new Map(other.rows.map((r) => [cellText(r.cells[link.theirs]), r]));
+  const mine = new Set(main.rows.map((r) => cellText(r.cells[link.mine])));
+  // Patients whom the main sheet does not have.
+  const extraRows = other.rows.filter((r) => !mine.has(cellText(r.cells[link.theirs])));
+  const reason = extraRows.length === 0 ? "" : `${extraRows.length > 1 ? "Rows" : "Row"} ${ranges(extraRows.map((r) => r.row + 1))} of sheet "${other.sheet}" ${extraRows.length > 1 ? "were" : "was"} left out, because "${main.sheet}" has no patient with ${extraRows.length > 1 ? "those numbers" : "that number"} (${list(extraRows.map((r) => cellText(r.cells[link.theirs]) || "blank"), 6)}).`;
+  const missing = extraRows.map((r): LeftRow => ({ sheet: other.sheet, row: r.row, cells: r.cells, likePatient: !notPatients?.has(r.row), rule: "not_in_main_sheet", reason }));
   return {
     ...main,
+    headingRows: [...main.headingRows, ...other.headingRows],
+    left: [...main.left, ...other.left, ...missing],
+    log: [...main.log, ...(missing.length > 0 ? [{ row: null, rule: "not_in_main_sheet", before: null, needsReview: missing.some((m) => m.likePatient), reason }] : [])],
     columns: [...main.columns, ...extra.map((i) => ({ ...other.columns[i], index: -1 }))],
     rows: main.rows.map((r) => {
       const o = by.get(cellText(r.cells[link.mine]));
@@ -184,8 +194,8 @@ export interface Chosen {
   used: string[];
 }
 
-export function chooseTable(book: ReadWorkbook, wanted: string | undefined, rec: Recorder, keep: KeepRow): Chosen {
-  const tables = book.sheets.map((s) => readTable(s, keep)).filter((t): t is Table => t !== null);
+export function chooseTable(book: ReadWorkbook, wanted: string | undefined, rec: Recorder, keep: KeepRow, said: (sheet: string) => RowWords): Chosen {
+  const tables = book.sheets.map((s) => readTable(s, keep, said(s.name))).filter((t): t is Table => t !== null);
   if (tables.length === 0) throw new IngestError("empty", "No table of patients was found in this file. Each patient should be one row, with headings in the row above.");
   const ranked = tables.map((t) => ({ t, w: weight(t, tables) })).sort((a, b) => b.w - a.w);
   const names = ranked.map((r) => r.t.sheet);
@@ -225,7 +235,7 @@ export function chooseTable(book: ReadWorkbook, wanted: string | undefined, rec:
         serial.push(r.t.sheet);
         continue;
       }
-      table = join(table, r.t, link);
+      table = join(table, r.t, link, said(r.t.sheet).notPatients);
       used.push(r.t.sheet);
       table.log.push({ row: null, rule: "sheets_joined", before: null, needsReview: true, reason: `The columns of sheet "${r.t.sheet}" were added by matching "${table.columns[link.mine].label}" in both sheets.` });
     }

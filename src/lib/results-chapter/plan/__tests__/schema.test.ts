@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AnalysisSpec, Dataset, Derivation } from "../../types";
 import { parsePlan, reviewPlan, validatePlan } from "../schema";
-import { cohort, plan } from "./fixtures";
+import { asProfile, cohort, plan } from "./fixtures";
 
 const base = { id: "a", title: "t" };
 const check = (spec: AnalysisSpec, derivations: Derivation[] = []) => validatePlan(plan([spec], derivations), cohort);
@@ -142,6 +142,28 @@ it("reads a Dataset directly", () => {
   };
   const spec: AnalysisSpec = { ...base, type: "compare_groups", group: "arm", variables: ["score"] };
   expect(validatePlan(plan([spec]), dataset).join()).toMatch(/fewer than two groups/);
+});
+
+describe("a category that does not exist", () => {
+  const named = (...values: string[]) => values.map((value) => ({ value, label: value }));
+  const use = (id: string): AnalysisSpec => ({ ...base, type: "describe", variables: [id] });
+  it("is refused as a level of a column that hands on the recorded categories", () => {
+    const arm = derived("arm", "nominal", 'if(age > 80, NA, treatment_group)', named("A", "C"));
+    expect(check(use("arm"), [arm]).join()).toMatch(/level "C" is listed, but the expression never gives it\. It gives "A", "B"/);
+    expect(check(use("arm"), [{ ...arm, levels: named("A", "B") }])).toEqual([]);
+  });
+  it("is refused among the patients whose values give a cut-off", () => {
+    const cut = (value: string): Derivation => ({ ...derived("old", "binary", "age"), cut: { at: "median", among: [{ columnId: "sex", op: "==", value }] } });
+    expect(check(use("old"), [cut("Female")]).join()).toMatch(/"sex" has no level "Female"/);
+    expect(check(use("old"), [cut("F")])).toEqual([]);
+  });
+  it("is not claimed when the profile leaves rare categories out", () => {
+    const profile = asProfile(cohort);
+    const rare = { ...profile, columns: profile.columns.map((c) => (c.id === "site" ? { ...c, hiddenLevels: { levels: 1, patients: 2 } } : c)) };
+    const site = { ...derived("place", "nominal", "site"), levels: [1, 2, 3, 4].map((value) => ({ value, label: `Site ${value}` })) };
+    expect(validatePlan(plan([use("place")], [site]), rare)).toEqual([]);
+    expect(validatePlan(plan([use("place")], [site]), profile).join()).toMatch(/level "4"/);
+  });
 });
 
 describe("parsePlan", () => {

@@ -7,12 +7,13 @@ import { mixedModelWide } from "../stats/mixed";
 import { cochranQ, friedman, mcnemar, pairedT, pairwisePaired, rmAnova, wilcoxonSignedRank } from "../stats/paired";
 import { refuse } from "../stats/support";
 import type { Column, Dataset, Level, Row, StatResult } from "../types";
-import { listText } from "../write/format";
+import { inSentence, listText } from "../write/format";
 import { withAlternatives, withExactness } from "./alternatives";
 import { checkNormality, type NormalityCheck, RULES } from "./choose";
 import { columnOf, isCategorical, isScore, levelOfRow, levelsOf, type KeyedResult, type SpecOf } from "./context";
 import { isNumeric, runCompare } from "./groups";
 import { unique } from "./models";
+import { directions, higherLevel, inFirstOrder, matchByCode, sameNames, type CodeMatch } from "./order";
 import { isBlank, matchLevel } from "./prepare";
 import { allRows, categorySummary, numericSummary, splitRows, type GroupOfRows } from "./summaries";
 
@@ -31,14 +32,21 @@ const transpose = <T,>(columns: T[][]): T[][] => (columns[0] ?? []).map((_, i) =
 export const CHANGE = "change_score";
 type PairedKind = "number" | "ranks" | "yes_no" | "categories";
 
+const sameCategories = (data: Dataset, ids: readonly string[]): boolean => {
+  const [first, ...others] = ids.map((id) => levelsOf(data, columnOf(data, id)));
+  return others.every((l) => sameNames(first, l));
+};
+/** How two-category columns with other names for the same codes were matched; null when the names agree, or do not match by code either. */
+export const codeMatch = (data: Dataset, ids: readonly string[]): CodeMatch | null =>
+  (ids.some((id) => isNumeric(columnOf(data, id))) || sameCategories(data, ids) ? null : matchByCode(data, ids));
+
 export function pairedKind(data: Dataset, ids: readonly string[]): PairedKind {
   const columns = ids.map((id) => columnOf(data, id));
   const odd = columns.find((c) => c.kind === "date" || c.kind === "id" || c.kind === "text");
   if (odd) throw new Error(`"${odd.label}" is not a measurement or a category, so it cannot be compared over time.`);
   if (columns.every(isNumeric)) return "number";
   if (columns.some(isNumeric)) throw new Error("Some of the repeated columns are numbers and others are categories, so they cannot be compared with each other.");
-  const names = columns.map((c) => levelsOf(data, c).map((l) => l.label.trim().toLowerCase()).join("|"));
-  if (new Set(names).size > 1) throw new Error("The repeated columns do not use the same categories. Recode them alike first.");
+  if (codeMatch(data, ids) === null && !sameCategories(data, ids)) throw new Error("The repeated columns do not use the same categories. Recode them alike first.");
   if (levelsOf(data, columns[0]).length === 2) return "yes_no";
   return columns.every((c) => c.kind === "ordinal") ? "ranks" : "categories";
 }
@@ -49,10 +57,13 @@ export function completeRowsOf(data: Dataset, ids: readonly string[], rows: read
   return rows.filter((_, i) => values.every((v) => v[i] !== null));
 }
 
-export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] {
+export function runPaired(spec: SpecOf<"paired">, raw: Dataset): KeyedResult[] {
   const ids = unique(spec.measures);
   if (ids.length < 2) throw new Error("A before-after comparison needs at least two measurements of the same patients.");
-  const kind = pairedKind(data, ids);
+  const kind = pairedKind(raw, ids);
+  const match = codeMatch(raw, ids);
+  const data = match ? inFirstOrder(raw, ids) : raw;
+  const matched = (r: StatResult): StatResult => (match ? { ...r, choices: [...r.choices, match.note], warnings: match.sure ? r.warnings : [...r.warnings, `${match.note} Check that each code means the same in ${ids.length === 2 ? "both" : "all of them"}.`] } : r);
   const columns = ids.map((id) => columnOf(data, id));
   const labels = columns.map((c) => c.label);
   const group = spec.group ? columnOf(data, spec.group) : null;
@@ -91,7 +102,7 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
     if (kind === "yes_no" || kind === "categories") {
       if (ids.length > 2) {
         if (kind === "categories") return refuse("cochran_q", "Cochran's Q test", g.rows.length, "Unordered categories with more than two values cannot be compared over three or more occasions here. Combine them into yes and no.");
-        return withFirst(cochranQ(values.map((c) => c.map((v) => (v === null ? null : v - 1))), { labels }), [named === "cochran_q" ? "test named in the plan" : "chosen because the same yes/no measure was recorded on three or more occasions"]);
+        return withFirst(matched(cochranQ(values.map((c) => c.map((v) => (v === null ? null : v - 1))), { labels })), [named === "cochran_q" ? "test named in the plan" : "chosen because the same yes/no measure was recorded on three or more occasions"]);
       }
       const levels = levelsOf(data, columns[0]);
       const table = levels.map((_, i) => levels.map((__, j) => first.filter((v, r) => v === i + 1 && second[r] === j + 1).length));
@@ -99,7 +110,7 @@ export function runPaired(spec: SpecOf<"paired">, data: Dataset): KeyedResult[] 
       const changed = table[0][1] + table[1][0];
       const exact = named === "mcnemar_exact" || (named !== "mcnemar" && changed < RULES.MCNEMAR_EXACT);
       const why = named === "mcnemar" || named === "mcnemar_exact" ? "test named in the plan" : exact ? `exact version chosen because only ${changed} patients changed` : `chosen because the same yes/no measure was recorded twice and ${changed} patients changed`;
-      return withFirst(mcnemar(table, { variant: exact ? "exact" : "corrected", levels: levels.map((l) => l.label) }), [why]);
+      return withFirst(matched(mcnemar(table, { variant: exact ? "exact" : "corrected", levels: levels.map((l) => l.label) })), [why]);
     }
     const checks = shape && !score ? [shape.check] : [];
     if (ids.length === 2 && named !== "rm_anova" && named !== "friedman") {
@@ -190,6 +201,13 @@ export const pairKey = (x: string, y: string): string => `${x}__${y}`;
 /** The key of a correlation inside the i-th group (from 0) of `by`. */
 export const groupKey = (key: string, i: number): string => `${key}__in_g${i + 1}`;
 
+/** Two categories without a stated order, of which one is clearly the higher ("Yes", "High"). */
+export const isTwoWay = (data: Dataset, c: Column): boolean => isCategorical(c) && c.kind !== "ordinal" && !isNumeric(c) && higherLevel(data, c) !== undefined;
+/** True when the higher of the two categories stands first in the column's list. */
+export const highFirst = (data: Dataset, c: Column): boolean => isTwoWay(data, c) && levelsOf(data, c).indexOf(higherLevel(data, c) as Level) === 0;
+/** As `coded`, with the higher of two categories always the larger number. */
+export const scored = (data: Dataset, c: Column, rows: readonly Row[]): (number | null)[] => coded(data, c, rows).map((v) => (v !== null && highFirst(data, c) ? 3 - v : v));
+
 export function runCorrelation(spec: SpecOf<"correlation">, data: Dataset): KeyedResult[] {
   const pairs = correlationPairs(spec);
   if (!pairs.length) throw new Error("A correlation needs two different variables.");
@@ -200,26 +218,29 @@ export function runCorrelation(spec: SpecOf<"correlation">, data: Dataset): Keye
   if (groups.length > 12) throw new Error(`"${by?.label}" has ${groups.length} categories. Combine them into a few groups first.`);
   return pairs.flatMap(([x, y]): KeyedResult[] => {
     const columns = [columnOf(data, x), columnOf(data, y)];
-    const bad = columns.find((c) => !isNumeric(c) && c.kind !== "ordinal");
+    const bad = columns.find((c) => !isNumeric(c) && c.kind !== "ordinal" && !isTwoWay(data, c));
     const key = pairKey(x, y);
     const label = `${columns[0].label} and ${columns[1].label}`;
     if (bad) return [{ key, result: refuse("correlation", label, 0, `"${bad.label}" is not a measurement or an ordered scale, so it cannot be correlated. Compare groups instead.`) }];
-    const table = complete(transpose(columns.map((c) => coded(data, c, data.rows))));
+    const table = complete(transpose(columns.map((c) => scored(data, c, data.rows))));
     const [a, b] = [0, 1].map((j) => table.map((r) => r[j]));
     const measured = columns.every((c) => c.kind === "continuous");
+    const twoWay = columns.filter((c) => isTwoWay(data, c));
     const shape = checkNormality(columns.map((c, j) => ({ label: c.label, values: j === 0 ? a : b })), "Roughly normal values of both variables");
     const auto = !spec.method || spec.method === "auto";
     const method = !auto && spec.method ? spec.method : measured && shape.normal ? "pearson" : "spearman";
     const why = !auto ? "method named in the plan"
+      : twoWay.length ? "chosen because at least one variable has only two categories"
       : !measured ? "chosen because at least one variable is an ordered scale"
         : shape.normal ? "chosen because both variables were roughly normally distributed" : "chosen because at least one variable was not normally distributed";
+    const said = [...directions(data, twoWay, (list) => listText(list.map((c) => inSentence(c.label)))), ...(twoWay.length === 2 && method === "spearman" ? ["between two variables with two categories, Spearman's rho is the phi coefficient"] : [])];
     const run = (p: number[], q: number[]): StatResult => (method === "pearson" ? pearson(p, q) : method === "kendall" ? kendall(p, q) : spearman(p, q));
     const r = run(a, b);
     const missing = data.rows.length - table.length;
-    const whole: KeyedResult = { key, result: withFirst({ ...r, details: { ...r.details, missing } }, [why, ...(missing ? [`${missing} patients without both values left out`] : [])], measured ? [shape.check] : []) };
+    const whole: KeyedResult = { key, result: withFirst({ ...r, details: { ...r.details, missing } }, [why, ...said, ...(missing ? [`${missing} patients without both values left out`] : [])], measured ? [shape.check] : []) };
     // Inside each group the same coefficient is used, so that the groups can be read side by side.
     return [whole, ...groups.map((g, i): KeyedResult => {
-      const inside = complete(transpose(columns.map((c) => coded(data, c, g.rows))));
+      const inside = complete(transpose(columns.map((c) => scored(data, c, g.rows))));
       const part = run(inside.map((row) => row[0]), inside.map((row) => row[1]));
       return { key: groupKey(key, i), result: withFirst({ ...part, details: { ...part.details, group: g.label, missing: g.rows.length - inside.length } }, [`within ${by?.label}: ${g.label}`, "same coefficient as for all patients together"]) };
     })];
@@ -244,6 +265,30 @@ export function ratings(data: Dataset, id: string, common: readonly Level[]): (n
   });
 }
 
+/** Why items, some read as numbers and some as categories, are not answers on one scale; null when they are. */
+function notOneScale(data: Dataset, columns: readonly Column[]): string | null {
+  const [numbers, categories] = [columns.filter(isNumeric), columns.filter((c) => !isNumeric(c))];
+  const bare = (l: Level): boolean => /^(code\s*)?-?[\d.]+$/i.test(l.label.trim());
+  for (const c of categories) {
+    const levels = levelsOf(data, c);
+    if (levels.some((l) => typeof l.value !== "number")) return `"${c.label}" is recorded in words (${listText(levels.slice(0, 4).map((l) => l.label))}${levels.length > 4 ? ", ..." : ""}). Give its answers numbers first.`;
+    if (c.kind === "nominal" && !levels.every(bare)) return `The codes of "${c.label}" stand for names (${listText(levels.slice(0, 4).map((l) => l.label))}${levels.length > 4 ? ", ..." : ""}), not for steps on a scale.`;
+  }
+  const codes = categories.flatMap((c) => levelsOf(data, c).map((l) => Number(l.value)));
+  const [low, high] = [Math.min(...codes), Math.max(...codes)];
+  const single = categories.find((c) => higherLevel(data, c) && !levelsOf(data, c).every(bare) && high - low > 1);
+  if (single) return `"${single.label}" is a yes/no answer, while the other items run from ${low} to ${high}.`;
+  for (const c of numbers) {
+    const own = coded(data, c, data.rows).filter((v): v is number => v !== null);
+    if (!own.length) continue;
+    if (own.some((v) => !Number.isInteger(v))) return `"${c.label}" is not in whole steps, as the other items are.`;
+    const [from, to] = [Math.min(...own), Math.max(...own)];
+    // An end of the scale that nobody chose in the other items may be missing from their lists.
+    if (from < low - 1 || to > high + 1) return `"${c.label}" runs from ${from} to ${to}, while the items read as categories run from ${low} to ${high}.`;
+  }
+  return null;
+}
+
 export function runAgreement(spec: SpecOf<"agreement">, data: Dataset): KeyedResult[] {
   const ids = unique(spec.raters);
   if (ids.length < 2) throw new Error("Agreement needs at least two raters or methods.");
@@ -252,8 +297,12 @@ export function runAgreement(spec: SpecOf<"agreement">, data: Dataset): KeyedRes
   const odd = columns.find((c) => c.kind === "date" || c.kind === "id" || c.kind === "text");
   if (odd) throw new Error(`"${odd.label}" is not a rating or a measurement.`);
   const numeric = columns.every(isNumeric);
-  if (!numeric && columns.some(isNumeric)) throw new Error("Some raters gave numbers and others categories, so they cannot be compared.");
   const named = spec.method && spec.method !== "auto" ? spec.method : undefined;
+  if (!numeric && columns.some(isNumeric)) {
+    if (named !== "cronbach") throw new Error("Some raters gave numbers and others categories, so they cannot be compared.");
+    const why = notOneScale(data, columns);
+    if (why) throw new Error(`Cronbach's alpha needs items on one scale of numbers. ${why}`);
+  }
   const values = () => columns.map((c) => (isNumeric(c) || levelsOf(data, c).some((l) => typeof l.value !== "number") ? coded(data, c, data.rows) : data.rows.map((r) => { const l = levelOfRow(levelsOf(data, c), r, c.id); return l ? Number(l.value) : null; })));
   const asked = "method named in the plan";
   const out: KeyedResult[] = [];

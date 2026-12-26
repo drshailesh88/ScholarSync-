@@ -1,8 +1,9 @@
 /** Tables for repeated measurements, correlation and agreement. */
 import type { Estimate, Interval, ResultTable, StatResult, TableCell } from "../types";
 import { columnOf, groupHeading, isYesNo, labelWithUnit, levelsOf, okResult, resultOf, type Finished, type SpecOf } from "../run/context";
-import { CHANGE, commonLevels, correlationPairs, pairKey } from "../run/measures";
+import { CHANGE, codeMatch, commonLevels, correlationPairs, isTwoWay, pairKey } from "../run/measures";
 import { alternativesNote } from "../run/alternatives";
+import { directions } from "../run/order";
 import { summaryDetails, type CategoryGroup } from "../run/summaries";
 import { abbreviations, blank, cell, countCell, estimateCell, head, missingNote, numberCell, pCell, rowLabel, statisticCell, statisticText, table, testName, testNote } from "./cells";
 import { formatNumber, limitsText, inSentence, listText, pText } from "./format";
@@ -92,6 +93,7 @@ export function pairedTables({ spec, data, results }: Finished<SpecOf<"paired">>
       [
         [...(first.kind === "numeric" ? [first.style === "median_iqr" ? "IQR" as const : "SD" as const] : []), ...(changes.some(Boolean) ? ["CI" as const] : [])].map((k) => abbreviations(k).slice(0, -1)).join("; ").replace(/.$/, "$&."),
         testNote(named, true),
+        codeMatch(data, ids)?.note ?? null,
         ...tests.map((t, i) => alternativesNote(group ? `the change in ${groupHeading(group, groups[i].label)}` : "the change", t)),
         alternativesNote("the change between groups", changeTest),
         mixed ? "Means and SDs are of the values recorded at each time; the mixed model also uses patients with some measurements missing." : "Only patients with every measurement are included.",
@@ -182,6 +184,7 @@ export function correlationTables({ spec, data, results }: Finished<SpecOf<"corr
       abbreviations("CI"),
       mixedMethods ? `${[...used].map(([m]) => `${COEFFICIENT[m.startsWith("Pearson") ? "pearson" : m.startsWith("Spearman") ? "spearman" : "kendall"].symbol}, ${m}`).join("; ")}.` : `${[...used.keys()][0]}.`,
       `Coefficients run from −1 to 1; 0 means no ${used.has(COEFFICIENT.pearson.name) && !mixedMethods ? "straight-line" : "steady"} relationship.`,
+      ...directions(data, [...new Map(ok.flatMap((s) => [s.x, s.y]).map((c) => [c.id, c])).values()].filter((c) => isTwoWay(data, c)), (list) => listText(list.map((c) => inSentence(c.label)))).map((s) => `${s}.`),
       missingNote([...new Set([...spec.variables, ...(spec.with ?? [])])].map((id) => columnOf(data, id))),
       by ? `The indented lines give the same correlation inside each category of ${inSentence(by.label)}. A difference between them was not tested.` : null,
       ...ok.flatMap((s) => groupParts(results, pairKey(s.x.id, s.y.id)).filter((g) => g.r.status === "refused").map((g) => `${s.x.label} and ${s.y.label}, ${by ? groupHeading(by, g.label) : g.label}: ${g.r.refusal ?? ""}`)),
