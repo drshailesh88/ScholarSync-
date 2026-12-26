@@ -62,6 +62,12 @@ export const svgIcons = {
       <path d="M9 5v3M9 10.5v3" stroke="#fff" strokeWidth="1.2" />
     </svg>
   ),
+  results: (
+    <svg viewBox="0 0 18 18" fill="none">
+      <path d="M2.5 3h13M2.5 6h13M2.5 15h13" stroke="#fff" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M5 12.5V10M9 12.5V8.5M13 12.5v-3" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  ),
   audit: (
     <svg viewBox="0 0 18 18" fill="none">
       <path d="M9 2L3 4.5v4.5c0 4 2.5 6 6 7.5 3.5-1.5 6-3.5 6-7.5V4.5L9 2z" stroke="#fff" strokeWidth="1.5" strokeLinejoin="round" />
@@ -77,6 +83,7 @@ export const fullNavSections: NavSection[] = [
     category: "create",
     items: [
       { label: "Draft", href: "/studio", icon: { type: "png", src: "/sidebar-icons/edit.png" } },
+      { label: "Results", href: "/results", icon: { type: "svg", element: svgIcons.results } },
       { label: "LaTeX", href: "/latex", icon: { type: "svg", element: svgIcons.latex } },
       { label: "Canvas", href: "/illustrate", icon: { type: "png", src: "/sidebar-icons/pen-tool.png" } },
       { label: "Poster", href: "/poster", icon: { type: "png", src: "/sidebar-icons/poster.png" } },

@@ -16,6 +16,11 @@ interface ModelPricing {
 
 const MODEL_PRICING: Record<string, ModelPricing> = {
   // Anthropic
+  "claude-opus-5-6": {
+    provider: "anthropic",
+    inputPer1M: 4.0,
+    outputPer1M: 20.0,
+  },
   "claude-sonnet-4-20250514": {
     provider: "anthropic",
     inputPer1M: 3.0,
