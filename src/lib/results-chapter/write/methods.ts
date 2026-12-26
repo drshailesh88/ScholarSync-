@@ -16,7 +16,8 @@ import { listText } from "./format";
 
 const auto = (r: StatResult): boolean => r.choices.some((c) => /chosen because/.test(c));
 
-export function methodsText(outputs: readonly AnalysisOutput[]): string {
+/** `cutOffs` is a sentence about cut-offs that these patients gave (see rocCuts.ts). */
+export function methodsText(outputs: readonly AnalysisOutput[], cutOffs = ""): string {
   const used = outputs.flatMap((o) => o.results.filter((r) => r.result.status === "ok").map((r) => ({ spec: o.spec, key: r.key, r: r.result })));
   if (!used.length) return "";
   const of = (type: AnalysisOutput["spec"]["type"]) => used.filter((u) => u.spec.type === type);
@@ -126,6 +127,8 @@ paired.has("rm_anova") ? "repeated-measures analysis of variance" : "",
   // Groups made from the sample.
   const cuts = [...new Set(outputs.flatMap((o) => (o.results.some((r) => r.result.status === "ok") ? cutsOf(o.results).map((c) => c.method) : [])))];
   if (cuts.length) out.push(`${cuts.join(" ")} Cut-offs taken from the sample itself describe these patients and may not suit others.`);
+
+  if (cutOffs) out.push(cutOffs);
 
   // Relations.
   const relations = names(of("correlation"));

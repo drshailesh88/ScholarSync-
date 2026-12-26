@@ -11,6 +11,7 @@ import { withRocModels } from "../run/rocModels";
 import { generateRScript } from "../r/generate";
 import { formatNumber, inSentence, listText } from "./format";
 import { methodsText } from "./methods";
+import { rocCutMethod, rocCutsUsed, withRocCutNotes } from "./rocCuts";
 import { capital, figureRef, filterSentence, nameOf, narrate, notReported, refusalSentences, sampleOf, tableRef } from "./narrative";
 import { teachingNotes } from "./teaching";
 
@@ -18,11 +19,15 @@ export const CHAPTER_TITLE = "Results";
 /** From this many P values on, some are likely to be below 0.05 by chance alone. */
 const MANY_TESTS = 20;
 
-/** `clean` adds what was done to the spreadsheet; without it the chapter starts from the clean data. */
-export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: readonly AnalysisOutput[], clean?: Pick<CleanResult, "changes">): ResultsChapter {
+/**
+ * `clean` adds what was done to the spreadsheet; without it the chapter starts from the clean data.
+ * `text` is the study question with the Methods, which tell a cut-off fixed beforehand from one that these patients gave.
+ */
+export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: readonly AnalysisOutput[], clean?: Pick<CleanResult, "changes">, text?: string): ResultsChapter {
   const prepared = prepare(dataset, plan);
   const whole = prepared.dataset;
   const finished = outputs.map((output) => ({ output, f: finish(output, whole, plan.primaryOutcome) }));
+  const rocCuts = rocCutsUsed(plan, dataset, outputs, text);
   const blocks: ChapterBlock[] = [
     { type: "heading", level: 1, text: "Study participants" },
     ...participants(whole, outputs, clean).map((text): ChapterBlock => ({ type: "paragraph", text })),
@@ -38,12 +43,12 @@ export function writeChapter(dataset: Dataset, plan: AnalysisPlan, outputs: read
   return {
     title: CHAPTER_TITLE,
     blocks,
-    tables: outputs.flatMap((o) => o.tables),
+    tables: outputs.flatMap((o) => withRocCutNotes(o, rocCuts)),
     figures: outputs.flatMap((o) => o.figures),
-    methodsParagraph: methodsText(outputs),
+    methodsParagraph: methodsText(outputs, rocCutMethod(rocCuts)),
     teaching: teachingNotes(outputs, whole),
     rScript: generateRScript(dataset, plan, outputs),
-    warnings: warnings(finished, [...prepared.warnings, ...scales(whole, outputs)], clean),
+    warnings: warnings(finished, [...prepared.warnings, ...scales(whole, outputs), ...(rocCuts.length ? [rocCutMethod(rocCuts)] : [])], clean),
   };
 }
 

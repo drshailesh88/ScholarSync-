@@ -36,8 +36,8 @@ export interface Engine {
   open(fileName: string, bytes: ArrayBuffer): Promise<OpenedBook>;
   adopt(workbook: RawWorkbook): Promise<OpenedBook>;
   clean(overrides: Overrides): Promise<IngestResult>;
-  /** Runs the plan on the sheet as last cleaned with `overrides`. */
-  run(overrides: Overrides, plan: AnalysisPlan, onProgress: (progress: Progress) => void): Promise<FinishedRun>;
+  /** Runs the plan on the sheet as last cleaned with `overrides`. `text` is the study question with the Methods. */
+  run(overrides: Overrides, plan: AnalysisPlan, onProgress: (progress: Progress) => void, text?: string): Promise<FinishedRun>;
   close(): void;
 }
 
@@ -96,7 +96,7 @@ export function createLocalEngine(): Engine {
       await breathe();
       return clean(overrides);
     },
-    async run(overrides, plan, onProgress) {
+    async run(overrides, plan, onProgress, text) {
       const cleaned = clean(overrides);
       const { dataset } = cleaned;
       const outputs: AnalysisOutput[] = [];
@@ -108,7 +108,7 @@ export function createLocalEngine(): Engine {
       }
       onProgress({ done: total, total, title: "Writing the chapter" });
       await breathe();
-      return { outputs, chapter: writeChapter(dataset, plan, outputs, cleaned) };
+      return { outputs, chapter: writeChapter(dataset, plan, outputs, cleaned, text) };
     },
     close() {
       workbook = null;
@@ -123,7 +123,7 @@ type Call =
   | { method: "open"; fileName: string; bytes: ArrayBuffer }
   | { method: "adopt"; workbook: RawWorkbook }
   | { method: "clean"; overrides: Overrides }
-  | { method: "run"; overrides: Overrides; plan: AnalysisPlan };
+  | { method: "run"; overrides: Overrides; plan: AnalysisPlan; text?: string };
 type Request = Call & { id: number };
 type Reply =
   | { id: number; type: "progress"; progress: Progress }
@@ -150,7 +150,7 @@ export function serveEngine(scope: WorkerScope): void {
       case "clean":
         return engine.clean(request.overrides);
       case "run":
-        return engine.run(request.overrides, request.plan, (progress) => scope.postMessage({ id: request.id, type: "progress", progress }));
+        return engine.run(request.overrides, request.plan, (progress) => scope.postMessage({ id: request.id, type: "progress", progress }), request.text);
     }
   };
   scope.onmessage = ({ data: request }) => {
@@ -234,7 +234,7 @@ export async function createEngine(createWorker?: () => Worker): Promise<Engine>
     open: (fileName, bytes) => line.call({ method: "open", fileName, bytes }),
     adopt: (workbook) => line.call({ method: "adopt", workbook }),
     clean: (overrides) => line.call({ method: "clean", overrides }),
-    run: (overrides, plan, onProgress) => line.call({ method: "run", overrides, plan }, onProgress),
+    run: (overrides, plan, onProgress, text) => line.call({ method: "run", overrides, plan, text }, onProgress),
     close: line.stop,
   };
 }

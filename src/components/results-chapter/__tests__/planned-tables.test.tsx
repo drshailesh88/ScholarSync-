@@ -149,7 +149,7 @@ describe("tables in the screens", { timeout: 60_000 }, () => {
         ...more,
         ...(input.answers ? { questions: (more.questions ?? []).map((q) => { const answer = input.answers!.find((a) => a.question === q.question)?.answer ?? q.assumed; return { ...q, options: [...new Set([...q.options, answer])], assumed: answer }; }) } : {}),
       },
-      source: "model", warnings: [], provisional: [], tables, calls: 1,
+      source: "model", warnings: [], provisional: [], tables, leftOut: [], calls: 1,
     }));
   const T2: TableAnswer[] = [{ id: "T1", title: "Table 1. Baseline characteristics", analyses: ["a1"], missing: [] }, { id: "T2", title: "Table 2. Ferritin", analyses: [], missing: ["Serum ferritin"] }];
 

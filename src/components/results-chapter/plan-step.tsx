@@ -1,12 +1,15 @@
-import { useState } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, LockSimple, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
+import { useRef, useState } from "react";
+import { ArrowDown, ArrowRight, ArrowUp, LockSimple, PencilSimple, Plus, Trash, X } from "@phosphor-icons/react";
 import type { DatasetProfile } from "@/lib/results-chapter/ingest";
 import type { PlanContext } from "@/lib/results-chapter/plan/context";
+import { NOT_SURE } from "@/lib/results-chapter/plan/questions";
 import { profileToText } from "@/lib/results-chapter/plan/profileText";
 import type { PlanIssue } from "@/lib/results-chapter/plan/schema";
-import type { AnalysisPlan, AnalysisSpec, AnalysisType } from "@/lib/results-chapter/types";
+import { isMainOutcome, type LeftOut } from "@/lib/results-chapter/plan/coverage";
+import type { AnalysisPlan, AnalysisSpec, AnalysisType, Level } from "@/lib/results-chapter/types";
 import { PROVISIONAL, type OpenCodes } from "./codes";
 import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
+import { BLANKS_OPEN, listedBlanks, type OpenBlank } from "./open-blanks";
 import { TablesBesidePlan } from "./planned-tables-parts";
 import { openRoles } from "./planning";
 import { ANALYSES, expressionInWords, filterInWords, isUnfilled, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
@@ -25,6 +28,12 @@ export interface PlanStepProps {
   busy: string | null;
   problem: string | null;
   onPlan: (plan: AnalysisPlan, label: string) => void;
+  /** Puts the groups of a column in this order, in the sheet or in the plan. */
+  onOrder: (columnId: string, levels: Level[], plan: AnalysisPlan, label: string) => void;
+  onLeftOut: (leftOut: LeftOut[], label: string) => void;
+  blanks: OpenBlank[];
+  /** Ids of questions that only the person can answer. */
+  must: string[];
   /** Questions about the study, less those about codes. */
   questions: AnalysisPlan["questions"];
   /** Coded columns whose meaning nobody has confirmed. */
@@ -47,6 +56,12 @@ export function PlanStep(props: PlanStepProps) {
   const { study, plan, columns, issues, busy, problem, onPlan } = props;
   const [editing, setEditing] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLDivElement>(null);
+  const startAdding = () => {
+    setAdding(true);
+    addButton.current?.scrollIntoView?.({ block: "center" });
+    addButton.current?.querySelector("button")?.focus({ preventScroll: true });
+  };
   const errorsOf = (id: string) => issues.filter((i) => i.where?.analysis === id);
   const broken = plan.analyses.filter((a) => errorsOf(a.id).some((i) => i.severity === "error"));
   const unsettled = openRoles(plan, study.answers);
@@ -70,6 +85,23 @@ export function PlanStep(props: PlanStepProps) {
           <Lines items={study.planWarnings} />
         </Notice>
       )}
+      {study.leftOut.length > 0 && !props.madeForOther && (
+        <Notice tone={study.leftOut.some(isMainOutcome) ? "bad" : "caution"} title={study.leftOut.some(isMainOutcome) ? "Not in this plan: your main outcome" : "Not in this plan"} actions={<Button icon={<Plus size={16} aria-hidden />} onClick={startAdding}>Add an analysis for it</Button>}>
+          <p>Your question, your methods or your last plan asked for {study.leftOut.length === 1 ? "this, and this plan does not do it" : "these, and this plan does not do them"}.</p>
+          <ul className="rc-not-done">
+            {study.leftOut.map((entry) => (
+              <li key={`${entry.what}${entry.why}`}>
+                <span>
+                  <strong>{entry.what}</strong> {ended(entry.why)}
+                </span>
+                <IconButton label={`Take "${entry.what}" off this list`} onClick={() => props.onLeftOut(study.leftOut.filter((e) => e !== entry), `Took "${entry.what}" off the list`)}>
+                  <X size={14} />
+                </IconButton>
+              </li>
+            ))}
+          </ul>
+        </Notice>
+      )}
       {props.madeForOther ? (
         <Notice tone="caution" title={`Your question${study.tables ? ", tables" : ""} or design changed after this plan was made`} actions={<Button onClick={props.onNewPlan} busy={busy !== null}>Make a new plan</Button>}>
           A new plan replaces this one, with the changes you made to it. You can undo that.
@@ -89,6 +121,11 @@ export function PlanStep(props: PlanStepProps) {
           <p>{listed(props.impossible, (v) => `${inShort(v)} (${v.who})`)}. You can run the tests now, but the results will be marked until you decide.</p>
         </Notice>
       )}
+      {props.blanks.length > 0 && (
+        <Notice tone="caution" title={BLANKS_OPEN} actions={<Button onClick={props.onConfirm}>Say what a blank means</Button>}>
+          <p>{listedBlanks(props.blanks)}. You can run the tests now, but the results will be marked until you say whether that is right.</p>
+        </Notice>
+      )}
       {unsettled && (
         <Notice tone="caution" title={unsettled.title} actions={<Button onClick={props.onConfirm}>Choose now</Button>}>
           <p>{unsettled.text}</p>
@@ -104,7 +141,7 @@ export function PlanStep(props: PlanStepProps) {
             {props.questions.map((q) => (
               <div key={q.id}>
                 <dt>{q.question}</dt>
-                <dd>{(study.answers[q.id] ?? q.assumed) || "None of these"}</dd>
+                <dd>{props.must.includes(q.id) && [undefined, "", NOT_SURE].includes(study.answers[q.id]) ? "You have not said yet" : (study.answers[q.id] ?? q.assumed) || "None of these"}</dd>
               </div>
             ))}
           </dl>
@@ -152,7 +189,7 @@ export function PlanStep(props: PlanStepProps) {
 
       {plan.analyses.length === 0 && <Notice tone="plain" title="No analyses yet">Add the first one below.</Notice>}
 
-      <div className="rc-add">
+      <div className="rc-add" ref={addButton}>
         <Button icon={<Plus size={16} aria-hidden />} aria-expanded={adding} onClick={() => setAdding(!adding)}>
           Add an analysis
         </Button>
@@ -181,9 +218,11 @@ export function PlanStep(props: PlanStepProps) {
   );
 }
 
+const ended = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
+
 const Lines = ({ items }: { items: string[] }) => (items.length === 1 ? <p>{items[0]}</p> : <ul>{items.map((i) => <li key={i}>{i}</li>)}</ul>);
 
-function PlanItem({ spec, plan, columns, context, problems, editing, first, last, onPlan, onEdit }: PlanStepProps & {
+function PlanItem({ spec, plan, columns, context, problems, editing, first, last, onPlan, onOrder, onEdit }: PlanStepProps & {
   spec: AnalysisSpec;
   problems: PlanIssue[];
   editing: boolean;
@@ -227,7 +266,7 @@ function PlanItem({ spec, plan, columns, context, problems, editing, first, last
           {plainMessage(p.message, columns)}
         </p>
       ))}
-      {editing && <PlanEditor spec={spec} columns={columns} context={context} onChange={(next, label) => onPlan(replaceAnalysis(plan, next), label)} onDone={() => onEdit(false)} />}
+      {editing && <PlanEditor spec={spec} columns={columns} context={context} cutBySample={plan.derivations.some((d) => d.cut && spec.type === "compare_groups" && d.id === spec.group)} onChange={(next, label) => onPlan(replaceAnalysis(plan, next), label)} onOrder={(columnId, levels, next, label) => onOrder(columnId, levels, replaceAnalysis(plan, next), label)} onDone={() => onEdit(false)} />}
     </li>
   );
 }

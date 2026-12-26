@@ -80,6 +80,16 @@ describe("leaveBlanksOut", () => {
     const twice = plan([{ ...describing("washes_daily"), id: "own" }, describing("washes_all")], [washes]);
     expect(leaveBlanksOut(twice, sheet).analyses.map((a) => a.id)).toEqual(["own"]);
   });
+  it("keeps an analysis that the plan has only once", () => {
+    // No single column of the sheet holds these categories, so nothing else in the plan can stand for it.
+    const either = made("either", "if(is_missing(screen), 0, if(screen == 1 and leak == 1, 1, 0))", "Positive with a leak");
+    const compared: AnalysisSpec = { id: "c", type: "compare_groups", title: "By screening", group: "either", variables: ["sepsis"] };
+    const both = plan([describing("sepsis"), compared], [either]);
+    expect(countedBlanks(both, sheet).map((f) => [f.verdict, f.same])).toEqual([["out", undefined]]);
+    expect(leaveBlanksOut(both, sheet).analyses.map((x) => x.id)).toEqual(["d", "c"]);
+    const question = leaveBlanksOut(both, sheet).questions[0].question;
+    expect(leaveBlanksOut(both, sheet, [{ question, answer: LEAVE_BLANKS }]).analyses.map((x) => x.id)).toEqual(["d", "c"]);
+  });
   it("follows the answer in the second round", () => {
     const question = leaveBlanksOut(draft, sheet).questions[0].question;
     const counted = leaveBlanksOut(draft, sheet, [{ question, answer: 'Count a blank as "No"' }]);

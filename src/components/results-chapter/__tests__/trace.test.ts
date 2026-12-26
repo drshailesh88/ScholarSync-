@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import type { TableCell } from "@/lib/results-chapter/types";
+import { runPlan } from "@/lib/results-chapter/run";
+import type { Dataset, TableCell } from "@/lib/results-chapter/types";
 import { createLocalEngine, type FinishedRun } from "../engine";
 import { labelOf, planColumns } from "../plan-words";
 import { SAMPLE_STUDY } from "../sample/study";
@@ -36,6 +37,17 @@ describe("finding the test behind a printed number", () => {
     expect(found[2].id).toMatch(/\.high$/);
     expect(found[3].value).toBeLessThan(0.001);
     expect(found.every((f) => f.code !== null)).toBe(true);
+  });
+
+  it("tells the P value of the trend from that of the overall test", () => {
+    const rows = Array.from({ length: 60 }, (_, i) => ({ stage: i % 3, hb: 9 + (i % 3) * 0.6 + ((i * 7) % 10) / 4 }));
+    const levels = ["I", "II", "III"].map((label, value) => ({ value, label }));
+    const data: Dataset = { name: "s", rows, columns: [{ id: "stage", label: "Stage", kind: "ordinal", levels, missing: 0, sourceIndex: 0 }, { id: "hb", label: "Haemoglobin", kind: "continuous", missing: 0, sourceIndex: 1 }] };
+    const outputs = runPlan(data, { question: "", design: "cohort", questions: [], derivations: [], analyses: [{ id: "a", type: "compare_groups", title: "By stage", group: "stage", variables: ["hb"], ordered: true }] });
+    const entries = traceIndex(outputs, () => "Haemoglobin").get(outputs[0]) ?? [];
+    const p = (key: string) => outputs[0].results.find((r) => r.key === key)!.result.p!;
+    const text = `Haemoglobin differed (P = ${p("hb").toFixed(3)}; P for trend = ${p("hb__trend").toFixed(3)})`;
+    expect(traceProse(text, text, 0, entries).flatMap((s) => (s.trace ? [s.trace.entries[0].key] : []))).toEqual(["hb", "hb__trend"]);
   });
 
   it("matches a percentage to the share the script reports", () => {

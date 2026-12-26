@@ -150,9 +150,11 @@ export function withUnit(textValue: string, unit: string | undefined): string {
 /** Lower-case the first letter unless the word is an acronym or a name-like code. */
 export function inSentence(label: string): string {
   const first = label.split(/[\s(]/)[0];
-  const plain = /^[A-Z][a-z]+([-/][a-z]+)*$/.test(first) && !PROPER.has(first);
+  const plain = /^[A-Z][a-z]+([-/][a-z]+)*$/.test(first) && !PROPER.has(first) && !SHORT_FORM.test(first);
   return plain ? label[0].toLowerCase() + label.slice(1) : label;
 }
+/** "Hb", "Plt", "Na": short forms from the laboratory keep their capital; "Age" and "Dry" are words. */
+const SHORT_FORM = /^([^aeiouyAEIOUY]{2,3}|Na|Ca|Fe|Alb|Bil)$/;
 const PROPER = new Set(["Apgar", "Glasgow", "Bishop", "Barthel", "Child", "Killip", "Karnofsky", "Doppler", "Ramsay", "Mallampati", "Cobb", "Harris", "Rankin", "Wagner", "Wright", "Hindu", "Muslim", "Christian", "Sikh", "Indian", "India", "Kuppuswamy", "Alvarado", "Ranson", "Balthazar", "Likert", "Kellgren", "Garden", "Neer", "Oswestry", "Constant", "Epworth", "Hamilton", "Beck", "Forrest", "Framingham"]);
 
 /** Verb for a label: "spontaneous abortions were", "age was". */

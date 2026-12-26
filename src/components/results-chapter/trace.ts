@@ -31,6 +31,8 @@ export interface Trace {
 }
 
 const EXTRA_KEY = /_(summary|posthoc|risk)$/;
+/** The test for trend, printed beside the overall test of the same column. */
+const TREND_KEY = /__trend$/;
 
 interface GroupLike {
   label?: unknown;
@@ -96,7 +98,7 @@ export function traceIndex(outputs: readonly AnalysisOutput[], labelOf: LabelOfC
         const owner = byKey.find((r) => rest.startsWith(`${r.key}.`));
         if (!owner) return [];
         const part = rest.slice(owner.key.length + 1);
-        const about = `${labelOf(owner.key.replace(EXTRA_KEY, ""))} ${owner.result.label} ${estimateAbout(owner.result, part)}`;
+        const about = `${labelOf(owner.key.replace(TREND_KEY, "").replace(EXTRA_KEY, ""))} ${owner.result.label} ${estimateAbout(owner.result, part)}`;
         return [{ output, key: owner.key, result: owner.result, id, name: nameOf(owner.result, part), value, about: about.toLowerCase() }];
       });
       return [output, entries];
@@ -215,7 +217,8 @@ function proseTrace(token: string, paragraph: string, at: number, entries: reado
   if (/\b(tables?|figures?|chapter)\s*$/i.test(before) || /^%\s*(CI|confidence)/i.test(after)) return null;
   const number = Number(token.replace(/,/g, ""));
   const decimals = token.split(".")[1]?.length ?? 0;
-  const isP = /\bP\s*[=<>]\s*$/i.test(before);
+  const isTrend = /\bP\s+for\s+trend\s*[=<>]\s*$/i.test(before);
+  const isP = isTrend || /\bP\s*[=<>]\s*$/i.test(before);
   const isBelow = isP && /<\s*$/.test(before);
   const isPercent = after.startsWith("%");
   const start = Math.max(before.lastIndexOf(". "), before.lastIndexOf("; ")) + 1;
@@ -231,7 +234,7 @@ function proseTrace(token: string, paragraph: string, at: number, entries: reado
   const wantsCount = decimals === 0 && !isPercent && !MEASURED.test(before);
   let candidates = entries.filter((e) => {
     const p = /(^|\.)p$/.test(e.id) || / P value|^P value/.test(e.name);
-    if (isP) return p && (isBelow ? e.value < number : printsAs(e.value));
+    if (isP) return p && isTrend === TREND_KEY.test(e.key) && (isBelow ? e.value < number : printsAs(e.value));
     if (p || isPercent !== PERCENT.test(e.id) || isLimit !== LIMIT.test(e.id)) return false;
     return (!wantsCount || COUNT.test(e.id)) && printsAs(e.value);
   });
@@ -245,7 +248,7 @@ function proseTrace(token: string, paragraph: string, at: number, entries: reado
   const ranked = candidates.map((entry) => ({ entry, score: fit(entry, sentence) + fit(entry, nearby) + fit(entry, beside) + together(entry) - (EXTRA_KEY.test(entry.key) && isP ? 8 : 0) })).sort((a, b) => b.score - a.score);
   // Whole numbers match too much by chance, so they also need the words to agree.
   if (decimals === 0 && ranked[0].score < 4) return null;
-  return toTrace(isP ? `P ${isBelow ? "<" : "="} ${token}` : token, [ranked[0].entry]);
+  return toTrace(isP ? `P ${isTrend ? "for trend " : ""}${isBelow ? "<" : "="} ${token}` : token, [ranked[0].entry]);
 }
 
 /** The value in full, without digits that only reflect binary rounding. */

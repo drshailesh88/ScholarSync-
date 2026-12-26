@@ -1,5 +1,5 @@
-import { Fragment, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowRight, GraduationCap, PenNib } from "@phosphor-icons/react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { ArrowLeft, ArrowRight, GraduationCap, PenNib } from "@phosphor-icons/react";
 import { parseInline } from "@/lib/results-chapter/docx";
 import type { AnalysisOutput, ResultFigure, ResultTable, ResultsChapter, TableCell } from "@/lib/results-chapter/types";
 import { layOutChapter, refusals, type Section } from "./chapter-layout";
@@ -7,6 +7,7 @@ import { SidePanel, type Panel } from "./side-panel";
 import { traceCell, traceIndex, traceProse, type Entry, type LabelOfColumn, type Trace } from "./trace";
 import { PROVISIONAL } from "./codes";
 import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
+import { BLANKS_OPEN, listedBlanks, type OpenBlank } from "./open-blanks";
 import { Button, Notice, plural, showPlace, StepHeading } from "./ui";
 
 export interface ChapterStepProps {
@@ -21,6 +22,8 @@ export interface ChapterStepProps {
   onConfirmCodes: () => void;
   /** Values that cannot be right and that nobody has decided about. */
   impossible: ImpossibleValue[];
+  /** Blanks counted as an answer without anyone having said so. */
+  blanks: OpenBlank[];
   onDecide: () => void;
   busy: string | null;
   problem: string | null;
@@ -69,6 +72,11 @@ export function ChapterStep(props: ChapterStepProps) {
       {props.impossible.length > 0 && (
         <Notice tone="caution" title={NOT_FINAL} actions={<Button onClick={props.onDecide}>Correct it, leave it out or keep it</Button>}>
           <p>{listed(props.impossible, (v) => `${inShort(v)} (${v.who})`)}. The number was used as typed. The Word file says “Provisional” until you decide.</p>
+        </Notice>
+      )}
+      {props.blanks.length > 0 && (
+        <Notice tone="caution" title={BLANKS_OPEN} actions={<Button onClick={props.onDecide}>Say what a blank means</Button>}>
+          <p>{listedBlanks(props.blanks)}. The Word file says “Provisional” until you say whether that is right.</p>
         </Notice>
       )}
       {refused.length > 0 && (
@@ -306,6 +314,40 @@ function headingAbove(header: TableCell[][], column: number): string {
     .join(" ");
 }
 
+/** Which way a table goes on past its edge; "" when all of it is in view. */
+function useBeyond(): [RefObject<HTMLDivElement | null>, "" | "more" | "end", () => void] {
+  const box = useRef<HTMLDivElement>(null);
+  const [beyond, setBeyond] = useState<"" | "more" | "end">("");
+  const look = useCallback(() => {
+    const el = box.current;
+    if (!el) return;
+    const spare = el.scrollWidth - el.clientWidth;
+    setBeyond(spare <= 2 ? "" : el.scrollLeft < spare - 2 ? "more" : "end");
+  }, []);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    // The watcher also reports once at the start, so the first look needs no call of its own.
+    el.addEventListener("scroll", look, { passive: true });
+    const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(look);
+    watcher?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", look);
+      watcher?.disconnect();
+    };
+  }, [look]);
+  // One screenful at a time, less the first column, which stays in place.
+  const turn = () => {
+    const el = box.current;
+    if (!el) return;
+    const names = el.querySelector("th")?.offsetWidth ?? 0;
+    el.scrollTo({ left: beyond === "end" ? 0 : el.scrollLeft + Math.max(80, el.clientWidth - names - 24) });
+  };
+  return [box, beyond, turn];
+}
+
+const WIDE_TABLE = 7;
+
 function TableView({ table, caption, entries, selected, onTrace }: { table: ResultTable; caption: string; entries: Entry[]; selected: Trace | null; onTrace: (trace: Trace) => void }) {
   const traces = useMemo(() => {
     return table.rows.map((row, r) => {
@@ -321,12 +363,14 @@ function TableView({ table, caption, entries, selected, onTrace }: { table: Resu
     });
   }, [table, entries]);
   const firstTrace = traces.flat().find((t) => t !== null);
+  const [box, beyond, turn] = useBeyond();
+  const columns = table.header[0]?.reduce((n, cell) => n + (cell.colSpan ?? 1), 0) ?? 0;
   return (
     <figure className="rc-table" id={`rc-table-${table.id}`} tabIndex={-1}>
       <figcaption>
         <strong>{caption}</strong> <Inline text={table.title} />
       </figcaption>
-      <div className="rc-scroll" role="region" aria-label={`${caption} ${table.title}`} tabIndex={0} onKeyDown={moveBetweenNumbers}>
+      <div className="rc-scroll" ref={box} data-beyond={beyond || undefined} data-wide={columns >= WIDE_TABLE || undefined} role="region" aria-label={`${caption} ${table.title}`} tabIndex={0} onKeyDown={moveBetweenNumbers}>
         <table>
           <thead>
             {table.header.map((row, r) => (
@@ -364,6 +408,12 @@ function TableView({ table, caption, entries, selected, onTrace }: { table: Resu
           </tbody>
         </table>
       </div>
+      {beyond && (
+        <Button small tone="quiet" aria-label={beyond === "more" ? `More columns of ${caption}` : `Back to the first columns of ${caption}`} onClick={turn}>
+          {beyond === "more" ? "More columns" : "Back to the first columns"}
+          {beyond === "more" ? <ArrowRight size={15} aria-hidden /> : <ArrowLeft size={15} aria-hidden />}
+        </Button>
+      )}
       {table.footnotes.length > 0 && (
         <div className="rc-footnotes">
           {table.footnotes.map((f) => (

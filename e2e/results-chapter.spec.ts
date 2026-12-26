@@ -1,5 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
 import { Document, Packer, Paragraph, Table, TableCell, TableRow } from "docx";
+import { readFile } from "node:fs/promises";
+import JSZip from "jszip";
+import { makePlan } from "../src/lib/results-chapter/plan/planLoop";
+import type { PlannerInput } from "../src/lib/results-chapter/plan/prompt";
 import { navigateTo } from "./helpers/auth";
 
 const QUESTION = "Does iron raise haemoglobin more than placebo in women with anaemia?";
@@ -81,6 +85,19 @@ test.describe("Results chapter", () => {
     await page.getByRole("button", { name: "Write the results chapter" }).click();
     await expect(page.getByRole("article", { name: "Results chapter" })).toBeVisible({ timeout: 45_000 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+    // A table wider than the phone says so, and a button brings its last column into view.
+    const wide = page.locator(".rc-table", { has: page.getByRole("button", { name: /^More columns of/ }) }).first();
+    const title = (await wide.locator("figcaption strong").textContent()) ?? "";
+    const table = page.locator(".rc-table", { hasText: title }).first();
+    const last = table.locator("thead tr").last().locator("th").last();
+    const right = async () => ((await last.boundingBox())?.x ?? 0) + ((await last.boundingBox())?.width ?? 0);
+    expect(await right()).toBeGreaterThan(390);
+    const back = table.getByRole("button", { name: /^Back to the first columns/ });
+    for (let i = 0; i < 8 && !(await back.isVisible()); i++) {
+      await table.getByRole("button", { name: /^More columns of/ }).click();
+      await page.waitForTimeout(100);
+    }
+    expect(await right()).toBeLessThanOrEqual(390);
   });
 
   test("asks for what it cannot tell, and an impossible value keeps the chapter provisional", async ({ page }) => {
@@ -262,5 +279,65 @@ test.describe("Results chapter", () => {
     await expect(page.getByText(/Added from it: Haemoglobin by group/)).toBeVisible();
     expect(plans()[0].tables?.source).toBe("example");
     expect(sent.join("\n")).not.toMatch(SECRET);
+  });
+
+  test("a blank read as No keeps the chapter provisional until the resident says so", async ({ page }) => {
+    const asked: PlannerInput[] = [];
+    await page.route("**/api/results-chapter/plan", async (route) => {
+      const input = route.request().postDataJSON() as PlannerInput;
+      asked.push(input);
+      const id = (label: string) => input.profile.columns.find((c) => c.label === label)?.id ?? "";
+      const reply = {
+        question: QUESTION, design: "rct", questions: [],
+        derivations: [{ id: "reacted", label: "Had a reaction", kind: "binary", expression: `if(is_missing(${id("Reaction")}), 0, 1)`, levels: [{ value: 0, label: "No" }, { value: 1, label: "Yes" }] }],
+        analyses: [
+          { id: "hb", type: "compare_groups", title: "Haemoglobin by group", group: id("Group"), variables: [id("Hb")], rationale: "It answers the question." },
+          { id: "safety", type: "compare_groups", title: "Reactions by group", group: id("Group"), variables: ["reacted"], rationale: "Safety matters too." },
+        ],
+        leftOut: [{ what: "Primary outcome: need for transfusion", why: "The sheet has no column for it." }],
+      };
+      await route.fulfill({ json: await makePlan(input, async () => JSON.stringify(reply)) });
+    });
+    const rows = ["Age (yrs),Group,Hb (g/dl),Reaction", ...Array.from({ length: 60 }, (_, i) => `${20 + ((i * 7) % 40)},${i % 2 ? "Iron" : "Placebo"},${(9 + ((i * 13) % 50) / 10).toFixed(1)},${i % 5 === 0 ? "Rash" : ""}`)];
+    await page.getByTestId("results-file").setInputFiles({ name: "blanks.csv", mimeType: "text/csv", buffer: Buffer.from(rows.join("\n")) });
+    await page.getByLabel("What is your study question?").fill(QUESTION);
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+
+    // Nothing is chosen for the resident.
+    await expect(page.getByRole("heading", { name: "What does a blank mean?" })).toBeVisible({ timeout: 30_000 });
+    const blank = page.getByRole("group", { name: /^Does a blank in "Reaction" \(48 patients\) mean "No"/ });
+    await expect(blank.getByRole("radio", { checked: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Use these" }).click();
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+
+    const chapter = page.getByRole("article", { name: "Results chapter" });
+    const mark = "Provisional: please say what a blank means";
+    await expect(chapter.getByText("Table 5.2").first()).toBeVisible({ timeout: 45_000 });
+    await expect(chapter.getByText(new RegExp(`^${mark}`))).toHaveCount(2);
+    await expect(page.getByText(/^The main outcome is not in this chapter/)).toBeVisible();
+    const wordFile = async () => {
+      await page.getByRole("button", { name: "Get the files" }).click();
+      const download = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download Word file" }).click();
+      const file = await download;
+      const xml = await (await JSZip.loadAsync(await readFile(await file.path()))).file("word/document.xml")?.async("string");
+      return { name: file.suggestedFilename(), text: (xml ?? "").replace(/<[^>]+>/g, "") };
+    };
+    const first = await wordFile();
+    expect(first.name).toBe("results-chapter-provisional.docx");
+    expect(first.text.split(mark)).toHaveLength(3);
+
+    await page.getByRole("button", { name: /^Chapter/ }).click();
+    await page.getByRole("button", { name: "Say what a blank means" }).click();
+    await blank.getByRole("radio", { name: "Yes, a blank means that" }).check();
+    await page.getByRole("button", { name: "Use these" }).click();
+    await expect(chapter.getByText("Table 5.2").first()).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByText(/Provisional/)).toHaveCount(0);
+    const second = await wordFile();
+    expect(second.name).toBe("results-chapter.docx");
+    expect(second.text).not.toContain("Provisional");
+    // Saying "yes" changes no number, so nothing more was asked of the planner.
+    expect(asked).toHaveLength(1);
   });
 });

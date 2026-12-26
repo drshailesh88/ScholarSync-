@@ -151,7 +151,6 @@ export function tablesWarning(given: GivenTables | null, followed: FollowedTable
 // ── Rows the sheet cannot fill ─────────────────────────────────────────────
 
 export const PLANNED_ROWS = "planned_rows";
-/** The answer that needs words of the person's own, and the one that needs another file. */
+/** The answer that needs words of the person's own (see own-words.ts), and the one that needs another file. */
 export const isElsewhere = (option: string): boolean => /^They are in the sheet under another name/.test(option);
-export const needsWords = (option: string): boolean => /\(write which\)$/.test(option);
 export const isNewUpload = (option: string): boolean => /upload it again$/.test(option);

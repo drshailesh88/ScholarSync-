@@ -320,7 +320,7 @@ function withoutRepeats(plan: AnalysisPlan, out: readonly Finding[]): AnalysisPl
     const text = JSON.stringify({ ...spec, id: "", title: "", objective: "", rationale: "", test: "" });
     return [...same].reduce((t, [id, source]) => t.replaceAll(`"${id}"`, `"${source}"`), text);
   };
-  const seen = new Set(plan.analyses.filter((spec) => !columnsOf(spec).some((id) => same.has(id))).map(bare));
+  const seen = new Set(plan.analyses.filter((spec) => !columnsOf(spec).some((id) => touched.has(id))).map(bare));
   const analyses = plan.analyses.flatMap((spec) => {
     if (!columnsOf(spec).some((id) => touched.has(id))) return [spec];
     if (seen.has(bare(spec))) return [];

@@ -2,7 +2,8 @@
 import { useId, useState } from "react";
 import { ArrowUp, X } from "@phosphor-icons/react";
 import type { PlanContext } from "@/lib/results-chapter/plan/context";
-import type { AnalysisSpec, Filter } from "@/lib/results-chapter/types";
+import type { AnalysisSpec, Column, Filter, Level } from "@/lib/results-chapter/types";
+import { orderProblem } from "@/lib/results-chapter/run/trend";
 import { ANALYSES, choiceValue, FILTER_WORDS, filterInWords, labelOf, roleValue, withField, type PlanColumns, type Role } from "./plan-words";
 import { Button, IconButton, Select } from "./ui";
 
@@ -11,10 +12,13 @@ export interface PlanEditorProps {
   columns: PlanColumns;
   context: PlanContext;
   onChange: (spec: AnalysisSpec, label: string) => void;
+  /** The groups are cut by their own values, so their order is fixed. */
+  cutBySample: boolean;
+  onOrder: (columnId: string, levels: Level[], spec: AnalysisSpec, label: string) => void;
   onDone: () => void;
 }
 
-export function PlanEditor({ spec, columns, onChange, onDone }: PlanEditorProps) {
+export function PlanEditor({ spec, columns, cutBySample, onChange, onOrder, onDone }: PlanEditorProps) {
   const titleId = useId();
   const kind = ANALYSES[spec.type];
   const changed = `Changed "${spec.title}"`;
@@ -55,11 +59,67 @@ export function PlanEditor({ spec, columns, onChange, onDone }: PlanEditorProps)
           onChange={(value) => onChange(withField(spec, choice.key, value), changed)}
         />
       ))}
+      {spec.type === "compare_groups" && <GroupOrder spec={spec} columns={columns} fixed={cutBySample} onChange={(next, label) => onChange(next, label)} onOrder={onOrder} />}
       {spec.type === "roc" && <Cutoff spec={spec} onChange={(next) => onChange(next, changed)} />}
       <Filters spec={spec} columns={columns} onChange={(next) => onChange(next, changed)} />
       <div className="rc-row">
         <Button onClick={onDone}>Done</Button>
       </div>
+    </div>
+  );
+}
+
+/** Groups such as stages or age bands also get a test for trend, along the order shown here. */
+function GroupOrder({ spec, columns, fixed, onChange, onOrder }: {
+  spec: Extract<AnalysisSpec, { type: "compare_groups" }>;
+  columns: PlanColumns;
+  fixed: boolean;
+  onChange: (spec: AnalysisSpec, label: string) => void;
+  onOrder: PlanEditorProps["onOrder"];
+}) {
+  const id = useId();
+  const group = columns.find((c) => c.id === spec.group);
+  const levels = group?.levels ?? [];
+  // Groups cut at the tertiles or quartiles get their names, lowest first, when the tests are run.
+  if (!group || (levels.length < 3 && !(fixed && group.kind === "ordinal"))) return null;
+  const on = spec.ordered === true;
+  const column: Column = { id: group.id, label: group.label, kind: group.kind, levels: group.levels, missing: 0, sourceIndex: 0 };
+  const known = orderProblem({ name: "", columns: [column], rows: [] }, column) === null;
+  const toggle = (ordered: boolean) => {
+    const { ordered: _was, ...rest } = spec;
+    const next: AnalysisSpec = ordered ? { ...rest, ordered: true } : rest;
+    const label = ordered ? `Said that the groups of ${group.label} have an order` : `Said that the groups of ${group.label} have no order`;
+    if (ordered && !known) onOrder(group.id, levels, next, label);
+    else onChange(next, label);
+  };
+  const earlier = (at: number) => onOrder(group.id, levels.map((l, i) => (i === at - 1 ? levels[at] : i === at ? levels[at - 1] : l)), spec, `Moved ${levels[at].label} earlier`);
+  return (
+    <div className="rc-field">
+      <label className="rc-option" htmlFor={id}>
+        <input id={id} type="checkbox" checked={on} onChange={(e) => toggle(e.target.checked)} />
+        <span>The groups have a natural order</span>
+      </label>
+      {levels.length === 0 ? (
+        <span className="rc-small">From the lowest group to the highest.</span>
+      ) : on ? (
+        <ol className="rc-chips rc-order" aria-label={`Order of the groups of ${group.label}`}>
+          {levels.map((level, at) => (
+            <li key={String(level.value)}>
+              {at > 0 && !fixed && (
+                <button type="button" aria-label={`Move ${level.label} earlier`} onClick={() => earlier(at)}>
+                  <ArrowUp size={12} />
+                </button>
+              )}
+              <span>
+                {at + 1}. {level.label}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <span className="rc-small">{levels.map((l) => l.label).join(" → ")}</span>
+      )}
+      {on && <span className="rc-small">Each row also gets a test for trend: do the values rise or fall from the first group to the last?{fixed ? "" : " Move a group if the order is wrong."}</span>}
     </div>
   );
 }

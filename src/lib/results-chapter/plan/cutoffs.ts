@@ -7,7 +7,7 @@
 import { applyFilters, prepare } from "../run/prepare";
 import type { Expr } from "../run/expression";
 import { rocAnalysis, type CutoffPerformance, type Direction } from "../stats/roc";
-import type { AnalysisPlan, AnalysisSpec, Dataset, Derivation } from "../types";
+import type { AnalysisOutput, AnalysisPlan, AnalysisSpec, Dataset, Derivation } from "../types";
 import { isCategorical, toContext, type PlanColumn, type PlanContext } from "./context";
 import { formulas, walk } from "./possible";
 import { columnsOf, type GivenAnswer, type PlanQuestion } from "./questions";
@@ -144,4 +144,51 @@ function withNumber(plan: AnalysisPlan, { derivation, number }: StandIn, now: nu
     derivations: plan.derivations.map((d) => (d.id === derivation.id ? { ...d, expression, label: reworded(d.label), ...(d.levels ? { levels: d.levels.map((l) => ({ ...l, label: reworded(l.label) })) } : {}) } : d)),
     analyses: plan.analyses.map((spec) => (columnsOf(spec).includes(derivation.id) ? { ...spec, title: reworded(spec.title), ...(spec.rationale ? { rationale: settled(spec.rationale) } : {}) } : spec)),
   };
+}
+
+/** A cut-off that the ROC curve of these same patients gave, and the new columns made with it. */
+export interface RocCut {
+  marker: string;
+  /** What the curve was drawn against; unknown once the curve is no longer in the plan. */
+  outcome?: string;
+  number: number;
+  derivations: string[];
+}
+
+/**
+ * Found from the results, so that the chapter can warn about it. `text` is the
+ * question with the Methods: a number they fix beforehand owes nothing to the
+ * curve, even when the curve happens to give the same one.
+ */
+export function cutsFromRoc(plan: AnalysisPlan, dataset: Dataset, outputs: readonly Pick<AnalysisOutput, "spec" | "results">[], text = ""): RocCut[] {
+  const context = toContext(dataset);
+  const label = (id: string): string => [...context.columns, ...plan.derivations].find((c) => c.id === id)?.label ?? id;
+  const fixed = namesRocCut(text) ? new Set<number>() : numbersIn(text);
+  const curves = outputs.flatMap(({ spec, results }) => {
+    if (spec.type !== "roc" || typeof spec.cutoff === "number") return [];
+    return results.flatMap(({ key, result }) => {
+      const best = result.status === "ok" ? (result.details.cutoff as CutoffPerformance | null | undefined) : null;
+      return best ? [{ marker: key, number: shortest(best), outcome: label(spec.outcome) }] : [];
+    });
+  });
+  // The question about them still names the numbers when the curve itself has been taken out of the plan.
+  const asked = plan.questions.find((q) => q.id === ROC_CUTS && !/stand-in/.test(q.question))?.question ?? "";
+  const found = new Map<string, RocCut>();
+  for (const [id, tree] of formulas(plan, context)) {
+    const derivation = plan.derivations.find((d) => d.id === id);
+    const named = [derivation?.label, ...(derivation?.levels ?? []).map((l) => l.label)].join(" ").match(/\bROC cut-off (\d+(?:\.\d+)?)/);
+    walk(tree, (node) => {
+      if (node.kind !== "binary" || !["<", "<=", ">", ">="].includes(node.op)) return;
+      const [column, value] = node.left.kind === "column" ? [node.left, node.right] : [node.right, node.left];
+      if (column.kind !== "column" || value.kind !== "literal") return;
+      const number = Number(value.value);
+      const curve = curves.find((c) => c.marker === column.id && c.number === number);
+      if (fixed.has(number) || (!curve && Number(named?.[1]) !== number && !asked.includes(`"${label(column.id)}" ${number}`))) return;
+      const key = `${column.id} ${number}`;
+      const cut = found.get(key) ?? { marker: label(column.id), ...(curve ? { outcome: curve.outcome } : {}), number, derivations: [] };
+      if (!cut.derivations.includes(id)) cut.derivations.push(id);
+      found.set(key, cut);
+    });
+  }
+  return [...found.values()];
 }

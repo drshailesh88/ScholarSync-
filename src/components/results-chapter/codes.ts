@@ -10,6 +10,7 @@ import { QUESTION } from "@/lib/results-chapter/ingest/columns";
 import { columnsOf } from "@/lib/results-chapter/plan/questions";
 import type { AnalysisOutput, AnalysisPlan, Column, Dataset, Level, ResultsChapter } from "@/lib/results-chapter/types";
 import { impossibleIn, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
+import { BLANKS_OPEN, listedBlanks, type OpenBlank } from "./open-blanks";
 import { ANALYSES, roleValue } from "./plan-words";
 
 export interface CodedColumn {
@@ -125,7 +126,7 @@ type PlanQuestion = AnalysisPlan["questions"][number];
 
 /** A question about the meaning of codes, asked by its id or its words. */
 export const isAboutCodes = (question: PlanQuestion): boolean =>
-  !question.id.startsWith("order_") && (question.id.startsWith("codes_") || /\bcode[sd]?\b|\bstands? for\b/i.test(question.question));
+  !/^(order|blanks|ready|cutoffs|adjust)_/.test(question.id) && (question.id.startsWith("codes_") || /\bcode[sd]?\b|\bstands? for\b/i.test(question.question));
 
 /** The coded columns such a question is about; their cards ask it already. */
 export const askedOn = (question: PlanQuestion, coded: CodedColumn[]): CodedColumn[] =>
@@ -152,13 +153,19 @@ const quoted = (labels: string[]) => {
 export const PROVISIONAL = "Provisional: please confirm the codes";
 
 /** Writes the mark into the chapter itself, so that the Word file, Studio and a saved copy carry it too. */
-export function markProvisional(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[], impossible: ImpossibleValue[] = []): ResultsChapter {
-  if (open.length + impossible.length === 0) return chapter;
+export function markProvisional(chapter: ResultsChapter, outputs: readonly AnalysisOutput[], plan: AnalysisPlan, open: OpenCodes[], impossible: ImpossibleValue[] = [], blanks: OpenBlank[] = []): ResultsChapter {
+  if (open.length + impossible.length + blanks.length === 0) return chapter;
   const marks: { text: string; script: string }[] = [];
   if (open.length > 0) {
     marks.push({
       text: `<b>${PROVISIONAL}.</b> Nobody has confirmed what the codes in ${quoted(open.map((c) => c.label))} mean. If one is the wrong way round, the results that use it are reversed.`,
       script: `${PROVISIONAL} in ${quoted(open.map((c) => c.label))}.`,
+    });
+  }
+  if (blanks.length > 0) {
+    marks.push({
+      text: `<b>${BLANKS_OPEN}.</b> ${listedBlanks(blanks)}. Nobody has confirmed that a blank means this. If those patients were not asked, or nothing was written down, the results that count them are wrong.`,
+      script: `${BLANKS_OPEN}. ${listedBlanks(blanks)}.`,
     });
   }
   // The file is passed on, so it names the value but not the patient.
@@ -174,7 +181,8 @@ export function markProvisional(chapter: ResultsChapter, outputs: readonly Analy
       const used = withSources(columnsOf(o.spec), plan);
       const labels = open.filter((c) => c.analyses.includes(o.spec.id) || c.columns.some((id) => used.has(id))).map((c) => c.label);
       const values = impossibleIn({ ...plan, analyses: [o.spec] }, impossible);
-      const notes = [...(labels.length > 0 ? [`${PROVISIONAL} in ${quoted(labels)}.`] : []), ...(values.length > 0 ? [`${NOT_FINAL}: ${listed(values)}.`] : [])];
+      const counted = blanks.filter((b) => used.has(b.derivation));
+      const notes = [...(labels.length > 0 ? [`${PROVISIONAL} in ${quoted(labels)}.`] : []), ...(values.length > 0 ? [`${NOT_FINAL}: ${listed(values)}.`] : []), ...(counted.length > 0 ? [`${BLANKS_OPEN}. ${listedBlanks(counted)}.`] : [])];
       return notes.length > 0 ? o.tables.map((t) => [t.id, notes] as const) : [];
     }),
   );

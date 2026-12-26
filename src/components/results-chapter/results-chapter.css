@@ -1089,6 +1089,7 @@ button.rc-levels {
   padding: 1.25rem;
   border-radius: 12px;
   background: var(--rc-raised);
+  align-items: start;
 }
 .rc[data-size="wide"] .rc-editor,
 .rc[data-size="middle"] .rc-editor {
@@ -1130,6 +1131,30 @@ button.rc-levels {
 }
 .rc-chips button + span {
   padding-inline-start: 0;
+}
+.rc-order li > span {
+  padding: 0.45rem 0.7rem 0.45rem 0;
+}
+.rc-order li > span:only-child {
+  padding-inline-start: 0.7rem;
+}
+.rc .rc-not-done {
+  gap: 0;
+  padding: 0;
+  list-style: none;
+}
+.rc-not-done li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block: 0.35rem;
+}
+.rc-not-done li + li {
+  border-block-start: 1px solid var(--rc-line);
+}
+.rc-not-done strong {
+  display: block;
 }
 .rc-filter {
   display: flex;
@@ -1323,6 +1348,25 @@ button.rc-levels {
 }
 .rc-table tbody th {
   min-inline-size: 8.5rem;
+}
+.rc-table > .rc-button {
+  margin-block-start: 0.35rem;
+}
+/* The columns out of sight are hinted at by a shade on the edge they lie behind. */
+.rc-table .rc-scroll[data-beyond="more"] {
+  mask-image: linear-gradient(to left, rgb(0 0 0 / 0.25), #000 2rem);
+}
+.rc:not([data-size="narrow"]) .rc-table [data-wide] table {
+  font-size: 0.8125rem;
+}
+.rc:not([data-size="narrow"]) .rc-table [data-wide] :is(th, td) {
+  padding-inline: 0.22rem;
+}
+.rc:not([data-size="narrow"]) .rc-table [data-wide] td {
+  min-inline-size: 3.3rem;
+}
+.rc:not([data-size="narrow"]) .rc-table [data-wide] tbody th {
+  min-inline-size: 6.2rem;
 }
 .rc-footnotes {
   margin-block-start: 0.5rem;

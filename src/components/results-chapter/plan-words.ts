@@ -247,6 +247,8 @@ export function withField(spec: AnalysisSpec, key: string, value: string | strin
   // Settings for single columns go with those columns, and one test chosen for all replaces them.
   const { variables, predictors, tests, keep } = next as { variables?: string[]; predictors?: string[]; tests?: Record<string, string>; keep?: string[] };
   if (key === "test") delete next.tests;
+  // The order belongs to the groups that had it.
+  if (key === "group") delete next.ordered;
   if (key === "variables" && tests) next.tests = Object.fromEntries(Object.entries(tests).filter(([id]) => variables?.includes(id)));
   if (key === "predictors" && keep) next.keep = keep.filter((id) => predictors?.includes(id));
   return next as unknown as AnalysisSpec;
@@ -319,6 +321,7 @@ export function testInWords(spec: AnalysisSpec, columns: PlanColumns): string {
           ? `${named("test")}`
           : comparisonTests(kindsOf(spec.variables.filter((id) => !spec.tests?.[id])), columns.find((c) => c.id === spec.group)?.levels?.length ?? 2),
         ...Object.entries(spec.tests ?? {}).map(([id, test]) => `${optionLabel(spec.type, "test", test)} for ${labelOf(columns, id)}`),
+        ...(spec.ordered ? ["and a test for trend across the groups in their order"] : []),
       ].join("; ");
     case "paired":
       return spec.test && spec.test !== "auto"

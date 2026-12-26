@@ -43,4 +43,6 @@ it("writes lists and labels as English", () => {
   expect(inSentence("Birth weight")).toBe("birth weight");
   expect(inSentence("Apgar score")).toBe("Apgar score");
   expect(inSentence("BMI")).toBe("BMI");
+  expect(inSentence("Hb (g/dL)")).toBe("Hb (g/dL)");
+  expect(inSentence("Arm circumference")).toBe("arm circumference");
 });

@@ -1,12 +1,14 @@
 /** Makes the first plan, and keeps going when no planner can be reached. */
 import { profileDataset, type IngestResult } from "@/lib/results-chapter/ingest";
 import { autoPlan, NOT_ANSWERED, type GivenRoles } from "@/lib/results-chapter/plan/autoplan";
+import { leaveBlanksOut } from "@/lib/results-chapter/plan/blanks";
 import { toContext } from "@/lib/results-chapter/plan/context";
-import { applyCovariates, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
-import { settleReferences } from "@/lib/results-chapter/plan/references";
+import { isMainOutcome, type LeftOut } from "@/lib/results-chapter/plan/coverage";
+import { settleOnRows } from "@/lib/results-chapter/plan/onRows";
+import { applyCovariates, columnsOf, NOT_SURE, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
 import type { PlannedTables } from "@/lib/results-chapter/plan/plannedTables";
 import { reviewPlan } from "@/lib/results-chapter/plan/schema";
-import type { AnalysisPlan, Dataset } from "@/lib/results-chapter/types";
+import type { AnalysisPlan, AnalysisSpec, Dataset } from "@/lib/results-chapter/types";
 import type { ResultsChapterAdapters } from "./adapters";
 import { askedOn, inWords, isAboutCodes, renameHeadings, type CodedColumn } from "./codes";
 import { isAboutTables, type FollowedTables } from "./planned-tables";
@@ -20,11 +22,16 @@ export interface MadePlan {
   tables: FollowedTables | null;
   /** The headings that went out with the request, whether or not a plan came back. */
   tablesSent: string;
+  /** What the question or the Methods ask for and this plan does not do. */
+  leftOut: LeftOut[];
 }
 
-/** Only here are the rows at hand, so only here can a ratio against a category without events be ruled out. */
+/** Only here are the rows at hand, so what the planner could not see is settled here. */
 const settle = (plan: AnalysisPlan, dataset: Dataset, study: Study, answers: GivenAnswer[] = []): AnalysisPlan =>
-  settleReferences(plan, dataset, [study.question, study.methods, ...answers.map((a) => `${a.question} ${a.answer}`)].join("\n"));
+  settleOnRows(plan, dataset, { text: textOf(study), answers });
+
+/** The question with the Methods, for the rules that look for a word in them. */
+export const textOf = ({ question, methods }: Pick<Study, "question" | "methods">): string => `${question}\n${methods}`;
 
 export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles?: GivenRoles): MadePlan {
   const context = toContext(dataset);
@@ -35,6 +42,7 @@ export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles
     source: "auto",
     tables: null,
     tablesSent: "",
+    leftOut: [],
     warnings: [
       `${reason ? `${reason} ` : ""}Check the groups, the outcome and each analysis before you use it.`,
       ...reviewPlan(plan, context).flatMap((i) => (i.severity === "warning" ? [i.message] : [])),
@@ -54,16 +62,19 @@ export async function choosePlan(study: Study, cleaned: IngestResult, callPlanne
         ...(study.design ? { design: study.design } : {}),
         ...(study.methods.trim() ? { methods: study.methods } : {}),
         ...(tables ? { tables } : {}),
-        ...(answers && study.plan ? { answers, draft: study.plan } : {}),
+        ...(answers && study.plan ? { answers, draft: study.plan, ...(study.leftOut.length > 0 ? { leftOut: study.leftOut } : {}) } : {}),
         profile: profileDataset(dataset),
       },
       signal,
     );
     if (made.source !== "auto") {
+      const plan = settle(made.plan, dataset, study, answers);
+      const lost = answers && study.plan ? lostFrom(study.plan, plan).map(({ title }): LeftOut => ({ what: title, why: NO_LONGER })) : [];
       return {
         source: made.source,
-        plan: settle(made.plan, dataset, study, answers),
-        warnings: made.warnings.filter((w) => !isAboutTables(w)),
+        plan,
+        leftOut: mainFirst([...(made.leftOut ?? []), ...lost.filter((l) => !(made.leftOut ?? []).some((m) => m.what === l.what))]),
+        warnings: made.warnings.filter((w) => !isAboutTables(w) && !(made.leftOut ?? []).some((l) => w === `${l.what}: ${l.why}`)),
         tables: tables && made.tables.length > 0 ? { ...tables, answers: made.tables } : null,
         tablesSent,
       };
@@ -75,9 +86,45 @@ export async function choosePlan(study: Study, cleaned: IngestResult, callPlanne
   }
 }
 
-/** The questions of the plan with their answers, for the planner. What a code means counts only once a person has said so. */
-export function givenAnswers(study: Study, plan: AnalysisPlan, coded: CodedColumn[]): GivenAnswer[] {
-  return plan.questions.flatMap((q) => {
+const NO_LONGER = "It was in your plan before you answered, and this plan does not have it.";
+
+/** What a reader of the chapter must know of the plan's gaps; the rest is said beside the plan. */
+export function gapsToSay(leftOut: readonly LeftOut[], plan: AnalysisPlan): string[] {
+  const lost = leftOut.filter((l) => l.why === NO_LONGER && !isMainOutcome(l) && !plan.analyses.some((spec) => spec.title === l.what));
+  return [
+    ...leftOut.filter(isMainOutcome).map((l) => `The main outcome is not in this chapter. ${l.what}: ${l.why}`),
+    ...(lost.length > 0 ? [`Your answers changed the plan, and it no longer has ${lost.map((l) => `“${l.what}”`).join(" or ")}. Add ${lost.length === 1 ? "it" : "them"} again on the plan page if you want ${lost.length === 1 ? "it" : "them"} in the chapter.`] : []),
+  ];
+}
+
+/** Analyses of one plan that the next no longer does: none has its name, or tests the same columns in the same way. */
+export function lostFrom(before: AnalysisPlan, after: AnalysisPlan): AnalysisSpec[] {
+  const does = (spec: AnalysisSpec, old: AnalysisSpec): boolean => {
+    if (spec.id === old.id || spec.title.toLowerCase() === old.title.toLowerCase()) return true;
+    const columns = columnsOf(spec);
+    return spec.type === old.type && columnsOf(old).every((id) => columns.includes(id));
+  };
+  return before.analyses.filter((old) => !after.analyses.some((spec) => does(spec, old)));
+}
+
+/** Leaves the blanks out without a planner. Only the new columns change: no analysis goes with them. */
+export function blanksLeftOut(plan: AnalysisPlan, dataset: Dataset, answers: GivenAnswer[]): AnalysisPlan {
+  const next = leaveBlanksOut(plan, dataset, answers);
+  const lost = new Set(lostFrom(plan, next).map((spec) => spec.id));
+  return lost.size === 0 ? next : { ...next, analyses: plan.analyses.flatMap((old) => next.analyses.find((spec) => spec.id === old.id) ?? (lost.has(old.id) ? old : [])) };
+}
+
+/** A chapter without its main outcome is the first thing to know. */
+const mainFirst = (entries: LeftOut[]): LeftOut[] => [...entries.filter(isMainOutcome), ...entries.filter((e) => !isMainOutcome(e))];
+
+/** Asked again until a person answers: silence is not sent as if it were their word. */
+const UNSAID = /^(blanks|ready|cutoffs|adjust)_/;
+
+/** The questions of the plan with their answers, for the planner. What a code or a blank means counts only once a person has said so. */
+export function givenAnswers(study: Study, questions: AnalysisPlan["questions"], coded: CodedColumn[], must: readonly string[] = []): GivenAnswer[] {
+  return questions.flatMap((q) => {
+    if (must.includes(q.id) && [undefined, "", NOT_SURE].includes(study.answers[q.id])) return [];
+    if (UNSAID.test(q.id) && study.answers[q.id] === undefined) return [];
     const columns = askedOn(q, coded);
     if (columns.length > 0) {
       const known = columns.filter((c) => c.confirmed);

@@ -7,7 +7,9 @@ import type { AnalysisPlan, CleaningChange, Level } from "@/lib/results-chapter/
 import { inOrder, inWords, isAboutCodes, isOpen, isUnnamed, type CodedColumn } from "./codes";
 import type { ImpossibleValue } from "./impossible";
 import { ImpossibleValues } from "./impossible-values";
-import { isElsewhere, isNewUpload, needsWords, PLANNED_ROWS } from "./planned-tables";
+import type { OpenBlank } from "./open-blanks";
+import { writtenAnswer } from "./own-words";
+import { isNewUpload } from "./planned-tables";
 import { openRoles } from "./planning";
 import { Button, Fold, Notice, plural, Question, StepHeading } from "./ui";
 
@@ -18,6 +20,11 @@ export interface ConfirmStepProps {
   coded: CodedColumn[];
   /** The plan's questions, less those the codes answer. */
   questions: AnalysisPlan["questions"];
+  /** Ids of questions for which nothing may be assumed: the plan counts a blank as an answer. */
+  must: string[];
+  blanks: OpenBlank[];
+  /** What an answer means for these patients. */
+  noteOn: (question: AnalysisPlan["questions"][number], answer: string) => string | undefined;
   answers: Record<string, string>;
   busy: string | null;
   problem: string | null;
@@ -32,7 +39,7 @@ export interface ConfirmStepProps {
 const signature = (c: CodedColumn) => JSON.stringify([c.levels, c.doubt]);
 const named = (levels: Level[]) => levels.every((l) => l.label.trim() !== "");
 
-export function ConfirmStep({ coded, questions, answers, busy, problem, onConfirm, onAnswer, onUse, impossible, onCorrect }: ConfirmStepProps) {
+export function ConfirmStep({ coded, questions, must, blanks, noteOn, answers, busy, problem, onConfirm, onAnswer, onUse, impossible, onCorrect }: ConfirmStepProps) {
   const [drafts, setDrafts] = useState<CodeNames>({});
   const [apart, setApart] = useState<string[]>([]);
   const [changing, setChanging] = useState<string[]>([]);
@@ -60,10 +67,11 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
       onConfirm={(levels) => confirm(columns, levels)}
     />
   );
-  const aboutCodes = questions.filter(isAboutCodes);
+  const aboutCodes = questions.filter((q) => isAboutCodes(q) && !must.includes(q.id));
   // What the plan could not tell from the sheet stands first, and stays there once it is answered.
   const roles = questions.filter((q) => q.assumed === NOT_ANSWERED);
-  const aboutStudy = questions.filter((q) => !isAboutCodes(q) && !roles.includes(q));
+  const aboutBlanks = questions.filter((q) => must.includes(q.id) && !roles.includes(q));
+  const aboutStudy = questions.filter((q) => !isAboutCodes(q) && !roles.includes(q) && !aboutBlanks.includes(q));
   const unsettled = openRoles({ questions }, answers);
 
   const confirm = (columns: CodedColumn[], levels: Level[]) => {
@@ -72,8 +80,8 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
     setDrafts((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !(id in names))));
     onConfirm(names, columns.length === 1 ? `Confirmed the codes of ${columns[0].label}` : `Confirmed the codes of ${columns.length} columns`);
   };
-  const rows = questions.find((q) => q.id === PLANNED_ROWS);
-  const unwritten = rows !== undefined && needsWords(answers[rows.id] ?? "");
+  const isUnwritten = (q: AnalysisPlan["questions"][number]) => writtenAnswer(q, answers[q.id] ?? "")?.empty === true;
+  const unwritten = questions.some((q) => !isAboutCodes(q) && isUnwritten(q));
   const use = () => {
     if (unwritten) return setAsked(true);
     const typed = cards.flatMap((columns) => {
@@ -103,6 +111,16 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
       )}
 
       <ImpossibleValues values={impossible} onCorrect={onCorrect} />
+
+      {aboutBlanks.length > 0 && (
+        <div className="rc-block">
+          <h3>What does a blank mean?</h3>
+          <p className="rc-small">The plan counts these blanks as an answer. Only your proforma can tell if that is right, so nothing is chosen for you.</p>
+          {aboutBlanks.map((q) => (
+            <StudyQuestion key={q.id} question={q} assumed="" answer={answers[q.id] ?? ""} short={asked} onAnswer={(answer, typing) => onAnswer(q.id, answer, typing)} />
+          ))}
+        </div>
+      )}
 
       {coded.length + aboutCodes.length > 0 && (
         <div className="rc-block">
@@ -139,10 +157,8 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
         <div className="rc-block">
           <h3>{aboutStudy.length === 1 ? "One question about the study" : `${aboutStudy.length} questions about the study`}</h3>
           <p className="rc-small">The usual answer is already chosen. Change what is wrong, or ask your guide and come back.</p>
-          {aboutStudy.map((q) => q.id === PLANNED_ROWS ? (
-            <RowsQuestion key={q.id} question={q} answer={answers[q.id] ?? q.assumed} short={asked && unwritten} onAnswer={(answer, typing) => onAnswer(q.id, answer, typing)} />
-          ) : (
-            <Question key={q.id} question={q.question} options={q.options} multiple={q.multiple} assumed={q.assumed} value={answers[q.id] ?? q.assumed} onChange={(answer) => onAnswer(q.id, answer)} note={/I will say which/.test(answers[q.id] ?? "") ? "Choose the test for each column in the next step: chi-square for separate kinds." : undefined} />
+          {aboutStudy.map((q) => (
+            <StudyQuestion key={q.id} question={q} assumed={q.assumed} answer={answers[q.id] ?? q.assumed} note={noteOn(q, answers[q.id] ?? q.assumed)} short={asked} onAnswer={(answer, typing) => onAnswer(q.id, answer, typing)} />
           ))}
         </div>
       )}
@@ -155,6 +171,7 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
           {!busy && <ArrowRight size={16} aria-hidden />}
         </Button>
         {unsettled && <p className="rc-small">{unsettled.text}</p>}
+        {blanks.length > 0 && <p className="rc-small">You have not said yet what a blank means. You can go on, but the results will be marked “Provisional” until you do.</p>}
         {waiting.length > 0 && (
           <p className="rc-small">
             The codes of {plural(waiting.length, "column")} are not confirmed yet. You can go on, but the results will be marked “Provisional” until they are.
@@ -165,23 +182,29 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
   );
 }
 
-/** Rows of the planned tables that the sheet has no column for. The words are kept as they are typed, so that nothing on the screen moves when the box is left. */
-function RowsQuestion({ question: q, answer, short, onAnswer }: { question: AnalysisPlan["questions"][number]; answer: string; short: boolean; onAnswer: (answer: string, typing?: string) => void }) {
+/** One of the plan's questions. Some answers need words of the person's own; these are kept as they are typed, so that nothing on the screen moves when the box is left. */
+function StudyQuestion({ question: q, answer, assumed, note, short, onAnswer }: {
+  question: AnalysisPlan["questions"][number];
+  answer: string;
+  assumed: string;
+  note?: string;
+  /** The person tried to go on. */
+  short: boolean;
+  onAnswer: (answer: string, typing?: string) => void;
+}) {
   const id = useId();
-  // An answer written before comes back among the options; it belongs in the box.
-  const options = q.options.filter((o) => !isElsewhere(o) || needsWords(o));
-  const elsewhere = options.find(needsWords) ?? "";
-  const start = elsewhere.replace(/\s*\(write which\)$/, "");
-  const chosen = isElsewhere(answer);
-  const written = chosen && !needsWords(answer) ? answer.slice(start.length).replace(/^:\s?/, "") : "";
+  const written = writtenAnswer(q, answer);
+  const byColumn = /I will say which/.test(answer) ? "Choose the test for each column in the next step: chi-square for separate kinds." : undefined;
+  if (!written) return <Question question={q.question} options={q.options} multiple={q.multiple} assumed={assumed} value={answer} onChange={(option) => onAnswer(option)} note={note ?? byColumn} />;
+  const missing = short && written.empty;
   return (
     <div className="rc-rows-question">
-      <Question question={q.question} options={options} assumed={isElsewhere(q.assumed) ? "" : q.assumed} value={chosen ? elsewhere : answer} onChange={(option) => onAnswer(option)} />
-      {chosen && (
+      <Question question={q.question} options={written.options} assumed={written.options.includes(assumed) ? assumed : ""} value={written.chosen ? written.option : answer} onChange={(option) => onAnswer(option)} note={written.chosen ? undefined : note} />
+      {written.chosen && (
         <div className="rc-field">
-          <label htmlFor={id}>Which column is it?</label>
-          <input id={id} value={written} maxLength={800} placeholder="ACR is the column Urine protein" aria-invalid={short || undefined} onChange={(e) => onAnswer(e.target.value.trim() ? `${start}: ${e.target.value.trimStart()}` : elsewhere, "words")} />
-          {short && <p className="rc-field-error">Write which column it is, or choose another answer.</p>}
+          <label htmlFor={id}>{written.label}</label>
+          <input id={id} value={written.text} maxLength={800} placeholder={written.example} aria-invalid={missing || undefined} onChange={(e) => onAnswer(written.answer(e.target.value), "words")} />
+          {missing && <p className="rc-field-error">{written.short}</p>}
         </div>
       )}
       {isNewUpload(answer) && <p className="rc-small">Add the columns to your file in Excel, then choose it again on the Upload step. Your question and tables stay. If you go on now, these rows are left out.</p>}

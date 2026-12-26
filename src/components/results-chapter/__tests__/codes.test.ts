@@ -65,15 +65,15 @@ describe("coded columns", () => {
 describe("answers for the second plan", () => {
   it("sends the first plan with every answer and the names of the codes", async () => {
     const cleaned = sheet({ arm: [{ value: 1, label: "Mesh" }, { value: 2, label: "Suture" }] });
-    const answers = givenAnswers({ ...study, answers: { q2: "" } }, plan, codedColumns(cleaned, plan, { arm: true }));
+    const answers = givenAnswers({ ...study, answers: { q2: "" } }, plan.questions, codedColumns(cleaned, plan, { arm: true }));
     expect(answers).toEqual([
       { question: 'What do the codes 1, 2 in "Arm" stand for?', answer: "1 = Mesh, 2 = Suture" },
       { question: "Which patients count?", answer: "None of these" },
     ]);
     // Codes nobody has confirmed are not passed off as answered.
-    expect(givenAnswers(study, plan, codedColumns(sheet(), plan, {})).map((a) => a.question)).toEqual(["Which patients count?"]);
+    expect(givenAnswers(study, plan.questions, codedColumns(sheet(), plan, {})).map((a) => a.question)).toEqual(["Which patients count?"]);
     const asked: unknown[] = [];
-    const planner = async (input: PlannerInput): Promise<PlanResult> => (asked.push([input.answers, input.draft]), { plan, source: "model", warnings: [], provisional: [], tables: [], calls: 1 });
+    const planner = async (input: PlannerInput): Promise<PlanResult> => (asked.push([input.answers, input.draft]), { plan, source: "model", warnings: [], provisional: [], tables: [], leftOut: [], calls: 1 });
     await choosePlan(study, cleaned, planner, new AbortController().signal, null);
     await choosePlan({ ...study, plan }, cleaned, planner, new AbortController().signal, null, answers);
     expect(asked).toEqual([[undefined, undefined], [answers, plan]]);

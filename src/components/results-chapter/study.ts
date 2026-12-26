@@ -1,5 +1,6 @@
 /** Everything the person has decided. One value, so undo covers all of it. */
 import type { Overrides } from "@/lib/results-chapter/ingest";
+import type { LeftOut } from "@/lib/results-chapter/plan/coverage";
 import type { AnalysisPlan, CleaningChange, CleaningQuestion } from "@/lib/results-chapter/types";
 
 import type { FollowedTables, GivenTables } from "./planned-tables";
@@ -18,6 +19,8 @@ export interface Study {
   plan: AnalysisPlan | null;
   planSource: PlanSource | null;
   planWarnings: string[];
+  /** Asked for and not in the plan, a missing main outcome first. */
+  leftOut: LeftOut[];
   /** Tables the person plans to show, or those of a similar study. The pasted text stays in this browser. */
   tables: GivenTables | null;
   /** The headings that were sent for this plan, and what became of each table. Null when none were followed. */
@@ -50,6 +53,7 @@ export const NEW_STUDY: Study = {
   plan: null,
   planSource: null,
   planWarnings: [],
+  leftOut: [],
   tables: null,
   planTables: null,
   tablesSent: "",
