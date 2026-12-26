@@ -28,7 +28,8 @@ import { labelOf, planColumns } from "./plan-words";
 import { PlanStep } from "./plan-step";
 import { impossibleIn, impossibleValues, type ImpossibleValue } from "./impossible";
 import { answerBasicPlan, choosePlan, givenAnswers, openRoles, renameInBasicPlan, type MadePlan } from "./planning";
-import { NEW_STUDY, type Problem, type Study } from "./study";
+import { madeFrom, standing, tablesWarning, useStripped, type FollowedTables } from "./planned-tables";
+import { NEW_STUDY, purposeOf, type Problem, type Study } from "./study";
 import { Trail, type StepId, type TrailStep } from "./trail";
 import { Button, IconButton, plural } from "./ui";
 import { UploadStep } from "./upload-step";
@@ -242,7 +243,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
         setHistory((h) => {
           // The sample's question goes with the sample; one the person typed stays, even if typed while the file was read.
           const question = h.present.question === sample?.question ? "" : h.present.question;
-          return startHistory({ ...NEW_STUDY, question, design: h.present.design, methods: h.present.methods, ...start });
+          return startHistory({ ...NEW_STUDY, question, design: h.present.design, methods: h.present.methods, tables: h.present.tables, ...start });
         });
         setNews(`${book.fileName} is open: ${plural(result.dataset.rows.length, "patient")}.`);
       }, fileProblem),
@@ -264,7 +265,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     [go, open],
   );
   const openSample = useCallback(() => {
-    if (sample) void open((e) => e.adopt(sample.workbook), 0, true, { question: sample.question, design: "", methods: "", overrides: sample.overrides });
+    if (sample) void open((e) => e.adopt(sample.workbook), 0, true, { question: sample.question, design: "", methods: "", tables: null, overrides: sample.overrides });
   }, [open, sample]);
   const started = useRef(false);
   useEffect(() => {
@@ -296,32 +297,53 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     };
   }, [clean, cleaned?.key, isOpen, overridesKey]);
 
+  // ── Planned tables ───────────────────────────────────────────────────────
+  const sheet = cleaned?.result ?? null;
+  const profile = useMemo(() => (sheet ? profileDataset(sheet.dataset) : null), [sheet]);
+  const stripped = useStripped(study, profile, step === "upload" && !saved);
+  /** The headings that the person has seen and left standing. */
+  const tablesText = useMemo(() => (stripped && study.tables ? standing(stripped.text, study.tables.removed).text : ""), [stripped, study.tables]);
+  const canFollow = adapters.callPlanner !== null;
+  const purpose = useMemo(() => purposeOf(study, canFollow), [canFollow, study]);
+  const madeForOther = study.plan !== null && study.planFor !== purpose;
+  /** Nothing leaves that was not on the screen: after a change that could show other words, the person looks again first. */
+  const mustLook = () => {
+    if (!canFollow || !study.tables?.raw.trim() || stripped?.from === madeFrom(study)) return false;
+    setProblem({ step: "upload", problem: { title: "Please look at your tables once more", message: "Your question has changed, so other words of your tables may be kept. Read what will be sent, then go on.", calm: true } });
+    go("upload");
+    return true;
+  };
+
   const makePlan = useCallback(
     async (from: Study, result: IngestResult, answers?: GivenAnswer[]): Promise<MadePlan> => {
-      if (opened?.isSample && sample && from.question === sample.question && !from.plan && JSON.stringify(from.overrides) === JSON.stringify(sample.overrides)) {
-        return { plan: sample.plan, source: "sample", warnings: [] };
+      if (opened?.isSample && sample && from.question === sample.question && !from.plan && !(canFollow && tablesText) && JSON.stringify(from.overrides) === JSON.stringify(sample.overrides)) {
+        return { plan: sample.plan, source: "sample", warnings: [], tables: null, tablesSent: "" };
       }
       planner.current = new AbortController();
-      return choosePlan(from, result, adapters.callPlanner, planner.current.signal, answers);
+      return choosePlan(from, result, adapters.callPlanner, planner.current.signal, from.tables && tablesText ? { source: from.tables.source, text: tablesText } : null, answers);
     },
-    [adapters.callPlanner, opened?.isSample, sample],
+    [adapters.callPlanner, canFollow, opened?.isSample, sample, tablesText],
   );
   const takePlan = useCallback(
     (made: MadePlan, result: IngestResult, label: string, also: Partial<Study> = {}) =>
       change(
-        (s) => ({ plan: made.plan, planSource: made.source, planWarnings: made.warnings, answers: {}, planNames: namesUsed(result.dataset.columns, made.plan), ...also, planFrom: also.overrides ?? s.overrides }),
+        (s) => ({ plan: made.plan, planSource: made.source, planWarnings: made.warnings, planTables: made.tables, tablesSent: made.tablesSent, planFor: purpose, answers: {}, planNames: namesUsed(result.dataset.columns, made.plan), ...also, planFrom: also.overrides ?? s.overrides }),
         label,
       ),
-    [change],
+    [change, purpose],
   );
 
   const planText = adapters.callPlanner ? "Choosing the tests" : "Making the plan";
   const toPlan = () => {
     if (study.plan) return go("plan");
+    newPlan("clean");
+  };
+  const newPlan = (at: StepId) => {
+    if (mustLook()) return;
     onward.current = false;
-    void work("clean", { what: "plan", text: planText }, async (still) => {
+    void work(at, { what: "plan", text: planText }, async (still) => {
       const result = await clean(study.overrides);
-      const made = await makePlan(study, result);
+      const made = await makePlan({ ...study, plan: null, answers: {} }, result);
       if (!still()) return;
       takePlan(made, result, "Made the plan");
       const { coded, questions } = toConfirm(made.plan, result, study.codes);
@@ -331,7 +353,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   };
   const useBasicPlan = () => planner.current?.abort();
 
-  const runAll = async (from: Study, plan: AnalysisPlan, still: () => boolean) => {
+  const runAll = async (from: Study, plan: AnalysisPlan, followed: FollowedTables | null, still: () => boolean) => {
     const sheet = await clean(from.overrides);
     const open = unexplained(from, plan, sheet);
     const { samePatient, copies } = repeatsIn(sheet, from.overrides);
@@ -340,7 +362,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     });
     if (!still()) return;
     const unsettled = openRoles(plan, from.answers);
-    const first = [...(unsettled ? [unsettled.text] : []), ...(samePatient || copies ? [REPEATS_WARNING] : [])];
+    const first = [...(unsettled ? [unsettled.text] : []), ...(samePatient || copies ? [REPEATS_WARNING] : []), ...tablesWarning(from.tables, followed, plan)];
     const run = first.length > 0 ? { ...made, chapter: { ...made.chapter, warnings: [...first, ...made.chapter.warnings] } } : made;
     setFinished({ key: runKey({ ...from, plan }), run, plan, open, impossible: impossibleIn(plan, impossibleValues(sheet)), cleaning: cleaningForPolish(sheet) });
     setNews("Your chapter is ready.");
@@ -348,17 +370,20 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   };
   const toChapter = () => {
     const { plan } = study;
-    if (plan) void work("plan", { what: "run", text: "Running the tests" }, (still) => runAll(study, plan, still));
+    if (plan) void work("plan", { what: "run", text: "Running the tests" }, (still) => runAll(study, plan, study.planTables, still));
   };
-  const straightThrough = () =>
+  const straightThrough = () => {
+    if (mustLook()) return;
     void work("upload", { what: "plan", text: planText }, async (still) => {
-      let from = study;
+      let from: Study = madeForOther ? { ...study, plan: null, answers: {} } : study;
+      let followed = study.planTables;
       if (!from.plan) {
         const result = await clean(study.overrides);
-        const made = await makePlan(study, result);
+        const made = await makePlan(from, result);
         if (!still()) return;
         takePlan(made, result, "Made the plan");
-        from = { ...study, plan: made.plan };
+        from = { ...from, plan: made.plan };
+        followed = made.tables;
         const { coded, questions } = toConfirm(made.plan, result, study.codes);
         if (made.source !== "sample" && (coded.some((c) => !c.isGrade) || questions.length > 0 || impossibleIn(made.plan, impossibleValues(result)).length > 0)) {
           onward.current = true;
@@ -366,8 +391,9 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
           return go("confirm");
         }
       }
-      if (from.plan) await runAll(from, from.plan, still);
+      if (from.plan) await runAll(from, from.plan, followed, still);
     });
+  };
 
   // ── Codes and answers ────────────────────────────────────────────────────
   const nameCodes = (s: Study, names: CodeNames): Pick<Study, "overrides" | "codes"> => ({
@@ -377,7 +403,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
   /** Makes the plan fit the names and answers given since it was made. An unchanged plan is kept. */
   const matchPlan = (at: StepId, names: CodeNames = {}) => {
     const first = study.plan;
-    if (!first) return;
+    if (!first || (adapters.callPlanner && study.planSource !== "auto" && mustLook())) return;
     const now: Study = { ...study, ...nameCodes(study, names) };
     const asksPlanner = adapters.callPlanner !== null && study.planSource !== "auto";
     void work(at, { what: "plan", text: "Fitting the plan to your answers", again: true }, async (still) => {
@@ -387,15 +413,17 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       const renamed = named !== study.planNames;
       const answered = isAnswered(study, questions);
       let plan = first;
+      let followed = study.planTables;
       const kept = { overrides: now.overrides, codes: now.codes, answers: study.answers };
       if (asksPlanner && (renamed || answered)) {
         const made = await makePlan(now, after, givenAnswers(now, first, coded));
         if (!still()) return;
         const failed = made.source === "auto";
         plan = failed ? renameHeadings(first, before.dataset, after.dataset) : made.plan;
+        if (!failed) followed = made.tables;
         takePlan(
           failed
-            ? { plan, source: study.planSource ?? "model", warnings: ["This is still the first plan: it could not be changed to match your answers just now. Check each analysis against them, or try again."] }
+            ? { plan, source: study.planSource ?? "model", warnings: ["This is still the first plan: it could not be changed to match your answers just now. Check each analysis against them, or try again."], tables: study.planTables, tablesSent: study.tablesSent }
             : made,
           after,
           "Changed the plan to match your answers",
@@ -410,7 +438,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       }
       if (!onward.current) return go("plan");
       onward.current = false;
-      await runAll({ ...now, plan }, plan, still);
+      await runAll({ ...now, plan }, plan, followed, still);
     });
   };
 
@@ -447,19 +475,19 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
     }, "Answered a question about the sheet");
   const chooseSheet = (sheet: string) => change({ overrides: { sheet }, undone: [], asked: [], plan: null, planSource: null, planWarnings: [], answers: {}, codes: {} }, `Chose the sheet "${sheet}"`);
 
-  const answerPlan = (id: string, answer: string) =>
+  const answerPlan = (id: string, answer: string, typing?: string) =>
     change(
       (s) => ({
         answers: { ...s.answers, [id]: answer },
         ...(s.planSource === "auto" && s.plan && result ? { plan: answerBasicPlan(s, s.plan, result.dataset, id, answer) } : {}),
       }),
       "Answered a question about the plan",
+      typing,
     );
 
   // ── What the steps show ──────────────────────────────────────────────────
   const { plan } = study;
   const context = useMemo(() => (result ? toContext(result.dataset) : null), [result]);
-  const profile = useMemo(() => (result ? profileDataset(result.dataset) : null), [result]);
   const columns = useMemo(() => (result ? planColumns(result.dataset, plan?.derivations ?? []) : []), [result, plan?.derivations]);
   const issues = useMemo(() => (plan && context ? reviewPlan(plan, context) : []), [plan, context]);
   const { coded, questions } = useMemo(() => (plan && result ? toConfirm(plan, result, study.codes) : { coded: [], questions: [] }), [plan, result, study.codes]);
@@ -615,6 +643,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             onFile={openFile}
             onSample={openSample}
             onStudy={(patch) => change(patch, `Edited the ${Object.keys(patch)[0]}`, Object.keys(patch)[0])}
+            tables={{ tables: study.tables, stripped, hasSheet: profile !== null, canFollow, onTables: (tables, label, typing) => change({ tables }, label, typing) }}
             onSheet={chooseSheet}
             onNext={() => go("clean")}
             onAll={straightThrough}
@@ -653,6 +682,9 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
             questions={questions}
             openCodes={openCodes}
             impossible={impossible}
+            tablesText={tablesText}
+            madeForOther={madeForOther}
+            onNewPlan={() => newPlan("plan")}
             outOfStep={outOfStep}
             onConfirm={() => go("confirm")}
             onReplan={() => matchPlan("plan")}
@@ -702,7 +734,7 @@ export function ResultsChapter({ adapters, startWithSample = false }: ResultsCha
       <footer className="rc-foot">
         <LockSimple size={15} aria-hidden />
         <p>
-          Your sheet is read and tested on this computer. {adapters.callPlanner ? "Patient rows are never sent anywhere; only column names and summaries are used to choose the tests." : "Nothing in it is sent anywhere."}
+          Your sheet is read and tested on this computer. {adapters.callPlanner ? `Patient rows are never sent anywhere; only your question, column names and summaries${study.tables ? ", and the table headings shown to you," : ""} are used to choose the tests.` : "Nothing in it is sent anywhere."}
         </p>
       </footer>
     </div>

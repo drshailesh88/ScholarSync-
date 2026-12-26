@@ -4,16 +4,22 @@ import { autoPlan, NOT_ANSWERED, type GivenRoles } from "@/lib/results-chapter/p
 import { toContext } from "@/lib/results-chapter/plan/context";
 import { applyCovariates, type GivenAnswer } from "@/lib/results-chapter/plan/questions";
 import { settleReferences } from "@/lib/results-chapter/plan/references";
+import type { PlannedTables } from "@/lib/results-chapter/plan/plannedTables";
 import { reviewPlan } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, Dataset } from "@/lib/results-chapter/types";
 import type { ResultsChapterAdapters } from "./adapters";
 import { askedOn, inWords, isAboutCodes, renameHeadings, type CodedColumn } from "./codes";
+import { isAboutTables, type FollowedTables } from "./planned-tables";
 import type { PlanSource, Study } from "./study";
 
 export interface MadePlan {
   plan: AnalysisPlan;
   source: PlanSource;
   warnings: string[];
+  /** What became of the planned tables; null when they were not followed. */
+  tables: FollowedTables | null;
+  /** The headings that went out with the request, whether or not a plan came back. */
+  tablesSent: string;
 }
 
 /** Only here are the rows at hand, so only here can a ratio against a category without events be ruled out. */
@@ -27,6 +33,8 @@ export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles
   return {
     plan,
     source: "auto",
+    tables: null,
+    tablesSent: "",
     warnings: [
       `${reason ? `${reason} ` : ""}Check the groups, the outcome and each analysis before you use it.`,
       ...reviewPlan(plan, context).flatMap((i) => (i.severity === "warning" ? [i.message] : [])),
@@ -35,8 +43,9 @@ export function basicPlan(study: Study, dataset: Dataset, reason?: string, roles
 }
 
 /** Asks for a plan, or with `answers` for a revision of the one in `study`. */
-export async function choosePlan(study: Study, cleaned: IngestResult, callPlanner: ResultsChapterAdapters["callPlanner"], signal: AbortSignal, answers?: GivenAnswer[]): Promise<MadePlan> {
+export async function choosePlan(study: Study, cleaned: IngestResult, callPlanner: ResultsChapterAdapters["callPlanner"], signal: AbortSignal, tables: PlannedTables | null, answers?: GivenAnswer[]): Promise<MadePlan> {
   const { dataset } = cleaned;
+  const tablesSent = tables?.text ?? "";
   if (!callPlanner) return basicPlan(study, dataset);
   try {
     const made = await callPlanner(
@@ -44,15 +53,25 @@ export async function choosePlan(study: Study, cleaned: IngestResult, callPlanne
         question: study.question,
         ...(study.design ? { design: study.design } : {}),
         ...(study.methods.trim() ? { methods: study.methods } : {}),
+        ...(tables ? { tables } : {}),
         ...(answers && study.plan ? { answers, draft: study.plan } : {}),
         profile: profileDataset(dataset),
       },
       signal,
     );
-    if (made.source !== "auto") return { ...made, plan: settle(made.plan, dataset, study, answers) };
-    return basicPlan(study, dataset, `Your question could not be turned into a plan this time, so this one was made from the column names${study.methods.trim() ? " and does not follow your protocol’s methods" : ""}.`);
+    if (made.source !== "auto") {
+      return {
+        source: made.source,
+        plan: settle(made.plan, dataset, study, answers),
+        warnings: made.warnings.filter((w) => !isAboutTables(w)),
+        tables: tables && made.tables.length > 0 ? { ...tables, answers: made.tables } : null,
+        tablesSent,
+      };
+    }
+    const reason = `Your question could not be turned into a plan this time, so this one was made from the column names${study.methods.trim() ? " and does not follow your protocol’s methods" : ""}.`;
+    return { ...basicPlan(study, dataset, reason), tablesSent };
   } catch {
-    return basicPlan(study, dataset, signal.aborted ? undefined : "The planner could not be reached just now, so this plan was made from the column names.");
+    return { ...basicPlan(study, dataset, signal.aborted ? undefined : "The planner could not be reached just now, so this plan was made from the column names."), tablesSent };
   }
 }
 

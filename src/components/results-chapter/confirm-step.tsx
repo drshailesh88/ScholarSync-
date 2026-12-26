@@ -7,6 +7,7 @@ import type { AnalysisPlan, CleaningChange, Level } from "@/lib/results-chapter/
 import { inOrder, inWords, isAboutCodes, isOpen, isUnnamed, type CodedColumn } from "./codes";
 import type { ImpossibleValue } from "./impossible";
 import { ImpossibleValues } from "./impossible-values";
+import { isElsewhere, isNewUpload, needsWords, PLANNED_ROWS } from "./planned-tables";
 import { openRoles } from "./planning";
 import { Button, Fold, Notice, plural, Question, StepHeading } from "./ui";
 
@@ -21,7 +22,7 @@ export interface ConfirmStepProps {
   busy: string | null;
   problem: string | null;
   onConfirm: (names: CodeNames, label: string) => void;
-  onAnswer: (questionId: string, answer: string) => void;
+  onAnswer: (questionId: string, answer: string, typing?: string) => void;
   /** Goes on with everything as it stands; `names` are codes the person named without pressing "This is right". */
   onUse: (names: CodeNames) => void;
   impossible: ImpossibleValue[];
@@ -35,6 +36,7 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
   const [drafts, setDrafts] = useState<CodeNames>({});
   const [apart, setApart] = useState<string[]>([]);
   const [changing, setChanging] = useState<string[]>([]);
+  const [asked, setAsked] = useState(false);
 
   // Columns with the same codes and names are confirmed together, unless one decides a direction.
   const cards: CodedColumn[][] = [];
@@ -70,7 +72,10 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
     setDrafts((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !(id in names))));
     onConfirm(names, columns.length === 1 ? `Confirmed the codes of ${columns[0].label}` : `Confirmed the codes of ${columns.length} columns`);
   };
+  const rows = questions.find((q) => q.id === PLANNED_ROWS);
+  const unwritten = rows !== undefined && needsWords(answers[rows.id] ?? "");
   const use = () => {
+    if (unwritten) return setAsked(true);
     const typed = cards.flatMap((columns) => {
       const levels = drafts[columns[0].id];
       return levels && named(levels) ? columns.map((c) => [c.id, levels] as const) : [];
@@ -134,7 +139,9 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
         <div className="rc-block">
           <h3>{aboutStudy.length === 1 ? "One question about the study" : `${aboutStudy.length} questions about the study`}</h3>
           <p className="rc-small">The usual answer is already chosen. Change what is wrong, or ask your guide and come back.</p>
-          {aboutStudy.map((q) => (
+          {aboutStudy.map((q) => q.id === PLANNED_ROWS ? (
+            <RowsQuestion key={q.id} question={q} answer={answers[q.id] ?? q.assumed} short={asked && unwritten} onAnswer={(answer, typing) => onAnswer(q.id, answer, typing)} />
+          ) : (
             <Question key={q.id} question={q.question} options={q.options} multiple={q.multiple} assumed={q.assumed} value={answers[q.id] ?? q.assumed} onChange={(answer) => onAnswer(q.id, answer)} note={/I will say which/.test(answers[q.id] ?? "") ? "Choose the test for each column in the next step: chi-square for separate kinds." : undefined} />
           ))}
         </div>
@@ -155,6 +162,30 @@ export function ConfirmStep({ coded, questions, answers, busy, problem, onConfir
         )}
       </div>
     </section>
+  );
+}
+
+/** Rows of the planned tables that the sheet has no column for. The words are kept as they are typed, so that nothing on the screen moves when the box is left. */
+function RowsQuestion({ question: q, answer, short, onAnswer }: { question: AnalysisPlan["questions"][number]; answer: string; short: boolean; onAnswer: (answer: string, typing?: string) => void }) {
+  const id = useId();
+  // An answer written before comes back among the options; it belongs in the box.
+  const options = q.options.filter((o) => !isElsewhere(o) || needsWords(o));
+  const elsewhere = options.find(needsWords) ?? "";
+  const start = elsewhere.replace(/\s*\(write which\)$/, "");
+  const chosen = isElsewhere(answer);
+  const written = chosen && !needsWords(answer) ? answer.slice(start.length).replace(/^:\s?/, "") : "";
+  return (
+    <div className="rc-rows-question">
+      <Question question={q.question} options={options} assumed={isElsewhere(q.assumed) ? "" : q.assumed} value={chosen ? elsewhere : answer} onChange={(option) => onAnswer(option)} />
+      {chosen && (
+        <div className="rc-field">
+          <label htmlFor={id}>Which column is it?</label>
+          <input id={id} value={written} maxLength={800} placeholder="ACR is the column Urine protein" aria-invalid={short || undefined} onChange={(e) => onAnswer(e.target.value.trim() ? `${start}: ${e.target.value.trimStart()}` : elsewhere, "words")} />
+          {short && <p className="rc-field-error">Write which column it is, or choose another answer.</p>}
+        </div>
+      )}
+      {isNewUpload(answer) && <p className="rc-small">Add the columns to your file in Excel, then choose it again on the Upload step. Your question and tables stay. If you go on now, these rows are left out.</p>}
+    </div>
   );
 }
 

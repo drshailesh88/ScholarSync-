@@ -2,6 +2,7 @@ import { useId, useRef, useState, type DragEvent } from "react";
 import { ArrowRight, FileXls, UploadSimple } from "@phosphor-icons/react";
 import type { RecordSummary } from "./adapters";
 import type { OpenedBook } from "./engine";
+import { GiveTables, type GiveTablesProps } from "./planned-tables-parts";
 import { SheetView } from "./sheet-view";
 import { Button, Fold, Notice, plural, Select, StepHeading } from "./ui";
 import { DESIGNS } from "./plan-words";
@@ -21,6 +22,7 @@ export interface UploadStepProps {
   onFile: (file: File) => void;
   onSample: () => void;
   onStudy: (change: Partial<Pick<Study, "question" | "design" | "methods">>) => void;
+  tables: GiveTablesProps;
   onSheet: (sheet: string) => void;
   onNext: () => void;
   onAll: () => void;
@@ -72,7 +74,7 @@ export function UploadStep(props: UploadStepProps) {
       />
 
       {problem && (
-        <Notice tone="bad" title={problem.title} actions={<Button onClick={pick}>Choose another file</Button>}>
+        <Notice tone={problem.calm ? "caution" : "bad"} title={problem.title} actions={problem.calm ? undefined : <Button onClick={pick}>Choose another file</Button>}>
           {problem.message}
         </Notice>
       )}
@@ -138,6 +140,7 @@ export function UploadStep(props: UploadStepProps) {
               <textarea id={methodsId} rows={4} value={study.methods} maxLength={30000} onChange={(e) => onStudy({ methods: e.target.value })} />
             </div>
           </Fold>
+          <GiveTables {...props.tables} />
           <div className="rc-row">
             {isSample ? (
               <>

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { Document, Packer, Paragraph, Table, TableCell, TableRow } from "docx";
 import { navigateTo } from "./helpers/auth";
 
 const QUESTION = "Does iron raise haemoglobin more than placebo in women with anaemia?";
@@ -138,5 +139,128 @@ test.describe("Results chapter", () => {
     const download = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download Word file" }).click();
     expect((await download).suggestedFilename()).toBe("results-chapter.docx");
+  });
+
+  const RESULTS = [
+    ["Table 1: Baseline characteristics (n = 7431) seen by Dr. Zubeida Qwertyson"],
+    ["Variable", "Iron", "Placebo", "P value"],
+    ["Age (years)", "31.47 ± 6.29", "30.93 ± 5.81", "0.7731"],
+    ["Zubeida Qwertyson", "98.7654", "87.6543", "0.0123"],
+    ["Serum ferritin", "88.71", "31.62", "0.0047"],
+    ["Mother's occupation", "12 (41.38)", "9 (33.33)", "0.5317"],
+  ];
+  const SECRET = /Zubeida|Qwertyson|7431|31\.47|6\.29|98\.7654|88\.71|0\.0047|41\.38|Testperson|90000\d{5}/;
+
+  /** Everything that leaves the page or is written down by it. */
+  function listen(page: Page): { sent: string[]; plans: () => { tables?: { source: string; text: string }; draft?: unknown }[] } {
+    const sent: string[] = [];
+    const plans: string[] = [];
+    page.context().on("request", (request) => {
+      sent.push(`${request.url()} ${JSON.stringify(request.headers())} ${request.postDataBuffer()?.toString("utf8") ?? ""}`);
+      if (request.url().endsWith("/api/results-chapter/plan")) plans.push(request.postData() ?? "");
+    });
+    page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => sent.push(payload.toString())));
+    page.on("console", (message) => sent.push(message.text()));
+    return { sent, plans: () => plans.map((p) => JSON.parse(p)) };
+  }
+
+  /** Answers as the server would, with a second round once the answers are in. */
+  const ROWS = 'Your planned tables have rows for which the sheet has no column: "Serum ferritin". What should be done with them?';
+  const answerPlans = (page: Page, tables: { id: string; title: string; analyses: string[]; missing: string[] }[], questions: { id: string; question: string; options: string[]; assumed: string }[]) =>
+    page.route("**/api/results-chapter/plan", async (route) => {
+      const { profile, answers } = route.request().postDataJSON() as { profile: { columns: { id: string; label: string }[] }; answers?: { question: string; answer: string }[] };
+      const id = (label: string) => profile.columns.find((c) => c.label === label)?.id ?? "";
+      await route.fulfill({
+        json: {
+          plan: {
+            question: QUESTION,
+            design: "rct",
+            derivations: [],
+            questions: questions.map((q) => { const answer = answers?.find((a) => a.question === q.question)?.answer ?? q.assumed; return { ...q, options: [...new Set([...q.options, answer])], assumed: answer }; }),
+            analyses: [
+              { id: "baseline", type: "compare_groups", title: "Baseline characteristics by group", group: id("Group"), variables: [id("Age"), id("Sex")], rationale: "It fills your first table." },
+              { id: "ex_hb", type: "compare_groups", title: "Haemoglobin by group", group: id("Group"), variables: [id("Hb")], rationale: "It answers the question." },
+            ],
+          },
+          source: "model",
+          warnings: [],
+          provisional: [],
+          tables,
+          calls: 1,
+        },
+      });
+    });
+
+  test("pasted tables lose their results and names before anything is sent", async ({ page }) => {
+    const { sent, plans } = listen(page);
+    await answerPlans(page, [{ id: "T1", title: "Table 1. Baseline characteristics", analyses: ["baseline"], missing: ["Serum ferritin"] }], [
+      { id: "planned_rows", question: ROWS, options: ["Leave them out", "They are in the sheet under another name (write which)", "I will add them to the sheet and upload it again"], assumed: "Leave them out" },
+    ]);
+    await openWithSheet(page);
+    await page.getByText("Add the tables you plan to show").click();
+    await page.getByRole("radio", { name: "My own empty tables, from the protocol" }).check();
+    await page.getByLabel("Paste the tables here").fill(RESULTS.map((r) => r.join("\t")).join("\n"));
+
+    const headings = page.getByRole("list", { name: "Headings of your tables" });
+    await expect(headings.getByText("Serum ferritin", { exact: true })).toBeVisible();
+    await expect(headings).not.toContainText(SECRET);
+    await page.getByText("Words taken out").click();
+    await expect(page.getByText(/Qwertyson/).last()).toBeVisible();
+    await page.getByRole("button", { name: "Remove the line \"Mother's occupation\"" }).click();
+    await expect(headings).not.toContainText("occupation");
+
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    expect(plans()).toHaveLength(0);
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+    await page.getByRole("radio", { name: /They are in the sheet under another name/ }).check({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Use these" }).click();
+    await expect(page.getByText("Write which column it is, or choose another answer.")).toBeVisible();
+    await page.getByLabel("Which column is it?").fill("Serum ferritin is the column Hb");
+    await page.getByRole("button", { name: "Use these" }).click();
+    await expect(page.getByText("Filled by 1. Baseline characteristics by group")).toBeVisible({ timeout: 30_000 });
+
+    // The same headings go with the first request and with the answers.
+    const [first, second] = plans();
+    expect(first.tables?.source).toBe("own");
+    expect(first.tables?.text).toContain("- Serum ferritin");
+    expect(first.tables?.text).not.toContain("occupation");
+    expect(second.tables).toEqual(first.tables);
+    expect(second.draft).toBeTruthy();
+
+    await page.getByRole("button", { name: /^Run the tests/ }).click();
+    await expect(page.getByRole("article", { name: "Results chapter" }).getByText("Table 5.1").first()).toBeVisible({ timeout: 45_000 });
+    // Saving sends the chapter to the server; whether it is kept or refused, the pasted text must not be in it.
+    await page.getByRole("button", { name: "Get the files" }).click();
+    const saving = page.waitForRequest((r) => r.method() === "POST" && (r.postData() ?? "").includes("master-chart.csv"));
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await saving;
+    expect(sent.join("\n")).not.toMatch(SECRET);
+    expect(sent.join("\n")).not.toContain("occupation");
+  });
+
+  test("a similar study in Word is a check on the sheet, and its results stay here", async ({ page }) => {
+    const { sent, plans } = listen(page);
+    await answerPlans(page, [{ id: "T1", title: "Table 1. Baseline characteristics", analyses: ["baseline"], missing: ["Serum ferritin"] }], []);
+    const [[title], ...rows] = RESULTS;
+    const word = await Packer.toBuffer(new Document({ sections: [{ children: [
+      new Paragraph("Zubeida Qwertyson wrote this thesis."),
+      new Paragraph(title),
+      new Table({ rows: rows.map((r) => new TableRow({ children: r.map((c) => new TableCell({ children: [new Paragraph(c)] })) })) }),
+    ] }] }));
+    await openWithSheet(page);
+    await page.getByText("Add the tables you plan to show").click();
+    await page.getByRole("radio", { name: "The tables of a similar thesis or paper" }).check();
+    await page.getByTestId("tables-file").setInputFiles({ name: "notes.docx", mimeType: "application/octet-stream", buffer: Buffer.from("not a Word file") });
+    await expect(page.getByText(/This is not a Word file/)).toBeVisible();
+    await page.getByTestId("tables-file").setInputFiles({ name: "thesis.docx", mimeType: "application/octet-stream", buffer: word });
+    await expect(page.getByRole("list", { name: "Headings of your tables" }).getByText("Serum ferritin", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Clean the sheet" }).click();
+    await page.getByRole("button", { name: "Choose the tests" }).click();
+    await expect(page.getByRole("heading", { name: "What the similar study shows" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Your sheet has no column for")).toBeVisible();
+    await expect(page.getByText(/Added from it: Haemoglobin by group/)).toBeVisible();
+    expect(plans()[0].tables?.source).toBe("example");
+    expect(sent.join("\n")).not.toMatch(SECRET);
   });
 });

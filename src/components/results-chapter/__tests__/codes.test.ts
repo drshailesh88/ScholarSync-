@@ -74,8 +74,8 @@ describe("answers for the second plan", () => {
     expect(givenAnswers(study, plan, codedColumns(sheet(), plan, {})).map((a) => a.question)).toEqual(["Which patients count?"]);
     const asked: unknown[] = [];
     const planner = async (input: PlannerInput): Promise<PlanResult> => (asked.push([input.answers, input.draft]), { plan, source: "model", warnings: [], provisional: [], tables: [], calls: 1 });
-    await choosePlan(study, cleaned, planner, new AbortController().signal);
-    await choosePlan({ ...study, plan }, cleaned, planner, new AbortController().signal, answers);
+    await choosePlan(study, cleaned, planner, new AbortController().signal, null);
+    await choosePlan({ ...study, plan }, cleaned, planner, new AbortController().signal, null, answers);
     expect(asked).toEqual([[undefined, undefined], [answers, plan]]);
   });
 });

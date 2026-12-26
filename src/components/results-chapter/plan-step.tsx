@@ -7,6 +7,7 @@ import type { PlanIssue } from "@/lib/results-chapter/plan/schema";
 import type { AnalysisPlan, AnalysisSpec, AnalysisType } from "@/lib/results-chapter/types";
 import { PROVISIONAL, type OpenCodes } from "./codes";
 import { inShort, listed, NOT_FINAL, type ImpossibleValue } from "./impossible";
+import { TablesBesidePlan } from "./planned-tables-parts";
 import { openRoles } from "./planning";
 import { ANALYSES, expressionInWords, filterInWords, isUnfilled, moveAnalysis, newAnalysis, plainMessage, replaceAnalysis, sentence, testInWords, type PlanColumns } from "./plan-words";
 import { PlanEditor } from "./plan-editor";
@@ -29,6 +30,11 @@ export interface PlanStepProps {
   /** Coded columns whose meaning nobody has confirmed. */
   openCodes: OpenCodes[];
   impossible: ImpossibleValue[];
+  /** The table headings as the person left them; empty when there are none. */
+  tablesText: string;
+  /** The question or the tables changed after the plan was made. */
+  madeForOther: boolean;
+  onNewPlan: () => void;
   /** Names or answers changed after the plan was made. */
   outOfStep: boolean;
   /** Goes back to the codes and questions. */
@@ -63,6 +69,13 @@ export function PlanStep(props: PlanStepProps) {
         <Notice tone="caution" title={study.planSource === "auto" ? "A basic plan, made from the column names" : "Worth knowing"}>
           <Lines items={study.planWarnings} />
         </Notice>
+      )}
+      {props.madeForOther ? (
+        <Notice tone="caution" title={`Your question${study.tables ? ", tables" : ""} or design changed after this plan was made`} actions={<Button onClick={props.onNewPlan} busy={busy !== null}>Make a new plan</Button>}>
+          A new plan replaces this one, with the changes you made to it. You can undo that.
+        </Notice>
+      ) : (
+        <TablesBesidePlan given={study.tables} text={props.tablesText} followed={study.planTables} plan={plan} />
       )}
       {general.length > 0 && <Notice tone="caution"><Lines items={[...new Set(general.map((i) => plainMessage(i.message, columns)))].filter((m) => !study.planWarnings.includes(m))} /></Notice>}
 
@@ -222,22 +235,30 @@ function PlanItem({ spec, plan, columns, context, problems, editing, first, last
 function Sent({ profile, canAskPlanner, study }: PlanStepProps) {
   const [open, setOpen] = useState(false);
   const asked = canAskPlanner && (study.planSource === "model" || study.planSource === "trimmed");
+  const sent = ["your question", ...(study.design ? ["the design"] : []), ...(study.methods.trim() ? ["your methods"] : []), "a summary of the columns", ...(study.tablesSent ? ["the table headings you saw"] : []), ...(asked && study.plan?.questions.length ? ["any answers you changed"] : [])];
+  const parts = `${sent.slice(0, -1).join(", ")} and ${sent[sent.length - 1]}`;
   return (
     <div className="rc-privacy">
       <LockSimple size={16} aria-hidden />
       <span>
         {asked
-          ? "Your patients’ rows never left this computer. Only your question and a summary of the columns were sent to choose the tests."
+          ? `Your patients’ rows never left this computer. Only ${parts} were sent to choose the tests.`
           : canAskPlanner && study.planSource === "auto"
-            ? "Your patients’ rows never leave this computer. Only your question and a summary of the columns are ever sent."
+            ? `Your patients’ rows never leave this computer. Only ${parts} are ever sent.`
             : "Your patients’ rows never leave this computer. This plan was made without sending anything."}{" "}
         <button type="button" className="rc-link" onClick={() => setOpen(true)}>
-          {asked ? "See what was sent" : "See the column summary"}
+          {asked ? "See what was sent" : study.tablesSent ? "See the column summary and the headings" : "See the column summary"}
         </button>
       </span>
       <Dialog title="The column summary" open={open} onClose={() => setOpen(false)}>
         <p className="rc-small">One line per column: its name, what it holds, how many patients have it, and its range or categories. Categories with fewer than three patients are left out or shown without a count.</p>
         <pre className="rc-code" tabIndex={0}>{profileToText(profile)}</pre>
+        {study.tablesSent && (
+          <>
+            <h4>The headings of your tables</h4>
+            <pre className="rc-code" tabIndex={0}>{study.tablesSent}</pre>
+          </>
+        )}
       </Dialog>
     </div>
   );

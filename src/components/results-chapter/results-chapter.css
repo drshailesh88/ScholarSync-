@@ -845,6 +845,69 @@
 .rc-undone {
   color: var(--rc-soft);
 }
+.rc-field textarea.rc-paste {
+  max-block-size: 13rem;
+}
+.rc-rows-question {
+  display: grid;
+  gap: 0.9rem;
+}
+.rc-given-file {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+.rc-headings {
+  display: grid;
+  gap: 0.6rem;
+  min-inline-size: 0;
+}
+.rc-headings h4 {
+  margin: 0;
+  font-weight: 600;
+}
+.rc-headings-list {
+  display: grid;
+  gap: 1rem;
+  max-block-size: 22rem;
+  overflow: auto;
+  padding: 0.7rem 0.4rem 0.7rem 0.9rem;
+  border: 1px solid var(--rc-line);
+  border-radius: 10px;
+  font-size: 0.9375rem;
+}
+.rc-headings-list ul {
+  display: grid;
+}
+.rc-headings-title,
+.rc-headings-list ul li {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.rc-headings-title > strong,
+.rc-headings-list ul li > span {
+  flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.rc-headings-list ul li + li {
+  border-block-start: 1px solid var(--rc-line);
+}
+.rc-left-out {
+  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+}
+.rc-planned {
+  display: grid;
+  gap: 0.9rem;
+}
+.rc-planned li {
+  display: grid;
+  gap: 0.15rem;
+  overflow-wrap: anywhere;
+}
 .rc-impossible {
   display: grid;
   gap: 1.35rem;

@@ -2,6 +2,8 @@
 import type { Overrides } from "@/lib/results-chapter/ingest";
 import type { AnalysisPlan, CleaningChange, CleaningQuestion } from "@/lib/results-chapter/types";
 
+import type { FollowedTables, GivenTables } from "./planned-tables";
+
 export type PlanSource = "model" | "trimmed" | "auto" | "sample";
 
 export interface Study {
@@ -16,6 +18,14 @@ export interface Study {
   plan: AnalysisPlan | null;
   planSource: PlanSource | null;
   planWarnings: string[];
+  /** Tables the person plans to show, or those of a similar study. The pasted text stays in this browser. */
+  tables: GivenTables | null;
+  /** The headings that were sent for this plan, and what became of each table. Null when none were followed. */
+  planTables: FollowedTables | null;
+  /** The headings that left the computer while this plan was made, followed or not. */
+  tablesSent: string;
+  /** The question, methods and tables that the plan was made for (see purposeOf). */
+  planFor: string;
   /** Answers to the plan's questions, by question id. */
   answers: Record<string, string>;
   /** The sheet the plan was made from, and the names its categories had then (see namesUsed). */
@@ -40,6 +50,10 @@ export const NEW_STUDY: Study = {
   plan: null,
   planSource: null,
   planWarnings: [],
+  tables: null,
+  planTables: null,
+  tablesSent: "",
+  planFor: "",
   answers: {},
   planFrom: {},
   planNames: "[]",
@@ -49,7 +63,13 @@ export const NEW_STUDY: Study = {
   wording: null,
 };
 
+/** A plan made for another question, or other tables, no longer answers this one. */
+export const purposeOf = ({ question, design, methods, tables }: Study, canFollow: boolean): string =>
+  JSON.stringify([question.trim(), design, methods.trim(), ...(canFollow && tables?.raw.trim() ? [tables.source, tables.raw, tables.removed] : [])]);
+
 export interface Problem {
   title: string;
   message: string;
+  /** Nothing went wrong: the person is only asked to look at something. */
+  calm?: true;
 }
