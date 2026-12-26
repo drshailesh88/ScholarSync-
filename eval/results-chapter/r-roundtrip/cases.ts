@@ -384,6 +384,50 @@ export function cases(): Case[] {
         { id: "a1", title: "Treated before", type: "regression", family: "cox", time: "time", outcome: "status", predictors: ["trt", "karno", "age"], univariable: false, filter: [{ columnId: "prior", op: "==", value: 1 }, { columnId: "celltype", op: "==", value: "adeno" }] },
       ]),
     },
+    {
+      // "Pale" is not a category, so `shade` and `darker` cannot be made; only what rests on them is lost.
+      name: "columns that could not be made", dataset: birthwt,
+      plan: plan("What predicts low birth weight?", "cohort", [
+        { id: "a1", title: "Mothers", type: "describe", variables: ["age", "shade", "race"], norms: { age: { value: 25 }, shade: { value: 1 } } },
+        { id: "a2", title: "By birth weight", type: "compare_groups", group: "low", variables: ["shade", "age", "smoke"], tests: { shade: "fisher" } },
+        { id: "a3", title: "Predictors", type: "regression", family: "logistic", outcome: "low", predictors: ["age", "shade", "smoke", "darker"], keep: ["age", "shade"], univariable: true, multivariable: true },
+        { id: "a4", title: "Correlations", type: "correlation", variables: ["darker", "age"], with: ["lwt", "bwt", "shade"] },
+        { id: "a5", title: "Markers", type: "roc", outcome: "low", markers: ["shade", "lwt", "age"], models: [{ label: "With shade", predictors: ["lwt", "shade"] }, { label: "Without", predictors: ["lwt", "age"] }], compare: true },
+        { id: "a6", title: "Tests", type: "diagnostic", reference: "low", tests: ["smoke", "darker", "ht"] },
+        { id: "a7", title: "By shade", type: "compare_groups", group: "shade", variables: ["age"] },
+      ], [
+        { id: "shade", label: "Shade", kind: "ordinal", expression: 'if(race == "Pale", 1, 2)' },
+        { id: "darker", label: "Darker shade", kind: "binary", expression: "shade == 2" },
+      ]),
+    },
+    {
+      name: "two categories in order", dataset: birthwt,
+      plan: plan("Do these go together?", "cross_sectional", [
+        { id: "a1", title: "Yes and no", type: "correlation", variables: ["smoke", "ht", "low"], method: "spearman" },
+        { id: "a2", title: "Yes first", type: "correlation", variables: ["bwt", "lwt"], with: ["smoker", "heavy", "ptl"] },
+        { id: "a3", title: "Within groups", type: "correlation", variables: ["smoker", "bwt"], by: "race", method: "kendall" },
+        { id: "a4", title: "Straight line", type: "correlation", variables: ["smoker", "bwt"], method: "pearson" },
+      ], [
+        { id: "smoker", label: "Smoker", kind: "binary", expression: "if(smoke == 1, 1, 2)", levels: [{ value: 1, label: "Yes" }, { value: 2, label: "No" }] },
+        { id: "heavy", label: "Heavy", kind: "binary", expression: "if(lwt > 130, 5, 7)", levels: [{ value: 5, label: "High weight" }, { value: 7, label: "Low weight" }] },
+      ]),
+    },
+    {
+      name: "items read as numbers and as categories", dataset: load("agreeableness", "Personality items", Object.fromEntries(likert.map((id, i): [string, Given] => [id, i % 2 ? ["continuous", `Item ${i + 1}`] : ["ordinal", `Item ${i + 1}`, { levels: codes(1, "1", "2", "3", "4", "5", "6") }]]))),
+      plan: plan("Is the scale consistent?", "agreement", [{ id: "a1", title: "Alpha", type: "agreement", raters: likert, method: "cronbach" }]),
+    },
+    {
+      name: "the same codes with other names", dataset: trial,
+      plan: plan("Does nausea change?", "rct", [
+        { id: "a1", title: "Twice", type: "paired", measures: ["sick0", "sick1"], test: "mcnemar_exact" },
+        { id: "a2", title: "Twice in each arm", type: "paired", measures: ["sick0", "sick1"], group: "arm" },
+        { id: "a3", title: "Three times", type: "paired", measures: ["sick0", "sick1", "sick7"] },
+      ], [
+        { id: "sick0", label: "Nausea before", kind: "binary", expression: 'n0 == "Yes"' },
+        { id: "sick1", label: "Nausea on the next day", kind: "binary", expression: 'n1 == "Yes"', levels: [{ value: 1, label: "Present" }, { value: 0, label: "Absent" }] },
+        { id: "sick7", label: "Nausea a week later", kind: "binary", expression: 'n7 == "Yes"', levels: [{ value: 0, label: "Not sick" }, { value: 1, label: "Sick" }] },
+      ]),
+    },
   ];
 }
 
